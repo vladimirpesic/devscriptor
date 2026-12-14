@@ -468,7 +468,9 @@ language; see [CLI](cli.md#definition).
 | `… failed to start for …: it needs …` | The server's runtime is missing or too old: install the version named, or point the server at one (`JAVA_HOME` for jdtls) |
 | `No LSP server configured for language: …` (other) | The server failed to start: run with `--verbose`, and `devscriptor lsp check <server>` |
 | `the <language> language server does not support …` | The server does not offer the feature; `get_server_capabilities` shows what it offers |
-| `no indexed symbol named '…'` | A `name` with no matching entity in the index: scan the codebase, or pass `file_path`, `line` and `character` |
+| `no symbol named '…'` | A `name` neither the index nor the named file's code has: check its spelling, pass the `file_path` of a file that uses it, or give a position (`file_path`, `line`, `character`) |
+| ``no `…` that `…` names`` | A qualified `name` whose qualifier owns none of the symbol's definitions and is written nowhere: the answer lists the definitions, to name one or pass its `file_path` |
+| `… the workspace is not indexed` | A `name` asked of an empty index: scan the codebase, or give a position |
 | A request times out | A slow operation, or a server still indexing: raise `timeout_seconds`, or retry once indexing settles |
 | A server is not found | `devscriptor lsp status` shows where each server resolves, or why it does not |
 

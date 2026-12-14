@@ -630,6 +630,22 @@ impl Database {
         operations::get_reference_sites(&self.pool, root, names).await
     }
 
+    /// Where the code refers to `name`, as the parser recorded each
+    /// reference: `(file, 1-based line, qualifier)`, the qualifier being the
+    /// receiver or path the name was written with (`opts` in
+    /// `opts.WALFailover`), sorted by file and line, at most `limit`. Fields,
+    /// properties and variables are among them, though they are no entities.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_uses_named(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, u32, Option<String>)>> {
+        operations::get_uses_named(&self.pool, name, limit).await
+    }
+
     /// Where under `root` a function calls one of `names` — by the name, or
     /// by the alias an import of the file binds to it — as `(file, 1-based
     /// line, language, caller)`, sorted: the caller is the entity the call is

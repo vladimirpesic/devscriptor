@@ -1088,6 +1088,41 @@ pub async fn get_reference_sites(
     .map_err(|e| crate::error::Error::task_join("read reference sites", e))?
 }
 
+/// See [`super::Database::get_uses_named`].
+pub async fn get_uses_named(
+    pool: &ConnectionPool,
+    name: &str,
+    limit: usize,
+) -> Result<Vec<(String, u32, Option<String>)>> {
+    let pool = pool.clone();
+    let name = name.to_string();
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT file_path, line, qualifier FROM symbol_refs \
+             WHERE target_name = ?1 ORDER BY file_path, line LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![name, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut uses = Vec::new();
+        for row in rows {
+            let (file, line, qualifier) = row?;
+            if let Ok(line) = u32::try_from(line) {
+                uses.push((file, line, qualifier));
+            }
+        }
+        Ok(uses)
+    })
+    .await
+    .map_err(|e| crate::error::Error::task_join("read the uses of a name", e))?
+}
+
 /// See [`super::Database::get_call_sites`].
 pub async fn get_call_sites(
     pool: &ConnectionPool,

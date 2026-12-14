@@ -139,6 +139,54 @@ mod name_resolution_tests {
         assert_eq!(schema["required"].as_array().unwrap().len(), 0);
     }
 
+    #[test]
+    fn a_qualified_name_splits_at_its_last_separator() {
+        let parse = SymbolName::parse;
+        assert_eq!(parse("load").base, "load");
+        assert_eq!(parse("load").qualifier, None);
+        assert_eq!(
+            parse("SettingStore.load"),
+            SymbolName {
+                base: "load",
+                qualifier: Some("SettingStore")
+            }
+        );
+        assert_eq!(parse("Order::new").qualifier, Some("Order"));
+        assert_eq!(parse("node->next").base, "next");
+        assert_eq!(parse("self.state.clear").owner(), Some("state"));
+        assert_eq!(parse("a::b.c").owner(), Some("b"));
+        // A separator at either end splits nothing off.
+        assert_eq!(parse(".hidden").base, ".hidden");
+        assert_eq!(parse("trailing.").base, "trailing.");
+        assert_eq!(last_part("crate::Order::"), Some("Order"));
+        assert_eq!(last_part("self.recorder"), Some("recorder"));
+        assert_eq!(last_part(""), None);
+    }
+
+    #[test]
+    fn a_qualified_symbol_is_found_as_the_code_writes_it() {
+        let clear = SymbolName::parse("state.clear");
+        let line = "        self.readers.clear(); self.state.clear()";
+        assert_eq!(symbol_column(line, clear, true), Some(41));
+        assert_eq!(symbol_column(line, clear, false), Some(21));
+        // `mystate` is another name that merely ends like the qualifier.
+        assert_eq!(symbol_column("mystate.clear()", clear, true), None);
+        assert_eq!(
+            symbol_column("Order::new()", SymbolName::parse("Order::new"), true),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn an_occurrence_in_a_comment_is_passed_over() {
+        let text = "# the recorder records\n// recorder\n * recorder\nrecorder = Recorder()\n";
+        let recorder = SymbolName::parse("recorder");
+        assert_eq!(occurrence_in_text(text, recorder, false, 0), Some((3, 0)));
+        assert!(!is_comment_line("#[derive(Debug)] struct Recorder;"));
+        assert!(!is_comment_line("#define RECORDER 1"));
+        assert!(is_comment_line("    # recorder"));
+    }
+
     /// A name resolves to where the symbol is in the file on disk, though the
     /// index last read an older version of it: the language server reads the
     /// disk, and the old line would point it at a blank one.
@@ -188,6 +236,176 @@ mod name_resolution_tests {
             .unwrap();
         assert_eq!(path, file.to_string_lossy());
         assert_eq!((line, character), (11, 4));
+    }
+
+    /// A project of `files` (path, text) under a temporary directory, indexed
+    /// as a scan indexes it, and the server state over its index.
+    async fn indexed(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        crate::server::DevscriptorServerState,
+    ) {
+        use devscriptor_core::database::DatabaseConfig;
+        use devscriptor_core::pipeline::{CodebasePipeline, PipelineConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let db = dir.path().join("index.db");
+        let state = crate::server::DevscriptorServerState::with_db_path(db.clone())
+            .unwrap()
+            .with_freshness_budget(std::time::Duration::from_secs(60));
+        CodebasePipeline::with_database(
+            PipelineConfig {
+                database: DatabaseConfig {
+                    path: db.to_string_lossy().into_owned(),
+                    ..DatabaseConfig::default()
+                },
+                skip_embeddings: true,
+                ..PipelineConfig::default()
+            },
+            state.database(),
+        )
+        .unwrap()
+        .analyze_directory(&root)
+        .await
+        .unwrap();
+        (dir, root, state)
+    }
+
+    /// The file a caller names is where the symbol must be: a same-named
+    /// symbol of another file — here another language's — is not taken for
+    /// it. A name that is no indexed definition there, a property, is found
+    /// in that file's code.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_file_is_where_the_symbol_is() {
+        let (_dir, root, state) = indexed(&[
+            ("Models/ChatMessage.swift", "let toolName = \"chat\"\n"),
+            (
+                "backend/types.ts",
+                "export interface ToolCall {\n  id: string;\n  toolName: string;\n}\n",
+            ),
+        ])
+        .await;
+        let types = root.join("backend/types.ts").to_string_lossy().into_owned();
+
+        let found = symbol_position_by_name(&state, "toolName", None, Some(&types))
+            .await
+            .unwrap();
+        assert_eq!(found, (types.clone(), 2, 2));
+
+        let elsewhere = symbol_position_by_name(&state, "toolName", None, None)
+            .await
+            .unwrap();
+        assert!(elsewhere.0.ends_with("ChatMessage.swift"), "{elsewhere:?}");
+
+        let missing = symbol_position_by_name(&state, "nowhere", None, Some(&types))
+            .await
+            .unwrap_err()
+            .message
+            .to_string();
+        assert!(
+            missing.contains("no symbol named 'nowhere' in"),
+            "{missing}"
+        );
+        assert!(!missing.contains("scan_codebase"), "{missing}");
+    }
+
+    /// A field, which the index holds no definition of, resolves to a use of
+    /// it the index records: without a file named, at the first one whose
+    /// line still holds the name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_field_resolves_to_a_use_of_it() {
+        let (_dir, root, state) = indexed(&[
+            (
+                "recorder.py",
+                "class Recorder:\n    def __init__(self):\n        self.records = []\n",
+            ),
+            (
+                "run.py",
+                "def run(recorder):\n    # every record\n    return len(recorder.records)\n",
+            ),
+        ])
+        .await;
+        let (path, line, character) = symbol_position_by_name(&state, "records", None, None)
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line_text = text.lines().nth(line as usize).unwrap();
+        assert_eq!(
+            &line_text[character as usize..character as usize + "records".len()],
+            "records",
+            "{path}:{line}:{character}"
+        );
+        assert!(path.starts_with(&*root.to_string_lossy()));
+    }
+
+    /// A qualified name resolves by its qualifier: to the method of the class
+    /// it names, or, for a receiver, to where the code writes it so. A
+    /// qualifier that owns none of the name's definitions and is written
+    /// nowhere is answered with the definitions it could mean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_qualified_name_resolves_by_its_qualifier() {
+        let (_dir, root, state) = indexed(&[
+            (
+                "loaders.py",
+                "class ArgLoader:\n    def load(self):\n        return 1\n\n\n\
+                 class SettingStore:\n    def load(self):\n        return 2\n",
+            ),
+            (
+                "memory.py",
+                "def reset(state):\n    state.items.clear()\n    state.clear()\n",
+            ),
+        ])
+        .await;
+        let loaders = root.join("loaders.py").to_string_lossy().into_owned();
+        let memory = root.join("memory.py").to_string_lossy().into_owned();
+
+        let method = symbol_position_by_name(&state, "SettingStore.load", None, None)
+            .await
+            .unwrap();
+        assert_eq!(method, (loaders, 6, 8));
+
+        let call = symbol_position_by_name(&state, "state.clear", None, Some(&memory))
+            .await
+            .unwrap();
+        assert_eq!(call, (memory, 2, 10));
+
+        let unknown = symbol_position_by_name(&state, "Cache.load", None, None)
+            .await
+            .unwrap_err()
+            .message
+            .to_string();
+        assert!(unknown.contains("`ArgLoader.load`"), "{unknown}");
+        assert!(unknown.contains("`SettingStore.load`"), "{unknown}");
+    }
+
+    /// An empty index is the one case that asks for a scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_an_empty_index_asks_for_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::server::DevscriptorServerState::with_db_path(dir.path().join("index.db"))
+                .unwrap();
+        let error = symbol_position_by_name(&state, "anything", None, None)
+            .await
+            .unwrap_err()
+            .message
+            .to_string();
+        assert!(
+            error.starts_with(
+                "no symbol named 'anything': the workspace is not indexed. Run scan_codebase"
+            ),
+            "{error}"
+        );
     }
 }
 

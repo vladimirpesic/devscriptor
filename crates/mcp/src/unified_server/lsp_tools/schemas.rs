@@ -13,7 +13,8 @@ pub(crate) fn create_schema(
 
 /// Input schema for a position-based LSP tool.
 ///
-/// Every such tool accepts a symbol `name` (resolved from the code index) as an
+/// Every such tool accepts a symbol `name` (resolved from the code index or the
+/// named file's code; `symbol_position_by_name`) as an
 /// alternative to raw `line`/`character` coordinates — the difference between an
 /// agent naming `apply_discount` and one guessing its 0-indexed column. `extra`
 /// properties (e.g. `include_declaration`) are merged in. Nothing is strictly
@@ -25,15 +26,15 @@ pub(super) fn position_schema(
     let mut properties = json!({
         "name": {
             "type": "string",
-            "description": "Symbol to resolve from the code index (function, class, method, …) — use instead of line/character. Requires the project to have been scanned."
+            "description": "Symbol to find, instead of line/character: a function, class, method, field, property or variable, alone or qualified by its owner or receiver (`SettingStore.load`, `state.clear`, `Order::new`). Resolved from the code index, or from the code of `file_path`."
         },
         "entity_type": {
             "type": "string",
-            "description": "Optional disambiguator for `name`: function, class, method, struct, etc."
+            "description": "Optional, with `name`: the kind preferred among symbols of that name — function, class, method, struct, etc."
         },
         "file_path": {
             "type": "string",
-            "description": "Source file. Required alongside line/character; optional with `name`, where it disambiguates a name defined in several files."
+            "description": "Source file. Required alongside line/character; optional with `name`, where it is the file the symbol is in — defined or used there."
         },
         "line": {"type": "integer", "description": "0-indexed line. Provide with `character`, or omit and pass `name`."},
         "character": {"type": "integer", "description": "0-indexed column on `line`, in UTF-16 code units (the LSP default): one per character, two for a character outside the Basic Multilingual Plane such as an emoji."}
@@ -387,8 +388,8 @@ pub fn tool_list() -> Vec<Tool> {
             create_schema(json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Symbol to rename, resolved from the code index — use instead of line/character."},
-                    "entity_type": {"type": "string", "description": "Optional disambiguator for `name`: function, class, method, etc."},
+                    "name": {"type": "string", "description": "Symbol to rename, instead of line/character: alone or qualified (`SettingStore.load`), resolved as the position tools resolve `name`."},
+                    "entity_type": {"type": "string", "description": "Optional, with `name`: the kind preferred among symbols of that name — function, class, method, etc."},
                     "file_path": {"type": "string"},
                     "line": {"type": "integer"},
                     "character": {"type": "integer"},

@@ -257,11 +257,17 @@ list the workspace root.
 Take parameters from the live `tools/list` schema; the tables below mirror it.
 
 - **Symbols by name or position.** LSP position tools take a symbol `name`,
-  resolved from the code index (scan first; `entity_type` or `file_path` choose
-  between symbols of that name), or `file_path`, `line`, `character` —
+  alone or qualified by its owner or receiver (`SettingStore.load`,
+  `state.clear`, `Order::new`), or `file_path`, `line`, `character` —
   0-indexed, never `column`. `character` counts UTF-16 code units, the LSP
   default: one per character, two for a character outside the Basic
   Multilingual Plane such as an emoji. Neither form is required on its own.
+  A `name` resolves to an indexed definition — one its qualifier owns, of the
+  `entity_type` preferred — or, for a field, property or variable, which the
+  index records only as used, to a use of it. With `file_path` the symbol is
+  the one in that file, defined or used there, never a namesake in another
+  file; the file is brought up to date first, so a symbol just written there
+  is found.
 - **Ranges** take `start_line`, `start_character`, `end_line`, `end_character`
   (`get_code_actions`, `get_inlay_hints`, `get_range_format`).
 - **Citing positions.** Every LSP result with a position carries `cite`,
