@@ -13,7 +13,6 @@ use devscriptor_core::embeddings::provider::EmbeddingProvider;
 use devscriptor_core::entities::EntityId;
 use devscriptor_core::parser::ParserConfig;
 use devscriptor_core::pipeline::{CodebasePipeline, PipelineConfig};
-use filetime::FileTime;
 use tempfile::TempDir;
 
 const SOURCE: &str = "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\n\
@@ -118,16 +117,12 @@ async fn run(incremental: bool) {
         SOURCE.replacen("return 1", "return 10", 1) + "\n# a comment\n",
     )
     .expect("edit the source");
-    let later = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after the epoch")
-        .as_secs()
-        + 60;
-    filetime::set_file_mtime(
-        &file,
-        FileTime::from_unix_time(i64::try_from(later).expect("fits"), 0),
-    )
-    .expect("set mtime");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .and_then(|file| file.set_modified(later))
+        .expect("set mtime");
     pipeline(&db, incremental)
         .analyze_directory(root)
         .await

@@ -195,7 +195,6 @@ nix = { version = "0.31", features = ["process", "fs"] }
 libc = "0.2"
 # The version tokio uses: no second copy.
 windows-sys = "0.61"
-filetime = "0.2"
 
 [profile.release]
 lto = "thin"

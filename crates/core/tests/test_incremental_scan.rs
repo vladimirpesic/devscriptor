@@ -15,8 +15,6 @@ use devscriptor_core::{
 use std::{path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 
-use filetime::FileTime;
-
 // ── Test fixture builder ──────────────────────────────────────────────────────
 
 struct Fixture {
@@ -230,13 +228,12 @@ async fn test_incremental_mtime_bump_same_content() {
     // We set mtime explicitly so the test is deterministic: advance mtime
     // by 2 seconds to guarantee it differs.
     std::fs::write(&path, content).expect("overwrite");
-    let future_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 2;
-    let ft = FileTime::from_unix_time(i64::try_from(future_secs).unwrap(), 0);
-    filetime::set_file_mtime(&path, ft).expect("set mtime");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(later))
+        .expect("set mtime");
 
     // Incremental re-scan: mtime changed but hash same → must skip
     let r2 = make_pipeline(&fix, &db, true)

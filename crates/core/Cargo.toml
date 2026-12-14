@@ -160,7 +160,6 @@ mach2 = "0.7"
 # whole `cargo test -p devscriptor-core` run fails to compile without it.
 tokio = { workspace = true, features = ["net"] }
 tempfile = { workspace = true }
-filetime = { workspace = true }
 # The tests and examples read counts as `u64`/`usize`, which rusqlite only
 # converts (checked) with `fallible_uint`; the library itself reads `i64`.
 rusqlite = { workspace = true, features = ["fallible_uint"] }
