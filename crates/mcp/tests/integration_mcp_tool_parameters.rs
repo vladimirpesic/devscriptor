@@ -882,8 +882,11 @@ async fn analyze_code_rejects_unknown_analysis_type_and_lists_valid_ones() {
 // get_file_context: context_lines
 // ---------------------------------------------------------------------------
 
+/// Without `context_lines` the answer is the file's outline: each entity
+/// with its lines and its defining line. `context_lines` adds the source
+/// around each definition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_file_context_context_lines_controls_snippet_size() {
+async fn get_file_context_context_lines_controls_the_excerpts() {
     let (module, temp) = setup();
     let proj = temp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -901,48 +904,83 @@ async fn get_file_context_context_lines_controls_snippet_size() {
     std::fs::write(&file, src).unwrap();
     scan(&module, json!({"path": proj.to_string_lossy()})).await;
 
-    let narrow = inner(&success(
-        module
-            .handle_tool(
-                "get_file_context",
-                Some(json!({"file_path": file.to_string_lossy(), "context_lines": 1})),
-            )
-            .await,
-    ));
-    let wide = inner(&success(
-        module
-            .handle_tool(
-                "get_file_context",
-                Some(json!({"file_path": file.to_string_lossy(), "context_lines": 8})),
-            )
-            .await,
-    ));
-
-    let snippet_lines = |v: &serde_json::Value| -> usize {
-        v["entity_contexts"][0]["snippet"]
-            .as_str()
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
+    let context = |context_lines: Option<u64>| {
+        let module = &module;
+        let file = file.to_string_lossy().into_owned();
+        async move {
+            let mut args = json!({"file_path": file});
+            if let Some(lines) = context_lines {
+                args["context_lines"] = json!(lines);
+            }
+            inner(&success(
+                module.handle_tool("get_file_context", Some(args)).await,
+            ))
+        }
     };
 
-    let narrow_lines = snippet_lines(&narrow);
-    let wide_lines = snippet_lines(&wide);
-    assert_eq!(narrow_lines, 3, "1 line either side of the definition");
-    assert_eq!(wide_lines, 17, "8 lines either side of the definition");
-    assert!(
-        wide_lines > narrow_lines,
-        "context_lines must change the snippet size"
-    );
-    assert_eq!(narrow["entity_contexts"][0]["line"], json!(20));
-    // Each snippet line carries its line in the file.
+    let outline = context(None).await;
+    assert_eq!(outline["outline"], json!("20\ttarget\tfn target() {}"));
+    assert!(outline.get("excerpts").is_none(), "{outline}");
+
+    let narrow = context(Some(1)).await;
     assert_eq!(
-        narrow["entity_contexts"][0]["snippet_start_line"],
-        json!(19)
+        narrow["excerpts"],
+        json!([{
+            "start_line": 19,
+            "text": "19\t// filler 19\n20\tfn target() {}\n21\t// filler 21",
+        }])
     );
+    let wide = context(Some(8)).await;
+    assert_eq!(wide["excerpts"][0]["start_line"], json!(12));
     assert_eq!(
-        narrow["entity_contexts"][0]["snippet"],
-        json!("19\t// filler 19\n20\tfn target() {}\n21\t// filler 21")
+        wide["excerpts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .count(),
+        17,
+        "8 lines either side of the definition"
     );
+}
+
+/// Where the windows around two definitions meet, they make one excerpt:
+/// no line is shown twice. A class's methods each have their own line in
+/// the outline, named with the class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_file_context_excerpts_show_each_line_once() {
+    let (module, temp) = setup();
+    let proj = temp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let file = proj.join("cart.py");
+    std::fs::write(
+        &file,
+        "class Cart:\n    def add(self, item):\n        self.items.append(item)\n\n\
+         \x20   def total(self):\n        return sum(self.items)\n",
+    )
+    .unwrap();
+    scan(&module, json!({"path": proj.to_string_lossy()})).await;
+
+    let answer = inner(&success(
+        module
+            .handle_tool(
+                "get_file_context",
+                Some(json!({"file_path": file.to_string_lossy(), "context_lines": 2})),
+            )
+            .await,
+    ));
+    assert_eq!(
+        answer["outline"],
+        json!(
+            "1-6\tCart\tclass Cart:\n\
+             2-3\tCart.add\tdef add(self, item):\n\
+             5-6\tCart.total\tdef total(self):"
+        )
+    );
+    let excerpts = answer["excerpts"].as_array().unwrap();
+    assert_eq!(excerpts.len(), 1, "{answer}");
+    let shown: Vec<&str> = excerpts[0]["text"].as_str().unwrap().lines().collect();
+    assert_eq!(shown.len(), 6, "every line of the file, once: {shown:?}");
+    assert_eq!(excerpts[0]["start_line"], json!(1));
 }
 
 // ---------------------------------------------------------------------------

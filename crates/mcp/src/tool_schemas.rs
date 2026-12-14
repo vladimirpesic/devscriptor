@@ -175,7 +175,7 @@ pub static CORE_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         Tool::new(
             "get_file_context",
-            "Get context for a file",
+            "What a file holds: an outline, one line for each entity — its lines, its name and the line that defines it — its imports, and the files the graph connects it to",
             to_arc_map(&GET_FILE_CONTEXT_SCHEMA),
         ),
         Tool::new(
@@ -851,7 +851,7 @@ pub static GET_FILE_CONTEXT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
             },
             "context_lines": {
                 "type": "number",
-                "description": "Number of context lines (default: 10)"
+                "description": "Lines of source to show on either side of each definition's line, as excerpts beside the outline (default: 0, the outline alone). To read code, read the lines the outline gives"
             }
         },
         "required": ["file_path"]

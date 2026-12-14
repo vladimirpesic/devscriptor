@@ -19,16 +19,14 @@ async fn call(module: &CoreModule, tool: &str, args: Value) -> Value {
     }
 }
 
+/// The names an answer's outline lists: the second column of each line.
 fn entity_names(context: &Value) -> Vec<String> {
-    context["entity_contexts"]
-        .as_array()
-        .map(|entities| {
-            entities
-                .iter()
-                .filter_map(|e| e["name"].as_str().map(str::to_string))
-                .collect()
-        })
+    context["outline"]
+        .as_str()
         .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1).map(str::to_string))
+        .collect()
 }
 
 #[tokio::test]

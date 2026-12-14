@@ -544,21 +544,25 @@ pub struct GetFileContextResponse {
     /// Files whose entities do so to this file's own, up to 50.
     pub related_files: Vec<String>,
     pub context_summary: String,
-    /// Source excerpt around each entity, `context_lines` lines on either side
-    /// of its definition. Empty when the file could not be read.
+    /// What the file defines, in the order of the file, one line for each
+    /// entity: the lines it spans (`124-127`, or `40` for one), its name —
+    /// `Job.add_hook` for a member — and the line that defines it, as
+    /// written; tab-separated. Up to 500 entities, the file's own module left
+    /// out.
+    pub outline: String,
+    /// The source around the definitions, `context_lines` on either side of
+    /// each definition's line, as one excerpt where two meet: no line is
+    /// shown twice. Absent with `context_lines` 0, and when the file could
+    /// not be read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub entity_contexts: Vec<EntityContext>,
+    pub excerpts: Vec<Excerpt>,
 }
 
-/// A source excerpt surrounding one entity definition.
+/// Consecutive lines of a file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EntityContext {
-    pub name: String,
-    pub entity_type: String,
-    /// 1-indexed line of the entity definition.
-    pub line: u32,
-    /// 1-indexed line of the first line in `snippet`.
-    pub snippet_start_line: u32,
-    /// The excerpt, each line as `<line><TAB><text>`.
-    pub snippet: String,
+pub struct Excerpt {
+    /// The first line's, counted from 1.
+    pub start_line: u32,
+    /// The lines, each as `<line><TAB><text>`.
+    pub text: String,
 }

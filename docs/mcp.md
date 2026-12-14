@@ -279,8 +279,8 @@ Take parameters from the live `tools/list` schema; the tables below mirror it.
   The search tools' `start_line`, `end_line` and `line_number` count from 1 too.
 - **Numbered excerpts.** Source text in an answer comes numbered as agents'
   file readers number a file: each line as `<line><TAB><text>`, its line in the
-  file counted from 1 — `semantic_search`'s `body_preview`, `get_file_context`'s
-  `snippet` and `describe_file`'s `content_preview`. Cite a line inside one by
+  file counted from 1 — `semantic_search`'s `body_preview`, the `text` of
+  `get_file_context`'s `excerpts` and `describe_file`'s `content_preview`. Cite a line inside one by
   its number rather than counting from `start_line`. A body Devscriptor cut short
   ends with an unnumbered `... (truncated)` line.
 - **Three different path parameters**, one per tool family:
@@ -626,7 +626,7 @@ entities. See [Context Graph](context-graph.md) for the full reference.
 | --- | --- | --- |
 | `describe_file` | `file_path`\*, `include_content` | Describe a file's contents |
 | `describe_modification` | `file_path`\*, `original_content`\*, `modified_content`\* | Describe what a modification would do |
-| `get_file_context` | `file_path`\*, `context_lines` | A file's entities with a source excerpt around each, its imports, and the files the graph connects it to |
+| `get_file_context` | `file_path`\*, `context_lines` | What a file holds: an outline of its entities, its imports, and the files the graph connects it to; with `context_lines`, the source around each definition |
 | `validate_file_edit` | `file_path`\*, `original_content` | Validate a file edit with context |
 | `query_with_context` | `query`\*, `entity_type`, `file_path`, `force_broad_search` | Query with context awareness |
 
@@ -634,11 +634,20 @@ entities. See [Context Graph](context-graph.md) for the full reference.
 `os as system`, `helper from util`, `* from module`; up to 100), its
 `dependencies` — the files whose entities its own call, inherit from, implement,
 use, reference or override — and its `related_files`, the files whose entities do
-so to its own (up to 50 each). Its `context_lines` (default `10`) is the number of
-source lines included on either side of each entity's definition, returned in
-`entity_contexts[]` as `{name, entity_type, line, snippet_start_line, snippet}`,
-each snippet line numbered. Snippets are clamped to the file's bounds and capped at
-50 entities.
+so to its own (up to 50 each). Its `outline` lists what the file defines, in
+order, one line for each entity, tab-separated: the lines it spans (`124-127`, or
+`40` for one), its name (`Job.add_hook` for a member) and the line that defines it,
+as written — up to 500 entities, the file's own module left out:
+
+```text
+43-838	Job	class Job:
+124-127	Job.add_hook	def add_hook(self, event: TrialEvent, callback: HookCallback) -> "Job":
+```
+
+`context_lines` (default `0`) adds `excerpts[]`, `{start_line, text}`: that many
+source lines on either side of each definition's line, each line numbered, and
+one excerpt where two windows meet, so no line is shown twice. To read code, read
+the lines the outline gives.
 
 `describe_modification` parses both contents and matches their entities by
 identity — kind, enclosing scope and name, and parameters for overloads — naming a

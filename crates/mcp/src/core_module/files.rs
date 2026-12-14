@@ -6,13 +6,17 @@ use tracing::{info, warn};
 
 use super::{CoreModule, ToolError, ToolResult, ok_json};
 use crate::tools::{
-    DescribeFileResponse, DescribeModificationResponse, EntityContext, EntitySummary,
+    DescribeFileResponse, DescribeModificationResponse, EntitySummary, Excerpt,
     GetFileContextResponse,
 };
 
-/// Maximum number of entities for which a source snippet is produced, so a very
-/// large file cannot blow up the tool response.
-const MAX_ENTITY_CONTEXTS: usize = 50;
+/// The most entities a `get_file_context` outline lists.
+const MAX_OUTLINE: usize = 500;
+/// The most characters of a definition's line an outline shows.
+const MAX_SIGNATURE: usize = 200;
+/// How many lines past an entity's start its defining line is looked for:
+/// past decorators, attributes and a doc comment the entity begins with.
+const SIGNATURE_SCAN_LINES: usize = 4;
 /// The most imports `get_file_context` lists.
 const FILE_CONTEXT_IMPORTS: usize = 100;
 /// The most files `get_file_context` lists of each kind.
@@ -33,50 +37,125 @@ fn describe_import(import: &devscriptor_core::parser::ImportInfo) -> String {
     }
 }
 
-impl CoreModule {
-    /// Build a source excerpt around each entity's definition line.
-    ///
-    /// Returns an empty vector when the file cannot be read (the entity graph is
-    /// still useful without snippets). Lines are 1-indexed, matching the entity
-    /// locations stored in the graph.
-    async fn build_entity_contexts(
-        file_path: &str,
-        entities: &[devscriptor_core::entities::Entity],
-        context_lines: usize,
-    ) -> Vec<EntityContext> {
-        let Ok(content) = Self::read_limited(file_path, 1024 * 1024).await else {
-            return Vec::new();
-        };
-        let lines: Vec<&str> = content.lines().collect();
-        if lines.is_empty() {
-            return Vec::new();
-        }
+/// What `entity` is a member of, or nested in, where the index records it.
+fn owner_of(entity: &devscriptor_core::entities::Entity) -> Option<String> {
+    use devscriptor_core::entities::Entity;
+    match entity {
+        Entity::Function(f) => f.parent_class.clone().or_else(|| f.parent_function.clone()),
+        Entity::Enum(e) => e.parent_class.clone(),
+        Entity::Constant(c) => c.parent_class.clone(),
+        _ => None,
+    }
+}
 
-        entities
+/// The line among `lines` (0-based `index` onward) that defines `name`:
+/// the first of the next few holding it, else the entity's first line;
+/// trimmed, and cut to [`MAX_SIGNATURE`] characters.
+fn signature(lines: &[&str], index: usize, name: &str) -> String {
+    let line = lines
+        .iter()
+        .skip(index)
+        .take(SIGNATURE_SCAN_LINES)
+        .find(|line| line.contains(name))
+        .or_else(|| lines.get(index))
+        .map_or("", |line| line.trim());
+    match line.char_indices().nth(MAX_SIGNATURE) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
+/// The file's outline, whether it was cut at [`MAX_OUTLINE`] entities, and,
+/// with `context_lines` above 0, the excerpts around its definitions
+/// ([`GetFileContextResponse`]). `lines` is the file's text, empty when it
+/// could not be read: the outline then has no signatures, and there are no
+/// excerpts.
+fn outline_and_excerpts(
+    entities: &[devscriptor_core::entities::Entity],
+    lines: &[&str],
+    context_lines: usize,
+) -> (String, bool, Vec<Excerpt>) {
+    use devscriptor_core::entities::Entity;
+    let mut entities: Vec<_> = entities
+        .iter()
+        // The file's own module spans it whole: its outline is the rest.
+        .filter(|e| {
+            let location = e.location();
+            !(matches!(e, Entity::Module(_))
+                && location.start_line <= 1
+                && location.end_line as usize >= lines.len())
+        })
+        .collect();
+    entities.sort_by_key(|e| {
+        (
+            e.location().start_line,
+            std::cmp::Reverse(e.location().end_line),
+        )
+    });
+    let cut = entities.len() > MAX_OUTLINE;
+    entities.truncate(MAX_OUTLINE);
+
+    let outline = entities
+        .iter()
+        .map(|e| {
+            let location = e.location();
+            let span = if location.end_line > location.start_line {
+                format!("{}-{}", location.start_line, location.end_line)
+            } else {
+                location.start_line.to_string()
+            };
+            let name = match owner_of(e) {
+                Some(owner) => format!("{owner}.{}", e.name()),
+                None => e.name().to_string(),
+            };
+            let index = (location.start_line as usize).saturating_sub(1);
+            format!("{span}\t{name}\t{}", signature(lines, index, e.name()))
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut excerpts = Vec::new();
+    if context_lines > 0 && !lines.is_empty() {
+        // Each definition line's window, merged where windows meet or touch.
+        let mut windows: Vec<(usize, usize)> = entities
             .iter()
-            .take(MAX_ENTITY_CONTEXTS)
-            .filter_map(|entity| {
-                let start_line = entity.location().start_line;
-                // Entity lines are 1-indexed; a 0 means "unknown".
-                let index = usize::try_from(start_line).ok()?.checked_sub(1)?;
-                if index >= lines.len() {
-                    return None;
-                }
-                let first = index.saturating_sub(context_lines);
-                let last = (index + context_lines).min(lines.len() - 1);
-
-                let snippet_start_line = u32::try_from(first + 1).unwrap_or(1);
-                Some(EntityContext {
-                    name: entity.name().to_string(),
-                    entity_type: entity.entity_type().to_string(),
-                    line: start_line,
-                    snippet_start_line,
-                    snippet: number_lines(&lines[first..=last].join("\n"), snippet_start_line),
+            .filter_map(|e| {
+                let index = usize::try_from(e.location().start_line)
+                    .ok()?
+                    .checked_sub(1)?;
+                (index < lines.len()).then(|| {
+                    (
+                        index.saturating_sub(context_lines),
+                        index.saturating_add(context_lines).min(lines.len() - 1),
+                    )
                 })
             })
-            .collect()
+            .collect();
+        windows.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (first, last) in windows {
+            match merged.last_mut() {
+                Some((_, end)) if first <= *end + 1 => *end = (*end).max(last),
+                _ => merged.push((first, last)),
+            }
+        }
+        excerpts = merged
+            .into_iter()
+            .map(|(first, last)| {
+                let start_line = u32::try_from(first + 1).unwrap_or(u32::MAX);
+                Excerpt {
+                    start_line,
+                    text: number_lines(&lines[first..=last].join("\n"), start_line),
+                }
+            })
+            .collect();
     }
+    (outline, cut, excerpts)
+}
 
+impl CoreModule {
     pub(super) async fn describe_file(
         &self,
         arguments: Option<Value>,
@@ -228,13 +307,12 @@ impl CoreModule {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidParams("Missing 'file_path' argument".into()))?;
 
-        // Number of source lines to include on either side of each entity's
-        // definition line. `0` returns just the definition line itself.
+        // Source lines to show on either side of each definition's line,
+        // beside the outline; none by default.
         let context_lines = args
             .get("context_lines")
             .and_then(serde_json::Value::as_u64)
-            .map(|v| v as usize)
-            .unwrap_or(10);
+            .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
 
         // Resolved as `describe_file` resolves it: a relative path names a file
         // in the project, and the index stores absolute paths. Queried as given,
@@ -266,16 +344,31 @@ impl CoreModule {
                     .await
                     .map_err(|e| ToolError::Internal(e.to_string()))?;
 
-                let entity_contexts =
-                    Self::build_entity_contexts(file_path, &entities, context_lines).await;
+                // The entity graph is still of use when the file cannot be
+                // read: the outline then has no signatures.
+                let content = Self::read_limited(file_path, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let lines: Vec<&str> = content.lines().collect();
+                let (outline, cut, excerpts) =
+                    outline_and_excerpts(&entities, &lines, context_lines);
+                let context_summary = if !cut {
+                    format!("File contains {} entities", entities.len())
+                } else {
+                    format!(
+                        "File contains {} entities; the outline lists the first {MAX_OUTLINE}",
+                        entities.len()
+                    )
+                };
 
                 let response = GetFileContextResponse {
                     file_path: file_path.to_string(),
                     imports,
                     dependencies: connected.depends_on,
                     related_files: connected.depended_on_by,
-                    context_summary: format!("File contains {} entities", entities.len()),
-                    entity_contexts,
+                    context_summary,
+                    outline,
+                    excerpts,
                 };
 
                 ok_json(&response)
