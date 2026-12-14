@@ -129,10 +129,13 @@ pub struct FunctionInfo {
     pub docstring: Option<String>,
 }
 
-/// Class information response
+/// A type definition in a `search_classes` answer: a class, struct, enum,
+/// interface, trait, type alias, union or contract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassInfo {
     pub name: String,
+    /// Which kind of type it is: its entity type (`class`, `struct`, …).
+    pub kind: String,
     pub file_path: String,
     pub start_line: u32,
     pub end_line: u32,

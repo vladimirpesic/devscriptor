@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::database::connection::ConnectionPool;
 use crate::database::vector;
 use crate::embeddings::EmbeddingService;
-use crate::entities::{Entity, EntityId, Relationship};
+use crate::entities::{Entity, EntityId, Relationship, TYPE_DEFINITIONS};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -66,10 +66,12 @@ fn classify_match_type(score: f64) -> &'static str {
 /// Search options for entity queries
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
-    /// Enable fuzzy matching
+    /// Enable fuzzy matching: the name contains the query, and a name equal
+    /// to it comes first
     pub fuzzy: bool,
-    /// Filter by entity type
-    pub entity_type: Option<String>,
+    /// Entity types to keep ([`Entity::entity_type`] strings); empty keeps
+    /// every type
+    pub entity_types: Vec<String>,
     /// Filter by language
     pub language: Option<String>,
     /// Filter by file path pattern
@@ -506,61 +508,60 @@ impl CodebaseSearcher {
         self.embedding_service.as_ref()
     }
 
-    /// Search for functions by name
-    ///
-    /// # Errors
-    /// Returns an error if the database operation fails
-    /// Search for entities by type and name with optional limit and offset.
+    /// Entities of the given types whose name contains `identifier`, with
+    /// optional limit and offset. `fuzzy` puts a name equal to `identifier`
+    /// first; otherwise the names come in order.
     async fn search_entities_by_type(
         &self,
-        entity_type: &str,
+        entity_types: &'static [&'static str],
         identifier: &str,
         fuzzy: bool,
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<Vec<Entity>> {
         let pool = self.pool.clone();
-        let entity_type = entity_type.to_string();
         let identifier = identifier.to_string();
 
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let query = format!("%{}%", escape_like(&identifier));
-
-            let sql_limit = limit
-                .and_then(|l| i64::try_from(l).ok())
-                .map_or(String::new(), |l| format!(" LIMIT {l}"));
-            let sql_offset = offset
-                .and_then(|o| i64::try_from(o).ok())
-                .map_or(String::new(), |o| format!(" OFFSET {o}"));
-            let sql_pagination = format!("{}{}", sql_limit, sql_offset);
-
-            let entities = if fuzzy && !identifier.is_empty() {
-                let sql = format!(
-                    "SELECT type, data \
-                     FROM entities \
-                     WHERE type = ?1 AND name LIKE ?2 ESCAPE '\\' \
-                     ORDER BY \
-                         CASE WHEN name = ?3 THEN 0 ELSE 1 END, \
-                         name{}",
-                    sql_pagination,
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_map([&entity_type, &query, &identifier], Self::row_to_entity)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+            let types = vec!["?"; entity_types.len()].join(", ");
+            let mut params: Vec<rusqlite::types::Value> = entity_types
+                .iter()
+                .map(|t| rusqlite::types::Value::Text((*t).to_string()))
+                .collect();
+            params.push(rusqlite::types::Value::Text(format!(
+                "%{}%",
+                escape_like(&identifier)
+            )));
+            let order = if fuzzy && !identifier.is_empty() {
+                params.push(rusqlite::types::Value::Text(identifier.clone()));
+                "CASE WHEN name = ? THEN 0 ELSE 1 END, name"
             } else {
-                let sql = format!(
-                    "SELECT type, data \
-                     FROM entities \
-                     WHERE type = ?1 AND (?2 = '' OR name LIKE ?2 ESCAPE '\\') \
-                     ORDER BY name{}",
-                    sql_pagination,
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_map([&entity_type, &query], Self::row_to_entity)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                "name"
             };
+            let mut sql = format!(
+                "SELECT type, data FROM entities \
+                 WHERE type IN ({types}) AND name LIKE ? ESCAPE '\\' \
+                 ORDER BY {order}"
+            );
+            let limit = limit.and_then(|l| i64::try_from(l).ok());
+            if let Some(limit) = limit {
+                sql.push_str(" LIMIT ?");
+                params.push(rusqlite::types::Value::Integer(limit));
+            }
+            if let Some(offset) = offset.and_then(|o| i64::try_from(o).ok()) {
+                // SQLite takes an offset only after a limit; -1 is none.
+                if limit.is_none() {
+                    sql.push_str(" LIMIT -1");
+                }
+                sql.push_str(" OFFSET ?");
+                params.push(rusqlite::types::Value::Integer(offset));
+            }
 
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let entities = stmt
+                .query_map(rusqlite::params_from_iter(&params), Self::row_to_entity)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(entities)
         })
         .await
@@ -578,11 +579,13 @@ impl CodebaseSearcher {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<Vec<Entity>> {
-        self.search_entities_by_type("function", identifier, fuzzy, limit, offset)
+        self.search_entities_by_type(&["function"], identifier, fuzzy, limit, offset)
             .await
     }
 
-    /// Search for classes by name with optional pagination.
+    /// Search for classes and the other type definitions — structs, enums,
+    /// interfaces, traits, type aliases, unions, contracts
+    /// ([`TYPE_DEFINITIONS`]) — by name, with optional pagination.
     ///
     /// # Errors
     /// Returns an error if the database operation fails
@@ -593,7 +596,7 @@ impl CodebaseSearcher {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<Vec<Entity>> {
-        self.search_entities_by_type("class", identifier, fuzzy, limit, offset)
+        self.search_entities_by_type(TYPE_DEFINITIONS, identifier, fuzzy, limit, offset)
             .await
     }
 
@@ -883,9 +886,15 @@ impl CodebaseSearcher {
             }
 
             // Add type filter
-            if let Some(et) = options.entity_type {
-                sql.push_str(" AND type = ?");
-                params.push(rusqlite::types::Value::Text(et));
+            if !options.entity_types.is_empty() {
+                let types = vec!["?"; options.entity_types.len()].join(", ");
+                sql.push_str(&format!(" AND type IN ({types})"));
+                params.extend(
+                    options
+                        .entity_types
+                        .into_iter()
+                        .map(rusqlite::types::Value::Text),
+                );
             }
 
             // Add language filter
@@ -903,18 +912,25 @@ impl CodebaseSearcher {
                 )));
             }
 
-            // Add sorting
+            // Add sorting. A fuzzy search puts a name equal to the query first,
+            // so that a limit cannot leave it out behind names that merely
+            // contain it.
+            sql.push_str(" ORDER BY ");
+            if options.fuzzy && !query_for_score.is_empty() {
+                sql.push_str("CASE WHEN name = ? THEN 0 ELSE 1 END, ");
+                params.push(rusqlite::types::Value::Text(query_for_score.clone()));
+            }
             match options.sort_by.as_deref() {
                 Some("name") => {
-                    sql.push_str(" ORDER BY name ");
+                    sql.push_str("name ");
                     sql.push_str(if options.sort_asc { "ASC" } else { "DESC" });
                 }
                 Some("created") => {
-                    sql.push_str(" ORDER BY created_at ");
+                    sql.push_str("created_at ");
                     sql.push_str(if options.sort_asc { "ASC" } else { "DESC" });
                 }
                 _ => {
-                    sql.push_str(" ORDER BY name ASC");
+                    sql.push_str("name ASC");
                 }
             }
 
@@ -926,6 +942,10 @@ impl CodebaseSearcher {
                 ));
             }
             if let Some(offset) = options.offset {
+                // SQLite takes an offset only after a limit; -1 is none.
+                if options.limit.is_none() {
+                    sql.push_str(" LIMIT -1");
+                }
                 sql.push_str(" OFFSET ?");
                 params.push(rusqlite::types::Value::Integer(
                     i64::try_from(offset).unwrap_or(0),
@@ -1060,6 +1080,212 @@ mod tests {
             updated_at: OffsetDateTime::now_utc(),
         });
         db.insert_entities(&[entity]).await.expect("insert entity");
+    }
+
+    /// Insert a dummy file row (required by FK) for `entity`, and the entity.
+    async fn seed(db: &Database, entity: Entity) {
+        use crate::database::operations::upsert_file;
+        use crate::entities::FileInfo;
+
+        let file = FileInfo {
+            id: EntityId::new_v4(),
+            path: entity.file_path().to_string(),
+            language: entity.language().to_string(),
+            size_bytes: 100,
+            line_count: 10,
+            checksum: "abc".to_string(),
+            last_modified: OffsetDateTime::now_utc(),
+            entities: vec![],
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        };
+        upsert_file(db.conn_pool(), &file)
+            .await
+            .expect("upsert file");
+        db.insert_entities(&[entity]).await.expect("insert entity");
+    }
+
+    /// A Go-style struct named `name`, in a file of its own.
+    fn a_struct(name: &str) -> Entity {
+        Entity::Struct(crate::entities::Struct {
+            id: EntityId::new_v4(),
+            name: name.to_string(),
+            file_path: format!("/test/{name}.go"),
+            body: format!("type {name} struct {{}}"),
+            location: SourceLocation::new(1, 5, 1, 20),
+            language: "go".to_string(),
+            fields: None,
+            methods: Some(vec!["Close".to_string()]),
+            docstring: None,
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        })
+    }
+
+    /// One type definition of each kind a typed language has without classes,
+    /// and a function, all with `Shape` in their names.
+    fn shapes() -> Vec<Entity> {
+        let now = OffsetDateTime::now_utc();
+        let location = SourceLocation::new(1, 0, 2, 0);
+        vec![
+            a_struct("ShapeStruct"),
+            Entity::Interface(crate::entities::Interface {
+                id: EntityId::new_v4(),
+                name: "ShapeInterface".to_string(),
+                file_path: "/test/shape_interface.ts".to_string(),
+                body: "interface ShapeInterface {}".to_string(),
+                location,
+                language: "typescript".to_string(),
+                methods: None,
+                properties: None,
+                extends: None,
+                docstring: None,
+                created_at: now,
+                updated_at: now,
+            }),
+            Entity::Trait(crate::entities::Trait {
+                id: EntityId::new_v4(),
+                name: "ShapeTrait".to_string(),
+                file_path: "/test/shape_trait.rs".to_string(),
+                body: "trait ShapeTrait {}".to_string(),
+                location,
+                language: "rust".to_string(),
+                methods: Some(vec!["area".to_string()]),
+                docstring: None,
+                created_at: now,
+                updated_at: now,
+            }),
+            Entity::Enum(crate::entities::Enum {
+                id: EntityId::new_v4(),
+                name: "ShapeEnum".to_string(),
+                file_path: "/test/shape_enum.rs".to_string(),
+                body: "enum ShapeEnum {}".to_string(),
+                location,
+                language: "rust".to_string(),
+                variants: None,
+                parent_class: None,
+                backed_type: None,
+                implements: None,
+                methods: None,
+                docstring: None,
+                created_at: now,
+                updated_at: now,
+            }),
+            Entity::TypeAlias(crate::entities::TypeAlias {
+                id: EntityId::new_v4(),
+                name: "ShapeAlias".to_string(),
+                file_path: "/test/shape_alias.ts".to_string(),
+                body: "type ShapeAlias = number".to_string(),
+                location,
+                language: "typescript".to_string(),
+                aliased_type: "number".to_string(),
+                docstring: None,
+                created_at: now,
+                updated_at: now,
+            }),
+        ]
+    }
+
+    /// `search_classes` finds every kind of type definition, not classes
+    /// alone: a Go or Rust codebase has structs, enums and traits, and a
+    /// TypeScript one interfaces and type aliases. Functions stay out.
+    #[tokio::test]
+    async fn search_classes_finds_every_kind_of_type_definition() {
+        let (_dir, db) = make_test_db();
+        for entity in shapes() {
+            seed(&db, entity).await;
+        }
+        seed_function(&db, "make_shape").await;
+
+        let searcher = CodebaseSearcher::new(db.conn_pool().clone());
+        let found = searcher
+            .search_classes("Shape", true, None, None)
+            .await
+            .expect("search");
+        let mut kinds: Vec<_> = found.iter().map(|e| (e.name(), e.entity_type())).collect();
+        kinds.sort_unstable();
+        assert_eq!(
+            kinds,
+            [
+                ("ShapeAlias", "type_alias"),
+                ("ShapeEnum", "enum"),
+                ("ShapeInterface", "interface"),
+                ("ShapeStruct", "struct"),
+                ("ShapeTrait", "trait"),
+            ]
+        );
+    }
+
+    /// A name equal to the query comes first in a fuzzy search, so a limit
+    /// cannot leave it out behind names that sort before it and merely
+    /// contain it: in the type search, and in the search with options that a
+    /// `file_path` filter takes.
+    #[tokio::test]
+    async fn an_exact_name_survives_a_limit() {
+        let (_dir, db) = make_test_db();
+        for name in ["AddBatch", "Batch", "ApplyBatch"] {
+            seed(&db, a_struct(name)).await;
+        }
+        let searcher = CodebaseSearcher::new(db.conn_pool().clone());
+
+        let found = searcher
+            .search_classes("Batch", true, Some(1), None)
+            .await
+            .expect("type search");
+        assert_eq!(
+            found.iter().map(Entity::name).collect::<Vec<_>>(),
+            ["Batch"]
+        );
+
+        let options = SearchOptions {
+            fuzzy: true,
+            entity_types: vec!["struct".to_string()],
+            file_pattern: Some("/test/".to_string()),
+            limit: Some(1),
+            ..SearchOptions::default()
+        };
+        let found = searcher
+            .search_entities("Batch", options)
+            .await
+            .expect("search with options");
+        assert_eq!(
+            found.iter().map(|r| r.entity.name()).collect::<Vec<_>>(),
+            ["Batch"]
+        );
+    }
+
+    /// An offset without a limit skips that many results; SQLite accepts an
+    /// offset only after a limit, so both searches must supply one.
+    #[tokio::test]
+    async fn an_offset_needs_no_limit() {
+        let (_dir, db) = make_test_db();
+        for name in ["AddBatch", "ApplyBatch", "Batch"] {
+            seed(&db, a_struct(name)).await;
+        }
+        let searcher = CodebaseSearcher::new(db.conn_pool().clone());
+
+        let found = searcher
+            .search_classes("Batch", false, None, Some(1))
+            .await
+            .expect("type search");
+        assert_eq!(
+            found.iter().map(Entity::name).collect::<Vec<_>>(),
+            ["ApplyBatch", "Batch"]
+        );
+
+        let options = SearchOptions {
+            entity_types: vec!["struct".to_string()],
+            offset: Some(2),
+            ..SearchOptions::default()
+        };
+        let found = searcher
+            .search_entities("", options)
+            .await
+            .expect("search with options");
+        assert_eq!(
+            found.iter().map(|r| r.entity.name()).collect::<Vec<_>>(),
+            ["Batch"]
+        );
     }
 
     /// 3.1-A: `EmbeddingService::new()` must not load the model.

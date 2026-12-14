@@ -139,7 +139,7 @@ impl CoreModule {
             "class" => searcher.search_classes(name, true, None, None).await,
             _ => {
                 let opts = devscriptor_core::search::SearchOptions {
-                    entity_type: Some(entity_type.to_string()),
+                    entity_types: vec![entity_type.to_string()],
                     ..Default::default()
                 };
                 searcher

@@ -1,5 +1,6 @@
 //! Search tool implementations: functions, classes, fuzzy, semantic
 
+use devscriptor_core::entities::{Entity, TYPE_DEFINITIONS};
 use devscriptor_core::utils::number_lines;
 use futures::StreamExt as _;
 use serde_json::{Value, json};
@@ -132,19 +133,49 @@ fn ascii_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
+/// A type definition's entry in a `search_classes` answer, with up to 10 of
+/// its methods; `None` for an entity that defines no type.
+fn class_info(entity: Entity) -> Option<ClassInfo> {
+    let kind = entity.entity_type().to_string();
+    let location = entity.location();
+    let (name, file_path, language, methods, docstring) = match entity {
+        Entity::Class(c) => (c.name, c.file_path, c.language, c.methods, c.docstring),
+        Entity::Struct(s) => (s.name, s.file_path, s.language, s.methods, s.docstring),
+        Entity::Enum(e) => (e.name, e.file_path, e.language, e.methods, e.docstring),
+        Entity::Interface(i) => (i.name, i.file_path, i.language, i.methods, i.docstring),
+        Entity::Trait(t) => (t.name, t.file_path, t.language, t.methods, t.docstring),
+        Entity::TypeAlias(t) => (t.name, t.file_path, t.language, None, t.docstring),
+        Entity::Union(u) => (u.name, u.file_path, u.language, None, u.docstring),
+        Entity::Contract(c) => (c.name, c.file_path, c.language, None, c.docstring),
+        _ => return None,
+    };
+    let methods = methods.unwrap_or_default();
+    Some(ClassInfo {
+        name,
+        kind,
+        file_path,
+        start_line: location.start_line,
+        end_line: location.end_line,
+        language,
+        method_count: methods.len(),
+        methods: methods.into_iter().take(10).collect(),
+        docstring: docstring.map(|d| d.chars().take(200).collect()),
+    })
+}
+
 impl CoreModule {
     /// Search options for a file-scoped entity search, used when `search_functions`
     /// / `search_classes` receive a `file_path` filter so the filter and the
     /// pagination are both applied by SQL rather than after truncation.
     fn entity_search_options(
-        entity_type: &str,
+        entity_types: &[&str],
         file_pattern: &str,
         limit: usize,
         offset: usize,
     ) -> devscriptor_core::search::SearchOptions {
         devscriptor_core::search::SearchOptions {
             fuzzy: true,
-            entity_type: Some(entity_type.to_string()),
+            entity_types: entity_types.iter().map(ToString::to_string).collect(),
             file_pattern: Some(file_pattern.to_string()),
             limit: Some(limit),
             offset: Some(offset),
@@ -179,7 +210,7 @@ impl CoreModule {
             Some(pattern) => searcher
                 .search_entities(
                     query,
-                    Self::entity_search_options("function", pattern, limit, offset),
+                    Self::entity_search_options(&["function"], pattern, limit, offset),
                 )
                 .await
                 .map(|results| results.into_iter().map(|r| r.entity).collect::<Vec<_>>()),
@@ -255,7 +286,7 @@ impl CoreModule {
             Some(pattern) => searcher
                 .search_entities(
                     query,
-                    Self::entity_search_options("class", pattern, limit, offset),
+                    Self::entity_search_options(TYPE_DEFINITIONS, pattern, limit, offset),
                 )
                 .await
                 .map(|results| results.into_iter().map(|r| r.entity).collect::<Vec<_>>()),
@@ -267,28 +298,7 @@ impl CoreModule {
         };
         match entities {
             Ok(entities) => {
-                let classes: Vec<ClassInfo> = entities
-                    .into_iter()
-                    .filter_map(|e| {
-                        if let devscriptor_core::entities::Entity::Class(c) = e {
-                            let methods: Vec<String> = c.methods.unwrap_or_default();
-                            let method_count = methods.len();
-
-                            Some(ClassInfo {
-                                name: c.name,
-                                file_path: c.file_path,
-                                start_line: c.location.start_line,
-                                end_line: c.location.end_line,
-                                language: c.language,
-                                method_count,
-                                methods: methods.into_iter().take(10).collect(),
-                                docstring: c.docstring.map(|d| d.chars().take(200).collect()),
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let classes: Vec<ClassInfo> = entities.into_iter().filter_map(class_info).collect();
 
                 let returned = classes.len();
 

@@ -1029,15 +1029,25 @@ impl std::str::FromStr for RelationshipType {
     }
 }
 
+/// The [`Entity::entity_type`] strings of type definitions: what a type
+/// annotation, a supertype or an `impl … for` names. A constructor named after
+/// its class is a `function`, not one.
+pub const TYPE_DEFINITIONS: &[&str] = &[
+    "class",
+    "struct",
+    "enum",
+    "interface",
+    "trait",
+    "type_alias",
+    "union",
+    "contract",
+];
+
 /// Whether `entity_type` (an [`Entity::entity_type`] string) is a type
-/// definition: what a type annotation, a supertype or an `impl … for` names.
-/// A constructor named after its class is a `function`, not one.
+/// definition ([`TYPE_DEFINITIONS`]).
 #[must_use]
 pub fn is_type_definition(entity_type: &str) -> bool {
-    matches!(
-        entity_type,
-        "class" | "struct" | "enum" | "interface" | "trait" | "type_alias" | "union" | "contract"
-    )
+    TYPE_DEFINITIONS.contains(&entity_type)
 }
 
 /// Represents a relationship between two entities

@@ -253,7 +253,7 @@ pub async fn search_pattern(
 
     let options = SearchOptions {
         fuzzy: true,
-        entity_type,
+        entity_types: entity_type.into_iter().collect(),
         language,
         ..SearchOptions::default()
     };

@@ -433,7 +433,7 @@ global totals.
 | --- | --- | --- |
 | `search_entities` | `query`\*, `entity_type`, `limit` | Search entity **names**; `entity_type` filters in SQL. Use `semantic_search` to match on body text |
 | `search_functions` | `query`\*, `file_path`, `limit`, `offset` | Search functions by name |
-| `search_classes` | `query`\*, `file_path`, `limit`, `offset` | Search classes/types by name |
+| `search_classes` | `query`\*, `file_path`, `limit`, `offset` | Search type definitions by name: classes, structs, enums, interfaces, traits, type aliases, unions and contracts; each match's `kind` names which |
 | `fuzzy_search` | `query`\*, `limit` | Typo-tolerant fuzzy search over entity names (scores every candidate, not a substring match) |
 | `semantic_search` | `query`\*, `entity_type`, `limit` | Semantic search. `entity_type` is an optional filter — **omit it to search every kind**; naming one narrows to it |
 | `generate_embeddings` | `force`, `batch_size` | Generate and store embedding vectors for the entities missing them that the embedding selection picks (idempotent) |

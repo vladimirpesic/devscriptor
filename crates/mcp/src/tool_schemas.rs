@@ -94,7 +94,8 @@ pub static CORE_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         Tool::new(
             "search_classes",
-            "Search for classes and types by name",
+            "Search for classes and the other type definitions by name: structs, enums, \
+             interfaces, traits, type aliases, unions, contracts; each match's `kind` says which",
             to_arc_map(&SEARCH_CLASSES_SCHEMA),
         ),
         Tool::new(
@@ -421,7 +422,7 @@ pub static SEARCH_CLASSES_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Search query for class names"
+                "description": "A type's name, or part of it"
             },
             "limit": {
                 "type": "number",

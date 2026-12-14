@@ -124,3 +124,88 @@ async fn search_results_carry_the_lines_of_each_match() {
         assert_eq!(hit["end_line"], 6, "{tool}: {hit}");
     }
 }
+
+/// `search_classes` answers with every kind of type definition the parsers
+/// find, each match naming its `kind`: Go and Rust have no classes, so a
+/// class-only search found none of their types. The same holds with a
+/// `file_path` filter, which takes another path through the search.
+#[tokio::test]
+async fn search_classes_finds_the_types_of_languages_without_classes() {
+    let (module, dir) = setup();
+    std::fs::write(
+        dir.path().join("batch.go"),
+        "package batch\n\ntype Batch struct {\n\tsize int\n}\n\n\
+         type Committer interface {\n\tCommit() error\n}\n",
+    )
+    .expect("write");
+    std::fs::write(
+        dir.path().join("shape.rs"),
+        "pub trait Shape {\n    fn area(&self) -> f64;\n}\n\n\
+         pub enum ShapeKind {\n    Circle,\n    Square,\n}\n",
+    )
+    .expect("write");
+    std::fs::write(
+        dir.path().join("options.ts"),
+        "export interface BatchOptions {\n  size: number;\n}\n\n\
+         export type BatchSize = number;\n",
+    )
+    .expect("write");
+    let scan = module
+        .handle_tool(
+            "scan_codebase",
+            Some(json!({ "path": dir.path().to_string_lossy() })),
+        )
+        .await
+        .expect("scan");
+    let _ = text(scan);
+
+    let kinds = |arguments: serde_json::Value| {
+        let module = &module;
+        async move {
+            let answer: serde_json::Value = serde_json::from_str(&text(
+                module
+                    .handle_tool("search_classes", Some(arguments))
+                    .await
+                    .expect("search_classes"),
+            ))
+            .expect("json");
+            let mut kinds: Vec<(String, String)> = answer["classes"]
+                .as_array()
+                .expect("classes")
+                .iter()
+                .map(|c| {
+                    (
+                        c["name"].as_str().expect("name").to_string(),
+                        c["kind"].as_str().expect("kind").to_string(),
+                    )
+                })
+                .collect();
+            kinds.sort_unstable();
+            kinds
+        }
+    };
+    let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, kind)| ((*name).to_string(), (*kind).to_string()))
+            .collect()
+    };
+
+    assert_eq!(
+        kinds(json!({ "query": "Batch" })).await,
+        pairs(&[
+            ("Batch", "struct"),
+            ("BatchOptions", "interface"),
+            ("BatchSize", "type_alias"),
+        ])
+    );
+    assert_eq!(
+        kinds(json!({ "query": "Shape" })).await,
+        // The Rust parser indexes a trait as an interface.
+        pairs(&[("Shape", "interface"), ("ShapeKind", "enum")])
+    );
+    assert_eq!(
+        kinds(json!({ "query": "Commit", "file_path": "batch.go" })).await,
+        pairs(&[("Committer", "interface")])
+    );
+}

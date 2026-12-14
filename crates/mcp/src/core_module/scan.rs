@@ -100,7 +100,7 @@ impl CoreModule {
             Some(entity_type) => {
                 let options = devscriptor_core::search::SearchOptions {
                     fuzzy: true,
-                    entity_type: Some(entity_type.to_string()),
+                    entity_types: vec![entity_type.to_string()],
                     limit: Some(limit),
                     ..Default::default()
                 };
