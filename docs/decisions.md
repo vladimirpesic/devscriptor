@@ -342,6 +342,21 @@ and changes none of the server's other answers, so waiting for it before every
 hover would only slow them; and a missing check is not a clean file, which
 `checking` keeps an agent from taking it for.
 
+### rust-analyzer's own checks need the standard library's sources
+
+`get_diagnostics` leaves rust-analyzer's own findings out, syntax errors apart,
+while the toolchain the project builds with has no `rust-src` and
+`RUST_SRC_PATH` names no sources; the answer's `notice` says so. `cargo check`'s
+errors are kept.
+
+**Why:** rust-analyzer type-checks against the standard library's source code.
+Without it, it reports valid code wrong — `!` on a `bool` (E0600), an array
+passed as a slice (E0308) — and an agent told so after each edit chases errors
+that are not there, or learns to ignore real ones. `cargo check` compiles with
+`rust-std` alone, so its errors hold, and a syntax error reads no other code.
+The toolchain is asked as rust-analyzer asks it, `rustc --print sysroot` in the
+project, once for the folders a server runs with.
+
 ### Change impact reads the change from git
 
 `get_change_impact` takes the change from `git diff` against a revision (the

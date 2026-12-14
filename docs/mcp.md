@@ -725,7 +725,10 @@ saved — once for each text of it — and what it pushes is reported with what 
 answers: rust-analyzer answers with its own analysis, and pushes what the check
 a save starts finds (`cargo check`), type errors among them. The call waits for
 that check, which rust-analyzer reports as progress, up to 30 s; other requests
-do not.
+do not. Without the toolchain's `rust-src` component rust-analyzer reads no
+standard library and reports valid code wrong (`!` on a `bool`, an array passed
+as a slice): its own findings are then left out, syntax errors apart, and the
+answer's `notice` says so; `cargo check`'s are kept.
 
 - **`severity`** — `error`, `warning`, `information` or `hint`: the least severe
   diagnostics reported. `error` reports errors alone; a diagnostic the server

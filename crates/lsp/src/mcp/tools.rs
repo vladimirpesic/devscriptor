@@ -186,6 +186,11 @@ pub struct DiagnosticsResult {
     /// already.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checking: bool,
+    /// What the answer leaves out, and why: the findings of a server that
+    /// cannot check the file soundly here, such as rust-analyzer without the
+    /// Rust standard library's sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Parameters for document symbols tool.

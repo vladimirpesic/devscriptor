@@ -208,7 +208,9 @@ impl Translator {
     /// `-32601 Unhandled method`. When no push follows the file's refresh in
     /// time, the last push before it answers, and the answer says it is
     /// `stale` unless that push was empty. Diagnostics less severe than
-    /// `severity` are left out.
+    /// `severity` are left out, and so are rust-analyzer's own type checks
+    /// while it cannot read the standard library's sources, the answer's
+    /// `notice` saying so ([`super::rust_sources`]).
     ///
     /// # Errors
     ///
@@ -277,6 +279,15 @@ impl Translator {
             (pushed, stale, false)
         };
 
+        let mut notice = None;
+        let mut diagnostics = diagnostics;
+        if language_id == "rust"
+            && let Some(sysroot) = self.rust_std_sources_missing().await
+        {
+            diagnostics.retain(super::rust_sources::holds_without_std_sources);
+            notice = Some(super::rust_sources::notice(&sysroot));
+        }
+
         let least = params.severity.unwrap_or(DiagnosticSeverity::Hint);
         let diagnostics = diagnostics
             .into_iter()
@@ -312,6 +323,7 @@ impl Translator {
             diagnostics,
             stale,
             checking,
+            notice,
         })
     }
 

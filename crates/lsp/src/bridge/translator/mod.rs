@@ -46,6 +46,7 @@ use crate::mcp::tools::{
 mod convert;
 mod documents;
 mod requests;
+mod rust_sources;
 mod servers;
 #[cfg(test)]
 mod tests;
@@ -100,7 +101,14 @@ pub struct Translator {
     /// The changes on disk each running server has yet to hear of
     /// ([`Self::note_disk_changes`]).
     disk_changes: Arc<parking_lot::Mutex<DiskChangeLog>>,
+    /// What the Rust server's folders were last found to lack
+    /// ([`Self::rust_std_sources_missing`]).
+    rust_sources: Arc<tokio::sync::Mutex<Option<RustSourcesFound>>>,
 }
+
+/// The folders a Rust server was asked about, and the sysroot among them
+/// that holds no standard library sources, if one does not.
+type RustSourcesFound = (Vec<PathBuf>, Option<PathBuf>);
 
 /// Why a language's server stopped, as `get_server_status` reports it
 /// (`stop_reason`).
@@ -281,6 +289,7 @@ impl Translator {
             restarts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             stop_reasons: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             disk_changes: Arc::new(parking_lot::Mutex::new(DiskChangeLog::default())),
+            rust_sources: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -898,6 +907,37 @@ impl Translator {
             Some(root) if path.is_relative() => canonical(root).join(path),
             _ => path.to_path_buf(),
         })
+    }
+
+    /// The sysroot of a toolchain the running Rust server's folders build
+    /// with that holds no standard library sources
+    /// ([`rust_sources::missing_std_sources`]); `None` when each has them, or
+    /// no Rust server runs. The toolchains are asked once for the folders the
+    /// server runs with.
+    async fn rust_std_sources_missing(&self) -> Option<PathBuf> {
+        let folders = self.server_folders.read().await.get("rust").cloned()?;
+        let mut asked = self.rust_sources.lock().await;
+        if let Some((for_folders, missing)) = asked.as_ref()
+            && *for_folders == folders
+        {
+            return missing.clone();
+        }
+        let env = self
+            .server_config("rust")
+            .map(|config| config.env)
+            .unwrap_or_default();
+        let mut missing = None;
+        for folder in &folders {
+            missing = rust_sources::missing_std_sources(folder, &env).await;
+            if missing.is_some() {
+                break;
+            }
+        }
+        if let Some(sysroot) = &missing {
+            warn!("{}", rust_sources::notice(sysroot));
+        }
+        *asked = Some((folders, missing.clone()));
+        missing
     }
 
     /// The configuration of `language_id`'s server.

@@ -35,7 +35,10 @@ use tokio::process::Command;
 /// saves, as rust-analyzer does: they push nothing for an opened or changed
 /// document, but on a save run a check, reported as progress, that takes 0.8
 /// or 3 seconds and pushes `checked` for a document whose text holds `bad`,
-/// and an empty list for one it pushed `checked` for before.
+/// and an empty list for one it pushed `checked` for before. Mode `rust` is
+/// `check` as rust-analyzer answers it: its pull holds a type error and a
+/// syntax error of its own (`rust-analyzer` their source), and its check's
+/// push is `rustc`'s.
 const FAKE_SERVER: &str = r#"
 import json, sys, threading, time, urllib.parse
 
@@ -67,13 +70,17 @@ def respell(uri):
     path = urllib.parse.unquote(uri[len("file://"):])
     return "file://" + urllib.parse.quote(path, safe="/").replace(".", "%2E")
 
-def diagnostic(line, message, severity=1):
-    return {"range": {"start": {"line": line, "character": 0},
-                      "end": {"line": line, "character": 1}},
-            "severity": severity, "source": "fake", "message": message}
+def diagnostic(line, message, severity=1, source="fake", code=None):
+    found = {"range": {"start": {"line": line, "character": 0},
+                       "end": {"line": line, "character": 1}},
+             "severity": severity, "source": source, "message": message}
+    if code:
+        found["code"] = code
+    return found
 
 mode = sys.argv[1]
-checks = mode in ("check", "slow-check")
+checks = mode in ("check", "slow-check", "rust")
+checker = "rustc" if mode == "rust" else "fake"
 capabilities = {"textDocumentSync": {"openClose": True, "change": 1, "save": {}} if checks else 1}
 opened = set()
 texts = {}
@@ -89,7 +96,8 @@ def check(uri):
     if "bad" in texts.get(uri, ""):
         flagged.add(uri)
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-              "params": {"uri": respell(uri), "diagnostics": [diagnostic(3, "checked")]}})
+              "params": {"uri": respell(uri),
+                         "diagnostics": [diagnostic(3, "checked", source=checker)]}})
     elif uri in flagged:
         flagged.discard(uri)
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
@@ -131,6 +139,11 @@ while True:
         if mode == "pull-unhandled":
             send({"jsonrpc": "2.0", "id": msg["id"],
                   "error": {"code": -32601, "message": "Unhandled method textDocument/diagnostic"}})
+        elif mode == "rust":
+            send({"jsonrpc": "2.0", "id": msg["id"],
+                  "result": {"kind": "full", "items": [
+                      diagnostic(1, "type", source="rust-analyzer", code="E0600"),
+                      diagnostic(2, "syntax", source="rust-analyzer", code="syntax-error")]}})
         else:
             send({"jsonrpc": "2.0", "id": msg["id"],
                   "result": {"kind": "full", "items": [diagnostic(2, "pulled")]}})
@@ -558,4 +571,72 @@ async fn readiness_does_not_wait_for_a_check() {
         started.elapsed()
     );
     let _ = child.kill().await;
+}
+
+/// rust-analyzer without the Rust standard library's sources reports valid
+/// code wrong: its own findings are left out, but for a syntax error, and the
+/// answer's `notice` says why, while `cargo check`'s are kept. With the
+/// sources — in the sysroot, or where `RUST_SRC_PATH` names — every finding
+/// is reported, and there is no notice.
+#[cfg(unix)]
+#[tokio::test]
+async fn rust_analyzers_own_checks_need_the_standard_librarys_sources() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for with_sources in [false, true] {
+        let scratch = scratch();
+        let project = scratch.script.parent().unwrap().to_path_buf();
+        std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"cart\"\n").unwrap();
+        let document = project.join("main.rs");
+        std::fs::write(&document, "fn main() {\n    bad\n}\n").unwrap();
+        let sysroot = project.join("toolchain");
+        std::fs::create_dir_all(&sysroot).unwrap();
+        let rustc = project.join("rustc");
+        std::fs::write(&rustc, format!("#!/bin/sh\necho '{}'\n", sysroot.display())).unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sources = if with_sources {
+            let sources = project.join("library");
+            std::fs::create_dir_all(&sources).unwrap();
+            sources.display().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut config = server_config(&scratch.script, "rust");
+        config.language_id = "rust".into();
+        config.extensions = vec!["rs".into()];
+        config.env = HashMap::from([
+            ("RUSTC".to_string(), rustc.display().to_string()),
+            ("RUST_SRC_PATH".to_string(), sources),
+        ]);
+        let mut translator = Translator::new(Config {
+            workspace: WorkspaceConfig::default(),
+            servers: vec![config],
+            lifecycle: LifecycleConfig::default(),
+        });
+        translator.set_workspace_roots(vec![project.clone()]);
+        let result = translator
+            .handle_diagnostics(DiagnosticsParams {
+                file_path: document.display().to_string(),
+                ..DiagnosticsParams::default()
+            })
+            .await
+            .unwrap();
+        translator.shutdown().await;
+
+        let found: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        if with_sources {
+            assert_eq!(found, ["type", "syntax", "checked"]);
+            assert_eq!(result.notice, None);
+        } else {
+            assert_eq!(found, ["syntax", "checked"]);
+            let notice = result.notice.expect("a notice");
+            assert!(notice.contains(&sysroot.display().to_string()), "{notice}");
+            assert!(notice.contains("rustup component add rust-src"), "{notice}");
+        }
+    }
 }

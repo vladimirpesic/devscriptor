@@ -265,7 +265,12 @@ first request reliable:
   saves — rust-analyzer — is told the file is saved, once for each text of it,
   and the check that starts is waited for: rust-analyzer answers with its own
   analysis and pushes what `cargo check` finds, type errors among them, and
-  `get_diagnostics` reports both.
+  `get_diagnostics` reports both. When the toolchain the project builds with
+  has no `rust-src` (`rustc --print sysroot` holds no
+  `lib/rustlib/src/rust/library`, and `RUST_SRC_PATH` names no directory),
+  rust-analyzer's own analysis reads no standard library and reports valid code
+  wrong; its findings are then left out, syntax errors apart, and the answer's
+  `notice` says why.
 
 And these keep a session going:
 
@@ -471,6 +476,7 @@ language; see [CLI](cli.md#definition).
 | `no symbol named '…'` | A `name` neither the index nor the named file's code has: check its spelling, pass the `file_path` of a file that uses it, or give a position (`file_path`, `line`, `character`) |
 | ``no `…` that `…` names`` | A qualified `name` whose qualifier owns none of the symbol's definitions and is written nowhere: the answer lists the definitions, to name one or pass its `file_path` |
 | `… the workspace is not indexed` | A `name` asked of an empty index: scan the codebase, or give a position |
+| `notice`: `rust-analyzer cannot read the Rust standard library's sources` | The toolchain has no `rust-src`: `rustup component add rust-src` (for the toolchain the project's `rust-toolchain.toml` names, if any), then restart the server. Until then `get_diagnostics` reports syntax errors and `cargo check`'s errors only |
 | A request times out | A slow operation, or a server still indexing: raise `timeout_seconds`, or retry once indexing settles |
 | A server is not found | `devscriptor lsp status` shows where each server resolves, or why it does not |
 
