@@ -164,7 +164,7 @@ impl Drop for Server {
 }
 
 #[test]
-fn mcp_server_starts_and_serves_all_75_tools_without_any_language_server() {
+fn mcp_server_starts_and_serves_all_76_tools_without_any_language_server() {
     for startup in ["eager", "lazy"] {
         let workspace = rust_workspace();
         let data_home = TempDir::new().unwrap();
