@@ -860,6 +860,14 @@ and `get_relationships` for an entity and its calls, `get_definition` and
 tools on demand should load these first, or keep them loaded: a model reaches
 first for the tools it holds, and leaves a tool it must load first mostly unused.
 
+Six of them say so themselves: `semantic_search`, `search_functions`,
+`search_classes`, `get_file_context`, `get_entity_details` and `get_references`
+carry `"_meta": { "anthropic/alwaysLoad": true }` in `tools/list`. Claude Code,
+which keeps MCP tools behind its tool search, loads these six with the session and
+the others when Claude searches for them. A client that does not know the key
+ignores it. To keep all 76 behind the search in Claude Code, add
+`"alwaysLoad": false` to the server's entry (Claude Code 2.1.287 or later).
+
 **Claude Desktop / Claude Code / Cline:**
 
 ```json

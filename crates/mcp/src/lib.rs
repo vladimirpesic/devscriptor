@@ -47,6 +47,9 @@ pub use tools::{
 // ============================================================================
 
 #[cfg(feature = "rmcp-sdk")]
+pub mod tool_loading;
+
+#[cfg(feature = "rmcp-sdk")]
 pub mod unified_server;
 
 #[cfg(feature = "rmcp-sdk")]

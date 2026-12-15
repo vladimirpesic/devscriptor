@@ -28,6 +28,7 @@ decision here is a change of design, not a fix.
   - [The VS Code extension is an MCP client](#the-vs-code-extension-is-an-mcp-client)
   - [One project configuration file, of settings that act](#one-project-configuration-file-of-settings-that-act)
   - [The instructions say where to start](#the-instructions-say-where-to-start)
+  - [Six tools ask to be loaded upfront](#six-tools-ask-to-be-loaded-upfront)
 - [Code patterns](#code-patterns)
 - [Deliberate choices that look like mistakes](#deliberate-choices-that-look-like-mistakes)
 - [Duplicate dependencies](#duplicate-dependencies)
@@ -498,6 +499,22 @@ descriptions costs 21 times over, on every turn. And a model told to check the
 index and the notes before it starts makes those calls on every task, while an
 answer that says when the index is missing, or that a note matches, costs a call
 only when it has something to say.
+
+### Six tools ask to be loaded upfront
+
+The tools that find code and describe what was found, `semantic_search`,
+`search_functions`, `search_classes`, `get_file_context`, `get_entity_details` and
+`get_references`, carry `"anthropic/alwaysLoad": true` in their `_meta`
+(`crates/mcp/src/tool_loading.rs`). Claude Code loads a tool so marked with the
+session, and leaves the rest behind its tool search. No other tool has a `_meta`,
+and a test keeps each of the six descriptions within the 4,096 characters Claude
+Code keeps of a tool it loads upfront.
+
+**Why:** a model reaches first for the tools it holds (see the decision above).
+Six short definitions keep the tools that start most tasks at hand for little
+context, and the other 70 cost their names until a task needs one. The mark is a
+hint, not a setting: a client that does not know the key ignores it, and a user
+who wants every tool deferred sets `"alwaysLoad": false` for the server.
 
 ## Code patterns
 

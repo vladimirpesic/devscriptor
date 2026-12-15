@@ -395,8 +395,9 @@ fn answered(outcome: Result<CallToolResult, McpError>) -> CallToolResult {
 }
 
 /// Every tool this build serves, in `tools/list` order, each annotated with
-/// what it does to its environment ([`crate::tool_annotations`]), and taking
-/// no argument its schema does not name ([`closed`]).
+/// what it does to its environment ([`crate::tool_annotations`]), taking no
+/// argument its schema does not name ([`closed`]), and, for the six a model
+/// starts with, marked to load upfront ([`crate::tool_loading`]).
 fn all_tools() -> Vec<Tool> {
     #[allow(unused_mut)]
     let mut tools = crate::tool_schemas::CORE_TOOLS.clone();
@@ -414,6 +415,7 @@ fn all_tools() -> Vec<Tool> {
             },
         )
         .map(closed)
+        .map(crate::tool_loading::load_upfront)
         .collect()
 }
 
@@ -809,5 +811,35 @@ mod tests {
         for name in ["get_definition", "get_references"] {
             assert!(text.contains(name), "{name}");
         }
+    }
+
+    /// The six tools a model starts with, those this build serves, ask to be
+    /// loaded upfront; no other tool has a `_meta`. Claude Code cuts the
+    /// description of a tool it loads upfront at 4,096 characters, so theirs
+    /// stay shorter.
+    #[test]
+    fn the_tools_a_model_starts_with_ask_to_be_loaded_upfront() {
+        use crate::tool_loading::{ALWAYS_LOAD, UPFRONT_TOOLS};
+
+        let tools = all_tools();
+        let mut marked: Vec<&str> = Vec::new();
+        for tool in &tools {
+            let Some(meta) = &tool.meta else { continue };
+            assert_eq!(meta.0.len(), 1, "{}: {meta:?}", tool.name);
+            assert_eq!(meta.0.get(ALWAYS_LOAD), Some(&json!(true)), "{}", tool.name);
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(description.chars().count() <= 4096, "{}", tool.name);
+            marked.push(&tool.name);
+        }
+        let mut expected: Vec<&str> = UPFRONT_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| tools.iter().any(|tool| tool.name == *name))
+            .collect();
+        #[cfg(feature = "lsp")]
+        assert_eq!(expected.len(), UPFRONT_TOOLS.len());
+        marked.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(marked, expected);
     }
 }

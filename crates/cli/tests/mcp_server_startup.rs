@@ -223,6 +223,26 @@ fn mcp_server_starts_and_serves_all_75_tools_without_any_language_server() {
         let rename = annotations_of("rename_symbol");
         assert_eq!(rename["readOnlyHint"], false);
         assert_eq!(rename["destructiveHint"], true);
+
+        // The six tools a model starts with ask Claude Code to load them
+        // upfront; the others are left to its tool search.
+        let mut upfront: Vec<&str> = tools
+            .iter()
+            .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true)
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        upfront.sort_unstable();
+        assert_eq!(
+            upfront,
+            [
+                "get_entity_details",
+                "get_file_context",
+                "get_references",
+                "search_classes",
+                "search_functions",
+                "semantic_search",
+            ]
+        );
     }
 }
 
