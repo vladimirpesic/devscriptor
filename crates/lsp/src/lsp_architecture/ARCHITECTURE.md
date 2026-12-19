@@ -23,6 +23,7 @@ The LSP Architecture module finds the language servers a project needs, reusing 
                   │  ~/.cache/devscriptor/        │
                   │    lsp-servers/  (installed)  │
                   │  then bundle/lsp-servers/     │
+                  │    beside the executable      │
                   └─────────────┬────────────────┘
                                 │ not found
                   ┌─────────────▼────────────────┐

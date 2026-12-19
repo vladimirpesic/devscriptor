@@ -125,7 +125,9 @@ They are found on your system or in editor extensions, installed on request
 `devscriptor-lsp.toml`. A project's own `devscriptor-lsp.toml` names commands to
 run, so it is ignored until you trust its exact content with
 `devscriptor lsp trust` (see [Language servers](lsp.md#configuration-file)).
-Install language servers only from sources you trust.
+Nor does a project supply a server binary: the bundled servers Devscriptor looks
+for are in a `bundle/lsp-servers/` beside its executable, never in the working
+directory. Install language servers only from sources you trust.
 
 ## Git
 

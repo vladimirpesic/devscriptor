@@ -2,7 +2,7 @@
 //!
 //! Provides 4-tier resolution for 21 LSP servers:
 //! 1. User configuration override
-//! 2. Bundled installation (bundle/lsp-servers/)
+//! 2. Devscriptor's own installs, then `bundle/lsp-servers/` beside the executable
 //! 3. System-wide detection (PATH, SDK paths)
 //! 4. VS Code extension detection
 
@@ -77,8 +77,9 @@ pub struct ResolutionResult {
 pub struct LspResolver {
     /// Devscriptor on-demand install directory (`~/.cache/devscriptor/lsp-servers/`)
     install_dir: PathBuf,
-    /// Bundled installation directory (shipped alongside the executable)
-    bundled_dir: PathBuf,
+    /// Bundled installation directory (shipped alongside the executable), if
+    /// there is one
+    bundled_dir: Option<PathBuf>,
     /// User configuration (optional)
     user_config: Option<UserLspConfig>,
 }
@@ -112,12 +113,17 @@ pub struct ServerOverride {
 impl LspResolver {
     /// Create a new resolver with default bundled directory
     pub fn new() -> anyhow::Result<Self> {
-        let bundled_dir = Self::default_bundled_dir()?;
-        Ok(Self {
+        Ok(Self::standard())
+    }
+
+    /// Devscriptor's own install directory, and the bundle beside the
+    /// executable if there is one.
+    fn standard() -> Self {
+        Self {
             install_dir: crate::manager::install_root(),
-            bundled_dir,
+            bundled_dir: Self::default_bundled_dir(),
             user_config: None,
-        })
+        }
     }
 
     /// Create a new resolver with a custom bundled directory.
@@ -130,7 +136,7 @@ impl LspResolver {
     pub fn with_bundled_dir(bundled_dir: PathBuf) -> Self {
         Self {
             install_dir: bundled_dir.join("__managed"),
-            bundled_dir,
+            bundled_dir: Some(bundled_dir),
             user_config: None,
         }
     }
@@ -142,7 +148,7 @@ impl LspResolver {
     pub fn with_dirs(install_dir: PathBuf, bundled_dir: PathBuf) -> Self {
         Self {
             install_dir,
-            bundled_dir,
+            bundled_dir: Some(bundled_dir),
             user_config: None,
         }
     }
@@ -154,32 +160,27 @@ impl LspResolver {
         self
     }
 
-    /// Get the default bundled installation directory
-    fn default_bundled_dir() -> anyhow::Result<PathBuf> {
-        // Check for bundle/lsp-servers relative to executable
-        let exe_path = std::env::current_exe()?;
-        let exe_dir = exe_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Could not determine executable directory"))?;
-
-        // Try several locations
-        let candidates = [
+    /// The servers shipped with the executable: the first `bundle/lsp-servers/`
+    /// directory beside it, or one or two directories above it.
+    ///
+    /// Never one under the working directory. That is the project an agent
+    /// started the server in, and a cloned repository could ship a
+    /// `bundle/lsp-servers/` of programs that would then run as its language
+    /// servers, without the trust a project's `devscriptor-lsp.toml` needs.
+    fn default_bundled_dir() -> Option<PathBuf> {
+        let exe_path = std::env::current_exe().ok()?;
+        let exe_dir = exe_path.parent()?;
+        let found = [
             exe_dir.join("bundle/lsp-servers"),
             exe_dir.join("../bundle/lsp-servers"),
             exe_dir.join("../../bundle/lsp-servers"),
-            PathBuf::from("./bundle/lsp-servers"),
-            PathBuf::from("../bundle/lsp-servers"),
-        ];
-
-        for candidate in &candidates {
-            if candidate.exists() {
-                debug!("Using bundled LSP directory: {}", candidate.display());
-                return Ok(candidate.clone());
-            }
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_dir());
+        if let Some(dir) = &found {
+            debug!("Using bundled LSP directory: {}", dir.display());
         }
-
-        // Default to standard location
-        Ok(PathBuf::from("./bundle/lsp-servers"))
+        found
     }
 
     /// Async version of [`LspResolver::resolve`] that avoids blocking the async executor
@@ -298,8 +299,9 @@ impl LspResolver {
             return Some(ResolutionResult { source, config });
         }
 
-        if let Some(path) = Self::find_server_binary(&self.bundled_dir, server_id)
-            && !Self::is_built_for_another_ruby(&self.bundled_dir, server_id)
+        if let Some(bundled_dir) = &self.bundled_dir
+            && let Some(path) = Self::find_server_binary(bundled_dir, server_id)
+            && !Self::is_built_for_another_ruby(bundled_dir, server_id)
         {
             info!("Resolved {} from bundled installation", server_id);
             let source = LspSource::Bundled(path);
@@ -728,8 +730,7 @@ fn without_own_files(value: &serde_json::Value) -> serde_json::Value {
 
 impl Default for LspResolver {
     fn default() -> Self {
-        Self::new()
-            .unwrap_or_else(|_| Self::with_bundled_dir(PathBuf::from("./bundle/lsp-servers")))
+        Self::standard()
     }
 }
 
@@ -767,6 +768,64 @@ mod tests {
     fn test_resolver_new() {
         let resolver = LspResolver::new();
         assert!(resolver.is_ok());
+    }
+
+    /// Puts the process back in the directory it was in, however the test ends.
+    struct RestoreDir(PathBuf);
+
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    /// A project's `bundle/lsp-servers/` is not where Devscriptor's servers
+    /// are shipped: a server planted there by a cloned repository is never
+    /// run, from the project's directory or from one below it.
+    #[test]
+    fn a_bundle_in_the_working_directory_is_never_used() {
+        let project = tempfile::tempdir().unwrap();
+        let bundle = project.path().join("bundle").join("lsp-servers");
+        let planted_dir = bundle.join("rust-analyzer").join("bin");
+        std::fs::create_dir_all(&planted_dir).unwrap();
+        let planted = executable(planted_dir.join("rust-analyzer"));
+        std::fs::write(&planted, b"#!/bin/sh\n").unwrap();
+        let nested = project.path().join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // Where the bundle is meant to be, the same layout resolves.
+        let shipped = LspResolver::with_dirs(project.path().join("none"), bundle.clone())
+            .resolve_from_managed("rust-analyzer")
+            .expect("a shipped bundle resolves");
+        assert_eq!(shipped.source, LspSource::Bundled(planted.clone()));
+
+        let _restore = RestoreDir(std::env::current_dir().unwrap());
+        let project_root = dunce::canonicalize(project.path()).unwrap();
+        let in_project = |path: &Path| {
+            dunce::canonicalize(path).is_ok_and(|path| path.starts_with(&project_root))
+        };
+        for dir in [project.path(), nested.as_path()] {
+            std::env::set_current_dir(dir).unwrap();
+            // Nothing in Devscriptor's own install directory can answer first.
+            let resolver = LspResolver {
+                install_dir: project.path().join("no-installs"),
+                ..LspResolver::new().unwrap()
+            };
+            if let Some(bundled) = &resolver.bundled_dir {
+                assert!(
+                    bundled.is_absolute() && !in_project(bundled),
+                    "the bundled servers are looked for in the project: {}",
+                    bundled.display()
+                );
+            }
+            if let Some(found) = resolver.resolve_from_managed("rust-analyzer") {
+                assert!(
+                    !in_project(found.source.path()),
+                    "a server planted in the project resolved: {}",
+                    found.source.path().display()
+                );
+            }
+        }
     }
 
     #[test]

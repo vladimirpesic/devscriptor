@@ -76,11 +76,11 @@ finds:
 2. **Devscriptor's own installs**: `<cache>/devscriptor/lsp-servers/<id>/` (where
    `lsp setup` installs; `<cache>` is `~/.cache` on Linux, `~/Library/Caches` on
    macOS, `%LOCALAPPDATA%` on Windows), then a `bundle/lsp-servers/` directory
-   beside the executable (or one or two directories above it, or in the working
-   directory). An install of jdtls or the Dart SDK records its version; one at
-   another version than the registry pins is passed over, with a warning, and
-   `lsp setup` replaces it. kotlin-lsp records its build too, which is used until
-   `lsp setup kotlin-lsp` replaces it with a later one.
+   beside the executable (or one or two directories above it), never one in the
+   working directory. An install of jdtls or the Dart SDK records its version;
+   one at another version than the registry pins is passed over, with a warning,
+   and `lsp setup` replaces it. kotlin-lsp records its build too, which is used
+   until `lsp setup kotlin-lsp` replaces it with a later one.
 3. **The system**: the server's command on the `PATH`, and known locations such as
    rustup's toolchains, `~/go/bin`, `~/.npm-global/bin`, LLVM's directories and
    Xcode's toolchain.
