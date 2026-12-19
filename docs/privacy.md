@@ -34,7 +34,8 @@ Devscriptor uses the network only for the following, and never sends your code.
 The default build has the `model-download` feature. The first time the model is
 needed — `devscriptor embed`, `scan --embed`, `watch --embed`, a semantic query
 (`find-similar`, `search -s semantic`) or the MCP server's `semantic_search`,
-`query_with_context` or `generate_embeddings` — Devscriptor downloads
+`query_with_context`, `search_context` with the semantic or hybrid strategy,
+`generate_embeddings` or `start_watching` with `embed` — Devscriptor downloads
 `jinaai/jina-embeddings-v2-base-code` (~160 MB) into its model cache. Later runs
 load it from there with no network access.
 

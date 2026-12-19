@@ -11,6 +11,13 @@
 //! query starts its server on first use. Changes to Devscriptor's own state —
 //! the index, context notes, analysis jobs, the watcher, running servers —
 //! are changes to the environment, like edits to files.
+//!
+//! A tool that can download something is open-world. `lsp_arch_setup`
+//! installs language servers, and every tool that runs the embedding model
+//! downloads it the first time it is needed, when it is not in the model
+//! cache yet: `semantic_search`, `query_with_context`, `search_context` with
+//! the semantic or hybrid strategy, `generate_embeddings`, and
+//! `start_watching` with `embed`.
 
 /// How a tool affects its environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +70,14 @@ const fn destroys(name: &'static str, title: &'static str, idempotent: bool) -> 
     }
 }
 
+impl ToolEffect {
+    /// The same behaviour, for a tool that can download something.
+    const fn downloads(mut self) -> Self {
+        self.open_world = true;
+        self
+    }
+}
+
 /// Every tool's behaviour, core tools first, then LSP and LSP-architecture
 /// tools.
 pub static TOOL_EFFECTS: &[ToolEffect] = &[
@@ -82,8 +97,8 @@ pub static TOOL_EFFECTS: &[ToolEffect] = &[
     read("search_functions", "Search functions"),
     read("search_classes", "Search classes and types"),
     read("fuzzy_search", "Fuzzy search"),
-    read("semantic_search", "Semantic search"),
-    adds("generate_embeddings", "Generate embeddings", true),
+    read("semantic_search", "Semantic search").downloads(),
+    adds("generate_embeddings", "Generate embeddings", true).downloads(),
     // Code quality.
     read("find_dead_code", "Find dead code"),
     read("analyze_complexity", "Analyze complexity"),
@@ -91,20 +106,22 @@ pub static TOOL_EFFECTS: &[ToolEffect] = &[
     read("get_entity_details", "Entity details"),
     read("get_relationships", "Entity relationships"),
     read("get_change_impact", "Change impact"),
-    // Context graph.
+    // Context graph. The semantic and hybrid strategies of `search_context`
+    // embed the query.
     adds("add_context_note", "Add context note", false),
-    read("search_context", "Search context notes"),
+    read("search_context", "Search context notes").downloads(),
     read("get_related_context", "Notes about an entity"),
     destroys("prune_context", "Prune context notes", true),
     read("get_context_statistics", "Context graph statistics"),
-    // File context and edit validation.
+    // File context and edit validation. `query_with_context` searches the code
+    // through the same retriever as `semantic_search`.
     read("describe_file", "Describe file"),
     read("describe_modification", "Describe a modification"),
     read("get_file_context", "File context"),
     read("validate_file_edit", "Validate file edit"),
-    read("query_with_context", "Query with context"),
-    // Real-time watcher.
-    adds("start_watching", "Start watcher", true),
+    read("query_with_context", "Query with context").downloads(),
+    // Real-time watcher. With `embed`, it re-embeds what changes.
+    adds("start_watching", "Start watcher", true).downloads(),
     destroys("stop_watching", "Stop watcher", true),
     read("get_watch_status", "Watcher status"),
     // LSP navigation.
@@ -161,12 +178,7 @@ pub static TOOL_EFFECTS: &[ToolEffect] = &[
     read("lsp_arch_check", "Check a language server"),
     read("lsp_arch_batch_check", "Check language servers"),
     read("lsp_arch_status", "Language server resolution"),
-    ToolEffect {
-        name: "lsp_arch_setup",
-        title: "Set up language servers",
-        effect: Effect::Additive { idempotent: true },
-        open_world: true,
-    },
+    adds("lsp_arch_setup", "Set up language servers", true).downloads(),
 ];
 
 /// The declared behaviour of the tool called `name`.
@@ -240,7 +252,7 @@ mod tests {
     }
 
     /// The tools that write files or delete records are never offered as
-    /// read-only, and only setup reaches the network.
+    /// read-only, and the tools that can download something say so.
     #[test]
     fn writes_and_downloads_are_declared() {
         for name in [
@@ -271,7 +283,17 @@ mod tests {
             .filter(|e| e.open_world)
             .map(|e| e.name)
             .collect();
-        assert_eq!(open, ["lsp_arch_setup"]);
+        assert_eq!(
+            open,
+            [
+                "semantic_search",
+                "generate_embeddings",
+                "search_context",
+                "query_with_context",
+                "start_watching",
+                "lsp_arch_setup",
+            ]
+        );
     }
 
     #[test]
@@ -282,9 +304,12 @@ mod tests {
             serde_json::json!({
                 "title": "Semantic search",
                 "readOnlyHint": true,
-                "openWorldHint": false,
+                "openWorldHint": true,
             })
         );
+        let hover = effect_of("get_hover").unwrap().annotations_json();
+        assert_eq!(hover["readOnlyHint"], true);
+        assert_eq!(hover["openWorldHint"], false);
         let rename = effect_of("rename_symbol").unwrap().annotations_json();
         assert_eq!(rename["readOnlyHint"], false);
         assert_eq!(rename["destructiveHint"], true);

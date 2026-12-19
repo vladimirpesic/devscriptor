@@ -221,7 +221,7 @@ and `openWorldHint`, plus `destructiveHint` and `idempotentHint` for the tools
 that change something. A client can run the read-only tools without asking and
 give them to read-only agents.
 
-- **Read-only (59):** the search, entity and context-note queries, file
+- **Read-only (60):** the search, entity and context-note queries, file
   context, the statistics and status tools, and every LSP query. An LSP query
   starts its language server on first use; that counts as reading.
 - **Additive (7):** `scan_codebase`, `start_analysis`, `generate_embeddings`,
@@ -232,7 +232,12 @@ give them to read-only agents.
   `rename_symbol` write files; `cleanup_old_jobs`, `cancel_analysis`,
   `prune_context`, `stop_watching`, `stop_server` and `restart_server` delete or
   stop something.
-- **Open world:** only `lsp_arch_setup`, which can download servers.
+- **Open world (6):** the tools that can download something. `lsp_arch_setup`
+  installs language servers. `semantic_search`, `query_with_context`,
+  `search_context` (semantic or hybrid), `generate_embeddings` and
+  `start_watching` (with `embed`) download the embedding model the first time
+  it is needed, when it is not in the model cache yet; see
+  [Privacy](privacy.md#1-embedding-model-download-first-use).
 
 ## Failed calls
 

@@ -219,7 +219,11 @@ fn mcp_server_starts_and_serves_all_76_tools_without_any_language_server() {
                 .map(|t| t["annotations"].clone())
                 .unwrap()
         };
-        assert_eq!(annotations_of("semantic_search")["readOnlyHint"], true);
+        let search = annotations_of("semantic_search");
+        assert_eq!(search["readOnlyHint"], true);
+        // It downloads the embedding model the first time it is needed.
+        assert_eq!(search["openWorldHint"], true);
+        assert_eq!(annotations_of("get_hover")["openWorldHint"], false);
         let rename = annotations_of("rename_symbol");
         assert_eq!(rename["readOnlyHint"], false);
         assert_eq!(rename["destructiveHint"], true);

@@ -39,7 +39,7 @@ tools. Release builds use the defaults.
 | Build | MCP tools |
 | --- | ---: |
 | `cargo build -p devscriptor-cli` (the defaults) | 76 |
-| `cargo build -p devscriptor-mcp` — the development binary `devscriptor-mcp-standalone`, without the `lsp` feature | 32 |
+| `cargo build -p devscriptor-mcp` — the development binary `devscriptor-mcp-standalone`, without the `lsp` feature | 33 |
 | `cargo build -p devscriptor-mcp --features lsp` | 76 |
 
 The core library builds with a subset of the languages through its `lang-*`
