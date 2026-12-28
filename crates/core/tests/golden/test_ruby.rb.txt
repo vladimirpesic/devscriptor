@@ -3,7 +3,7 @@
 7-14: class Point
 10-13: function Point.initialize (x, y)
 18-22: module Loggable
-19-21: function log (message)
+19-21: function Loggable.log (message)
 25-37: class Shape inherits Loggable
 30-32: function Shape.initialize (name)
 34-36: function Shape.describe
@@ -24,9 +24,9 @@
 106-108: function Person.to_s
 110-112: function Person.inspect
 116-120: module Constants
-117-117: constant MAX_SIZE
-118-118: constant MIN_SIZE
-119-119: constant VERSION
+117-117: constant Constants.MAX_SIZE
+118-118: constant Constants.MIN_SIZE
+119-119: constant Constants.VERSION
 123-133: class Counter
 126-128: function Counter.total
 130-132: function Counter.initialize

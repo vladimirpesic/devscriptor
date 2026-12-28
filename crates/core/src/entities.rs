@@ -1115,6 +1115,14 @@ pub struct SymbolRef {
     /// type or a module, not a value (see
     /// [`CallScope`](crate::parser::symbol_table::CallScope)).
     pub qualifier: Option<String>,
+    /// What the value or type it was qualified with is, as far as its file
+    /// tells: the steps to it from a type or a name, as
+    /// [`crate::parser::typing`] stores them. `None` when the file does not
+    /// tell, or the name is not qualified.
+    pub receiver: Option<String>,
+    /// How many arguments a call gives, when its syntax tells
+    /// ([`Arity`](crate::parser::arity::Arity)).
+    pub arguments: Option<u8>,
     /// The line the reference is on, counted from 1.
     pub line: u32,
 }
@@ -1278,8 +1286,9 @@ impl Entity {
     /// It must depend only on the entity's *identity*, never on its line
     /// position, so that re-parsing a file after unrelated edits keeps the same
     /// id (and therefore its embedding). For callables this is the enclosing
-    /// scope plus the parameter list (so overloads get distinct ids); for most
-    /// kinds the name alone already disambiguates, so this returns empty.
+    /// scope plus the parameter list (so overloads get distinct ids), for a
+    /// constant the type it is of; for most kinds the name alone already
+    /// disambiguates, so this returns empty.
     #[must_use]
     pub fn identity_disambiguator(&self) -> String {
         match self {
@@ -1292,6 +1301,7 @@ impl Entity {
                 let params = f.parameters.as_deref().unwrap_or("");
                 format!("{parent}#({params})")
             }
+            Entity::Constant(c) => c.parent_class.clone().unwrap_or_default(),
             _ => String::new(),
         }
     }

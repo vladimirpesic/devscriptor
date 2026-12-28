@@ -285,7 +285,9 @@ async fn every_forward_edge_of_a_scan_has_its_reference() {
         .prepare(
             "SELECT s.name, s.file_path, r.relationship_type, t.name, \
                     EXISTS (SELECT 1 FROM symbol_refs x \
-                            WHERE x.source_id = r.source_id AND x.target_name = t.name \
+                            WHERE x.source_id = r.source_id \
+                              AND (x.target_name = t.name \
+                                   OR (t.language = 'dart' AND t.name LIKE '%.' || x.target_name)) \
                               AND (x.kind = r.relationship_type \
                                    OR (r.relationship_type = 'implements' AND x.kind = 'inherits'))) \
              FROM relationships r \
@@ -1858,8 +1860,8 @@ fn a_call_is_recorded_with_what_it_is_made_on_in_every_grammar() {
                 ("build", Some("Cart.….owner()")),
                 ("assert", Some("!")),
                 ("find", None),
-                ("is_paid", Some("find()")),
-                ("is_new", Some("…")),
+                ("is_paid", Some("find(\"a\", 1)")),
+                ("is_new", Some("cart.lines[0]")),
             ],
         ),
         (

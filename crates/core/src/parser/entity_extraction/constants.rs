@@ -1,6 +1,7 @@
 //! Constants: which bindings are constants in each language, and the entity
 //! each is.
 
+use super::c_declarators;
 use super::*;
 
 /// Returns `true` when the identifier `name` looks like a module-level constant
@@ -188,6 +189,11 @@ pub(super) fn extract_constant(
     // kinds as constant nodes, so one `constexpr int X = 1;` matched twice and
     // produced two entities for one constant.
     if is_redundant_c_declarator(node) {
+        return Ok(None);
+    }
+    // A function declared is no constant, whatever it takes or gives is const:
+    // `int total(const cart_t *cart);`.
+    if node.kind() == "declaration" && c_declarators::declares_function(node) {
         return Ok(None);
     }
     if node.kind() == "variable_declarator" {

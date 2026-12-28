@@ -17,7 +17,15 @@ pub(super) fn extract_function(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node, content);
+    let mut location = get_source_location(node, content);
+    // `const total: Total<Cart> = (cart) => …` starts at its name.
+    if is_js_function_expression(node.kind())
+        && let Some(declared) = js_function_binding(node)
+    {
+        let start = get_source_location(declared, content);
+        location.start_line = start.start_line;
+        location.start_column = start.start_column;
+    }
 
     let parent_class = member_owner_name(node, content, language, config);
     let parent_function = enclosing_function_name(node, content, language, config);

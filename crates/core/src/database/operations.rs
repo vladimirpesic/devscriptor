@@ -5,6 +5,7 @@ use crate::database::{CrossFileReference, FileRecord, ReferencedDefinition, Stor
 use crate::entities::{Entity, EntityId, FileInfo, Relationship, RelationshipType, SymbolRef};
 use crate::error::Result;
 use crate::parser::ImportInfo;
+use crate::parser::arity::Arity;
 use crate::parser::symbol_table::SymbolEntry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use rusqlite::OptionalExtension;
 type ParsedFileBatch = Arc<[FileRecord]>;
 
 /// `n` SQL parameter placeholders, comma-separated.
-fn placeholders(n: usize) -> String {
+pub(super) fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 
@@ -64,6 +65,7 @@ fn delete_indexed_files(
         &format!("DELETE FROM files WHERE path IN ({files})"),
         &file_params[..],
     )?;
+    super::type_facts::forget_dependents(tx, paths)?;
     Ok((entities, relationships))
 }
 
@@ -480,8 +482,9 @@ pub async fn batch_insert_parsed_files(
             let mut import_delete =
                 tx.prepare_cached("DELETE FROM file_imports WHERE file_path = ?1")?;
             let mut ref_stmt = tx.prepare_cached(
-                "INSERT INTO symbol_refs (source_id, file_path, kind, target_name, qualifier, language, line) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO symbol_refs (source_id, file_path, kind, target_name, qualifier, receiver, \
+                                          arguments, language, line) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let mut import_stmt = tx.prepare_cached(
                 "INSERT INTO file_imports (file_path, module, imported_name, alias, line) \
@@ -495,6 +498,7 @@ pub async fn batch_insert_parsed_files(
                     entities,
                     relationships,
                     refs,
+                    facts,
                     imports,
                 } = record;
                 let file_path_str = &file_info.path;
@@ -594,12 +598,20 @@ pub async fn batch_insert_parsed_files(
                         reference.kind.as_str(),
                         reference.target_name,
                         reference.qualifier,
+                        reference.receiver,
+                        reference.arguments,
                         file_info.language,
                         i64::from(reference.line),
                     ])?;
                 }
                 // `alias` holds the name the import binds in the file,
                 // `imported_name` the member it names, if any, and `line` where.
+                super::type_facts::replace_facts_of_file(
+                    tx,
+                    file_path_str,
+                    &file_info.language,
+                    facts,
+                )?;
                 import_delete.execute([file_path_str])?;
                 for import in imports {
                     import_stmt.execute(rusqlite::params![
@@ -649,8 +661,8 @@ pub async fn get_symbol_refs_for_sources(
         let mut refs = Vec::new();
         for chunk in ids.chunks(900) {
             let sql = format!(
-                "SELECT source_id, kind, target_name, qualifier, line, file_path, language \
-                 FROM symbol_refs WHERE source_id IN ({}) ORDER BY id",
+                "SELECT source_id, kind, target_name, qualifier, line, file_path, language, receiver, \
+                        arguments FROM symbol_refs WHERE source_id IN ({}) ORDER BY id",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -665,10 +677,18 @@ pub async fn get_symbol_refs_for_sources(
                     ),
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<u8>>(8)?,
                 ))
             })?;
             for row in rows {
-                let ((source_id, kind, target_name, qualifier, line), file_path, language) = row?;
+                let (
+                    (source_id, kind, target_name, qualifier, line),
+                    file_path,
+                    language,
+                    receiver,
+                    arguments,
+                ) = row?;
                 let (Ok(source_id), Ok(kind)) = (
                     uuid::Uuid::parse_str(&source_id),
                     RelationshipType::parse(&kind),
@@ -681,6 +701,8 @@ pub async fn get_symbol_refs_for_sources(
                         kind,
                         target_name,
                         qualifier,
+                        receiver,
+                        arguments,
                         line: u32::try_from(line).unwrap_or(0),
                     },
                     file_path,
@@ -1048,8 +1070,10 @@ pub async fn get_symbol_entries_named(
         for chunk in names.chunks(900) {
             let sql = format!(
                 "SELECT id, name, file_path, language, type, start_line, \
-                        json_extract(data, '$.parent_class') FROM entities \
-                 WHERE name IN ({}) AND file_path >= ? AND file_path < ?",
+                        json_extract(data, '$.parent_class'), \
+                        CASE type WHEN 'function' THEN \
+                            ifnull(json_extract(data, '$.parameters'), '()') END \
+                 FROM entities WHERE name IN ({}) AND file_path >= ? AND file_path < ?",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1063,14 +1087,16 @@ pub async fn get_symbol_entries_named(
                     row.get::<_, String>(4)?,
                     row.get::<_, u32>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, name, file_path, language, entity_type, start_line, owner) = row?;
+                let (id, name, file_path, language, entity_type, start_line, owner, takes) = row?;
                 let Ok(id) = uuid::Uuid::parse_str(&id) else {
                     continue;
                 };
                 entries.push(SymbolEntry {
+                    arity: takes.and_then(|list| Arity::of(&list, &language)),
                     id,
                     name,
                     file_path: PathBuf::from(file_path),

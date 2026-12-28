@@ -266,6 +266,7 @@ async fn test_search_query_sql_injection_safe() {
         entities: vec![],
         relationships: vec![],
         refs: vec![],
+        facts: vec![],
         imports: vec![],
     };
     db.batch_insert_parsed_files(&[record], None).await.unwrap();

@@ -59,6 +59,14 @@ pub(super) fn function_declarator(node: Node) -> Option<Node> {
     found
 }
 
+/// Whether `node` declares a function — a header's `int total(const cart_t *cart);`
+/// — and no value: a pointer to a function (`void (*handler)(int);`) is one.
+pub(super) fn declares_function(node: Node) -> bool {
+    function_declarator(node)
+        .and_then(inner)
+        .is_some_and(is_name)
+}
+
 /// The name `node` declares and the type or namespace that qualifies it:
 /// `total` and `Cart` of `int Cart::total()`, `~Cart`, `operator==`,
 /// `operator bool`.

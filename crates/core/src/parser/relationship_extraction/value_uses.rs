@@ -3,6 +3,7 @@
 //! a use from a declaration, a binding or a member.
 
 use super::*;
+use crate::parser::typing::Chain;
 
 /// The kinds of a bare name, by grammar: most grammars' `identifier`, Swift's
 /// and Kotlin's `simple_identifier`, Ruby's `constant`, PHP's `name`, the
@@ -107,6 +108,8 @@ pub(super) const VALUE_KEYWORDS: &[&str] = &[
 pub(super) struct ValueUse {
     name: String,
     qualifier: Option<String>,
+    /// What that is ([`SymbolRef::receiver`]).
+    receiver: Option<Chain>,
     line: u32,
 }
 
@@ -134,12 +137,12 @@ pub(super) struct ValueUses<'n, 'a> {
 /// a label, or what an import binds (`config` of `config.DocCutoff`, whose
 /// import is recorded). A name the language has — `true`, `self`, a
 /// built-in — is none either.
-pub(super) fn record_value_uses(
-    tree: &Tree,
-    content: &str,
+pub(super) fn record_value_uses<'a>(
+    tree: &'a Tree,
+    content: &'a str,
     language: &str,
     config: &crate::parser::language_config::LanguageNodeConfig,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     line_index: &Extents,
     out: &mut Extraction,
 ) {
@@ -169,7 +172,7 @@ pub(super) fn record_value_uses(
         {
             continue;
         }
-        if let Some(found) = uses.value_use(node)
+        if let Some(mut found) = uses.value_use(node)
             && let Some(source_id) = find_containing_entity(node, line_index)
             && seen.insert((
                 source_id,
@@ -178,12 +181,23 @@ pub(super) fn record_value_uses(
                 found.line,
             ))
         {
+            // Ruby's bare `total` calls the method.
+            if language == "ruby" && node.kind() == "identifier" && found.qualifier.is_none() {
+                record_call(node, source_id, Call::bare(found.name), names, out);
+                continue;
+            }
+            if found.qualifier.is_some() {
+                let object = names.bindings.object(node);
+                found.receiver = names.receiver(found.receiver, source_id, node, object);
+            }
             link_value_use(source_id, &found, names, now, out);
             out.refs.push(SymbolRef {
                 source_id,
                 kind: RelationshipType::References,
                 target_name: found.name,
                 qualifier: found.qualifier,
+                receiver: found.receiver.map(|chain| chain.encode()),
+                arguments: None,
                 line: found.line,
             });
         }
@@ -207,7 +221,8 @@ pub(super) fn link_value_use(
         names.owner_of(source_id),
         &found.name,
         names.language,
-    );
+    )
+    .on(found.receiver.as_ref());
     let (targets, candidates) = names.value_candidates(&found.name, scope);
     out.relationships.extend(targets.iter().map(|target| {
         let mut relationship = Relationship {
@@ -223,11 +238,11 @@ pub(super) fn link_value_use(
     }));
 }
 
-impl ValueUses<'_, '_> {
+impl<'a> ValueUses<'_, 'a> {
     /// The value use `node` is, if any: a member or path not called, by its
     /// name and what it is of, or a bare name in an expression that no
     /// enclosing function binds.
-    fn value_use(&mut self, node: Node) -> Option<ValueUse> {
+    fn value_use(&mut self, node: Node<'a>) -> Option<ValueUse> {
         if let Some(name) = member_name(node) {
             let text = node_text(name, self.content).trim().trim_start_matches('$');
             if text.is_empty()
@@ -241,6 +256,7 @@ impl ValueUses<'_, '_> {
             return Some(ValueUse {
                 name: text.to_string(),
                 qualifier: qualifier_of(node, self.config, self.content),
+                receiver: self.names.bindings.object_of(node),
                 line: start_line(name),
             });
         }
@@ -296,9 +312,13 @@ impl ValueUses<'_, '_> {
         {
             return None;
         }
+        let receiver = qualifier
+            .as_ref()
+            .and_then(|_| self.names.bindings.before_token(node));
         Some(ValueUse {
             name: text.to_string(),
             qualifier,
+            receiver,
             line,
         })
     }
@@ -426,6 +446,7 @@ pub(super) fn is_loop(kind: &str) -> bool {
             | "for_range_loop"
             | "foreach_statement"
             | "for_expression"
+            | "for_each_statement"
             | "range_clause"
     )
 }

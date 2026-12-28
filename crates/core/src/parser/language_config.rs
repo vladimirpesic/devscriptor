@@ -579,7 +579,11 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["field_declaration"],
             macro_nodes: vec![],
             import_nodes: vec!["using_directive"],
-            call_nodes: vec!["invocation_expression", "object_creation_expression"],
+            call_nodes: vec![
+                "invocation_expression",
+                "object_creation_expression",
+                "implicit_object_creation_expression",
+            ],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["property_declaration", "field_declaration"],

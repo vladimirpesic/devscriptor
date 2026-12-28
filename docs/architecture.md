@@ -103,7 +103,9 @@ crates/core/src/
 ├── config/                     # The project configuration (devscriptor.yaml), templates, stack detection
 ├── context_graph/              # Notes, entity/concept links, note search
 ├── graph/
-│   └── resolve.rs              # Edges derived from stored references (rebuild_edges_for_sources)
+│   ├── resolve.rs              # Edges derived from stored references (rebuild_edges_for_sources)
+│   ├── typing.rs               # The type of what a call or use is made on, followed through the files' type facts
+│   └── places.rs               # What the project's own code is found under: folders, files, packages
 ├── database/
 │   ├── mod.rs                  # Database façade (public API)
 │   ├── connection.rs           # r2d2 connection pool + pool cache; registers sqlite-vec
@@ -111,6 +113,7 @@ crates/core/src/
 │   ├── operations.rs           # CRUD with prepare_cached; FTS5 entity search
 │   ├── fts_query.rs            # Free text → FTS5 MATCH query (quoted, ORed, stemmed terms)
 │   ├── embeddings.rs           # entity_to_text(), split_identifier_tokens()
+│   ├── type_facts.rs           # What each file says its names give, and which files asked for a name
 │   ├── vector.rs               # sqlite-vec upsert, KNN search, embedding cache
 │   ├── reindex_log.rs          # Which files each re-index run of the process covered
 │   └── cache.rs                # Query result cache
@@ -129,13 +132,18 @@ crates/core/src/
 │   ├── language_config.rs      # 27 language extension maps
 │   ├── language_loader.rs      # tree-sitter language FFI loading
 │   ├── entity_extraction/      # AST → Entity structs: names, functions, types, constants, …
-│   ├── relationship_extraction/ # Calls, value uses, the type hierarchy, imports, nesting
+│   ├── relationship_extraction/ # Calls, value uses, the type hierarchy, imports, nesting; what the names of a file give (bindings, expressions)
+│   ├── typing/                 # A receiver as a chain of steps, type facts, written types read
+│   ├── arity.rs                # How many arguments a function takes and a call gives
 │   ├── import_extraction.rs    # Import/dependency graph
 │   ├── cross_file.rs           # CrossFileMode, SymbolResolution, built-in names
 │   ├── symbol_table.rs         # Lightweight symbol index (SymbolTable): name resolution
 │   ├── standard_methods.rs     # Standard types' methods, for calls through values
 │   ├── prose.rs                # Markdown → documentation sections
 │   ├── python_comments.rs      # Long Python comment runs, left out of the parse
+│   ├── macros.rs               # C and C++ macros a declaration cannot be read through, left out of the parse
+│   ├── rust_macros.rs          # Rust macros that take expressions, read as calls
+│   ├── csharp_directives.rs    # C# `#if` around parts of a declaration, left out of the parse
 │   ├── cleaning.rs             # Entity normalisation
 │   └── validation.rs           # Entity quality checks
 ├── processing/
@@ -279,7 +287,10 @@ callee: `add` in `calc.add(1)`) and what it is made on (`calc`; the ends of a lo
 chain, `items.….filter()`), each name used as a value — a
 constant or property read or written, a function passed — with what it is a member
 of (`ReeferLimits` of `ReeferLimits.MAX_CELSIUS`), each type a signature names, each
-supertype, the tables a foreign key names, and imported names. Phase 3 derives the
+supertype, the tables a foreign key names, and imported names. With a call or a use go
+what the function says of the value it is made on, and how many arguments the call
+gives; with each file, what its names give elsewhere (`type_facts`, see
+[Receiver Types](#receiver-types)). Phase 3 derives the
 edges from them, a chunk of sources at a time (`CodebasePipeline::relink`, see
 [The Relationship Graph](#the-relationship-graph)):
 
@@ -290,6 +301,7 @@ for chunk in sources.chunks(4096):
   refs       = db.get_symbol_refs_for_sources(chunk)
   imports    = db.get_file_imports(files of refs)
   candidates += db.get_symbol_entries_named(names not read yet, root)  ← kept
+  receivers  = follow(what refs are made on, type facts read as asked for)  ← kept
   for group in chunk, by sources, ≤ 32,768 references each:
     edges = resolve(group's refs) + their reverse rows   ← see Name Resolution
     db.replace_edges_of_sources(group, edges)  ← one transaction per group
@@ -298,8 +310,8 @@ for chunk in sources.chunks(4096):
 
 Only one chunk's references, and one group's edges, are resident at a time: a chunk of
 large test files can make ten times the references of another. The definitions and
-imports a chunk reads are kept for the chunks after it, which name many of the same
-ones, up to 500,000 definitions; past that the next chunk starts over, so memory stays
+imports a chunk reads, and the type facts, are kept for the chunks after it, which name
+many of the same ones, up to 500,000 of them; past that the next chunk starts over, so memory stays
 bounded at any repository size.
 
 ### Name Resolution
@@ -319,7 +331,9 @@ target; resolution decides which entity that name means.
   external symbols and built-ins, which produce no edge. A call to a
   common built-in name (`print`, `len`, `log`, …), and in `Light` mode every call,
   resolves only to a definition in the caller's file.
-  What a call is made on (its qualifier) narrows these (`CallScope`):
+  A call or use on a value whose type is known is of a member of that type and of
+  nothing else ([Receiver Types](#receiver-types)). For every other, what it is made
+  on, as written (its qualifier), narrows the steps (`CallScope`):
   - **an imported name** (`json.dumps(…)`, `fmt.Println(…)`): only the module's
     definitions, else none. Only an import that binds a name takes a call:
     `#include "cart.h"` and Ruby's `require "cart"` bind none.
@@ -331,6 +345,9 @@ target; resolution decides which entity that name means.
     name of, then for the type the chain starts with. In a language where only
     members are called on values (Rust, C, Objective-C, Go, PHP, Ruby, Python, Java,
     C#, JavaScript's dialects), a function of no type is no candidate.
+  - **nothing** (`pay()`), where a member is never named so (Rust, Go, Python, PHP,
+    JavaScript's dialects): only what is of no type. A name the function binds itself —
+    a parameter, a closure — is no definition's.
   - **a value, with a name the language's standard types have** (`items.len()`,
     `names.clear()`): only the members of the type it is named after.
   - **nothing, in a member** (`pay()` for `this.pay()`), where a language lets a
@@ -347,6 +364,9 @@ alias, union, protocol, contract) over any other definition of the name at each
 step, so a constructor named after its class (Java, C#, C++, Dart) never competes
 with the class.
 
+Of the definitions left, those that take as many arguments as the call gives come
+before the others, in the languages that count them (`parser::arity`).
+
 When several definitions tie (overloads, or one name defined in equally near
 files), every one of them is a candidate, ordered by file path, then start line,
 then entity id. File paths inside a tree sort the same in every checkout, so the
@@ -356,6 +376,52 @@ candidates (`PipelineConfig`, default 3; 1 links only the first). Each of those
 edges, forward and reverse, carries `{"ambiguous": true, "candidates": <tied>}` in
 its metadata, and `get_relationships` reports it as `ambiguous: true`, so dead-code
 and impact analysis see every possible target and can tell it from a certain one.
+
+### Receiver Types
+
+`cart.total()` is a call of the `total` of `cart`'s type, and only the code around it
+says what that is. The scan follows it as far as the source writes it out: declared
+types, constructors, what functions are declared to give, fields, elements of
+collections, imports. It infers nothing that takes a compiler: an overload chosen by
+argument types, a type computed by generics.
+
+**In the function** (`relationship_extraction::bindings`, `expressions`), while the
+file is parsed: each value a call or use is made on is recorded as a `Chain`, a few
+steps from something with a name to the value: `:Cart` (a value of the type `Cart`,
+as a parameter or `new Cart()` says), `load ()` (what the function `load` gives),
+`self .items []` (an element of the field `items` of the type around). Parameters,
+variables, loops, patterns, closures' parameters and `with`-like blocks are followed
+to where their value comes from. In the branch of a type test (`isinstance(cart, Cart)`,
+`cart instanceof Cart`, `is Cart`) the name is of the type tested. In JavaScript and PHP,
+whose code need not write types, those of the doc comments count too (`documented`):
+`@param {Cart} cart`, `@var Order[]`. A name the function binds to something it does not
+tell is recorded as told nothing of, so that no import or type of that name is taken
+for it.
+
+**In the file**: `type_facts` holds what its names give wherever they are used — each
+type with the names of its parameters, its supertypes, its fields and methods with the
+chain they give, functions, file-level variables, aliases, extensions.
+
+**In Phase 3** (`graph::typing`): the chain is followed from file to file, by the
+facts of the names it goes through. A name is what the caller's file, its imports or
+its language's rules let it see; of several files that define it, the one the import
+names comes first, then the same package's. Facts, imports and the project's
+folders and packages (`graph::places`, which tell an import of the project's own code
+from a library's) are read as a chain asks for them, for a whole chunk at once and at
+most 16 times over. The result is one of:
+
+- **a type of the project**: the reference is of its member of that name, or of the
+  nearest supertype that has one, or of an extension of either. When none has, it
+  resolves to nothing: the member comes from a library's supertype.
+  An unqualified name that is a field of the type around resolves to nothing as well:
+  fields have no entity, and a definition of that name elsewhere is another.
+- **a type from outside** (`Vec<Order>`, `requests.Session`): nothing but what the
+  project itself adds to it (`impl Report for Vec<Order>`, `extension String`).
+- **a module**: its definitions that are of no type.
+- **unknown**: the name and the qualifier decide, as above.
+
+Following is bounded for each chain in steps, in depth and in all, so a type that
+names itself ends.
 
 ### Phase 3b — FTS5 Rebuild (bulk-load mode only)
 
@@ -403,13 +469,16 @@ Every call, use of a name as a value (a constant or property read, a function pa
 type use, supertype and import an entity makes is a row of `symbol_refs`,
 whether it resolves or not: its source entity, its kind (the forward edge's
 `RelationshipType`), the name it targets, a qualifier (receiver or module, when the
-parser has one), its language and line. Code outside every entity — the top of a
+parser has one), the chain its receiver comes from ([Receiver
+Types](#receiver-types)), the number of its arguments, its language and line. Code
+outside every entity — the top of a
 script, the callbacks a test file hands its test runner — is its file's module's:
 a Python file's `module`, a Vue or Svelte file's component, and in other files a
 `module` entity named after the file and spanning it, made when that code calls
 something (an import alone makes none). Each file's imports are rows of
-`file_imports`: the module, the name imported, and the name it binds in the file.
-Both are replaced with their file's entities, in the same transaction.
+`file_imports`: the module, the name imported, and the name it binds in the file;
+what its names give, rows of `type_facts`. All are replaced with their file's
+entities, in the same transaction.
 
 ### Derived edges
 
@@ -436,7 +505,15 @@ files before it writes them and after (`Database::get_definitions_in_files`); a 
 changed when its definitions, in resolution order, differ: added, removed, other
 entities (another kind or signature) or reordered. A reference counts when it names
 that name, or the alias an import of its file binds to it
-(`from geometry import helper as aid`). Every other reference resolves as it did, so
+(`from geometry import helper as aid`).
+
+A receiver's type may hang on files the call never names: `cart.total()` on what
+`load()` gives, declared in one file, of a type defined in another. Phase 3 therefore
+records, for each file, every name its receivers were followed through, found or not
+(`type_dependents`), the folders, files and packages its imports were looked for in
+among them. A run compares what its files said of each name before and after, their
+imports, and which files there are, and derives again the edges of the files recorded
+for what differs. Every other reference resolves as it did, so
 it is left alone. A fresh index skips the two reads: every entity under its root is
 one the run stored. The files of the entities resolved again join the run's record
 for the query-time check.

@@ -599,7 +599,8 @@ pub(super) fn member_owner_name(
     None
 }
 
-/// Whether `node` declares a type whose members the functions inside it are.
+/// Whether `node` declares a type, or a Ruby module, whose members the
+/// functions inside it are.
 pub(super) fn is_type_node(node: Node, language: &str, config: &LanguageNodeConfig) -> bool {
     let kind = node.kind();
     [
@@ -612,6 +613,8 @@ pub(super) fn is_type_node(node: Node, language: &str, config: &LanguageNodeConf
     .iter()
     .any(|kinds| matches_node_type(kind, kinds))
         || matches!(kind, "class_definition" | "class_declaration" | "impl_item")
+        // Ruby's modules have methods, called on them or mixed in.
+        || (language == "ruby" && kind == "module")
         || defines_an_extension(node, language)
 }
 

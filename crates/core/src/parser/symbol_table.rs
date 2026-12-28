@@ -8,9 +8,11 @@
 
 use crate::database::embeddings::split_identifier_tokens;
 use crate::entities::{Entity, EntityId, RelationshipType, SymbolRef, is_type_definition};
+use crate::parser::arity::Arity;
 use crate::parser::cross_file::{ExternalSymbol, SymbolResolution};
 use crate::parser::import_extraction::{ImportInfo, go_package_name};
 use crate::parser::standard_methods::is_standard_method;
+use crate::parser::typing::Chain;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -46,6 +48,8 @@ pub struct SymbolEntry {
     /// the one a qualified call's or use's qualifier names (`Order::new`,
     /// `cart.total()`, `ReeferLimits.MAX_CELSIUS`).
     pub owner: Option<String>,
+    /// How many arguments a function takes, where its language counts them.
+    pub arity: Option<Arity>,
 }
 
 impl SymbolEntry {
@@ -62,6 +66,12 @@ impl SymbolEntry {
             owner: match entity {
                 Entity::Function(f) => f.parent_class.clone(),
                 Entity::Constant(c) => c.parent_class.clone(),
+                _ => None,
+            },
+            arity: match entity {
+                Entity::Function(f) => {
+                    Arity::of(f.parameters.as_deref().unwrap_or("()"), &f.language)
+                }
                 _ => None,
             },
         }
@@ -141,6 +151,9 @@ pub enum CallScope<'a> {
     /// Unqualified, or qualified by what says no more than the name does
     /// (Rust's `crate::`, `super::`, `self::`): any definition of the name.
     Any,
+    /// Unqualified, in a language where a type's function is never called so
+    /// ([`needs_receiver`]): what is of no type, or the type itself (`Cart()`).
+    Free,
     /// Unqualified in a member of this type, in a language where that may be
     /// a call of another of its members ([`calls_own_members`]): those first,
     /// then what is of no type.
@@ -193,9 +206,11 @@ impl<'a> CallScope<'a> {
         language: &str,
     ) -> Self {
         let Some(qualifier) = qualifier else {
-            return caller_owner
-                .filter(|_| calls_own_members(language))
-                .map_or(Self::Any, Self::Own);
+            return match caller_owner {
+                Some(owner) if calls_own_members(language) => Self::Own(owner),
+                _ if needs_receiver(language) => Self::Free,
+                _ => Self::Any,
+            };
         };
         if qualifier == MACRO {
             return Self::Macro;
@@ -236,7 +251,7 @@ impl<'a> CallScope<'a> {
     pub(crate) fn owner_rank(self, owner: Option<&str>) -> Option<u8> {
         let owner = owner?;
         match self {
-            Self::Any | Self::Macro => None,
+            Self::Any | Self::Free | Self::Macro => None,
             Self::Own(own) => (owner == own).then_some(0),
             Self::Receiver { named, head, given } | Self::Standard { named, head, given } => {
                 if given {
@@ -262,7 +277,31 @@ impl<'a> CallScope<'a> {
     pub(crate) fn head(self) -> Option<&'a str> {
         match self {
             Self::Receiver { head, .. } | Self::Standard { head, .. } => Some(head),
-            Self::Any | Self::Own(_) | Self::Macro | Self::Path(_) => None,
+            Self::Any | Self::Free | Self::Own(_) | Self::Macro | Self::Path(_) => None,
+        }
+    }
+
+    /// The scope of the same call, made on what `receiver` gives: when that
+    /// starts at anything but the name the call's expression does, the name is
+    /// of a value of the function's own, though an import binds it too.
+    pub(crate) fn on(self, receiver: Option<&Chain>) -> Self {
+        let is_local = match (receiver, self.head()) {
+            (Some(receiver), Some(head)) => !receiver.starts_with(head),
+            _ => false,
+        };
+        match self {
+            _ if !is_local => self,
+            Self::Receiver { named, given, .. } => Self::Receiver {
+                named,
+                head: "",
+                given,
+            },
+            Self::Standard { named, given, .. } => Self::Standard {
+                named,
+                head: "",
+                given,
+            },
+            other => other,
         }
     }
 
@@ -351,6 +390,8 @@ pub fn type_refs(entity: &Entity) -> impl Iterator<Item = SymbolRef> + use<> {
             kind: RelationshipType::Uses,
             target_name,
             qualifier: None,
+            receiver: None,
+            arguments: None,
             line,
         })
 }
@@ -416,17 +457,47 @@ fn is_primitive_type(type_name: &str) -> bool {
 /// What a reference names, which decides the definitions that fit it best.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reference {
-    /// A call or a plain name: any definition.
+    /// A plain name: any definition.
     Name,
+    /// A call with so many arguments, when that is told: any definition, one
+    /// that takes them first.
+    Call(Option<u8>),
     /// A call on a value in a language where that is always one of a member
     /// ([`calls_members_only`]): any definition but a function of no type.
-    Member,
+    Member(Option<u8>),
+    /// A call on nothing in a language where that is never one of a member:
+    /// any definition but a type's function.
+    Free(Option<u8>),
     /// A type annotation: a type definition before any other definition of the
     /// name.
     Type,
     /// A name used as a value (a constant or property read, a function
     /// passed): only a constant or a function definition.
     Value,
+}
+
+impl Reference {
+    /// How many arguments the call gives, for a call that tells.
+    const fn arguments(self) -> Option<u8> {
+        match self {
+            Self::Call(arguments) | Self::Member(arguments) | Self::Free(arguments) => arguments,
+            Self::Name | Self::Type | Self::Value => None,
+        }
+    }
+
+    /// What a reference made in `scope` names, which may be less than what
+    /// one anywhere does.
+    fn within(self, scope: CallScope<'_>, language: Option<&str>) -> Self {
+        match (scope, self) {
+            (CallScope::Receiver { .. }, Self::Call(arguments))
+                if language.is_some_and(calls_members_only) =>
+            {
+                Self::Member(arguments)
+            }
+            (CallScope::Free, Self::Call(arguments)) => Self::Free(arguments),
+            (_, reference) => reference,
+        }
+    }
 }
 
 /// Lightweight in-memory symbol table for name resolution: the definitions a
@@ -500,6 +571,11 @@ impl SymbolTable {
         })
     }
 
+    /// The imports of `file`, none when it has none or they were not added.
+    pub(crate) fn imports_of(&self, file: &Path) -> &[ImportInfo] {
+        self.imports.get(file).map_or(&[], Vec::as_slice)
+    }
+
     /// Look up an entry by entity ID.
     #[must_use]
     pub fn get_by_id(&self, id: EntityId) -> Option<&SymbolEntry> {
@@ -568,8 +644,13 @@ impl SymbolTable {
                 Reference::Value => {
                     matches!(entry.entity_type.as_str(), "function" | "constant")
                 }
-                Reference::Member => entry.owner.is_some() || entry.entity_type != "function",
-                Reference::Name | Reference::Type => true,
+                Reference::Member(_) => entry.owner.is_some() || entry.entity_type != "function",
+                Reference::Free(_) => {
+                    (entry.owner.is_none() || entry.entity_type != "function")
+                        && !(entry.language == "rust"
+                            && matches!(entry.entity_type.as_str(), "type_alias" | "trait"))
+                }
+                Reference::Name | Reference::Call(_) | Reference::Type => true,
             })
             .filter(|entry| match scope {
                 CallScope::Path(path) => self.of_path(entry, path),
@@ -581,8 +662,15 @@ impl SymbolTable {
                     reference != Reference::Value || scope.names_owner(entry.owner.as_deref())
                 }
                 CallScope::Macro => entry.entity_type == "macro",
-                CallScope::Any | CallScope::Own(_) => true,
+                CallScope::Any | CallScope::Free | CallScope::Own(_) => true,
             });
+        // Those that take what the call gives, when any does.
+        let takes = |entry: &SymbolEntry| match (entry.arity, reference.arguments()) {
+            (Some(arity), Some(arguments)) => arity.takes(arguments),
+            _ => true,
+        };
+        let any_takes = entries.clone().any(takes);
+        let entries = entries.filter(|entry| !any_takes || takes(entry));
         let Some(best) = entries.clone().map(rank).min() else {
             return (Vec::new(), 0);
         };
@@ -757,7 +845,7 @@ impl SymbolTable {
 
     /// The import of `file`, of `language`, that binds `name`
     /// ([`ImportInfo::bound_name`]).
-    fn binding_import(
+    pub(crate) fn binding_import(
         &self,
         file: &Path,
         language: Option<&str>,
@@ -830,6 +918,8 @@ impl SymbolTable {
     /// other definition of the name, so `self.total()` finds the caller's
     /// own, not whichever is nearest; and through a path, only what the path
     /// names is one, so `Order::new` finds the `Order`'s and `Vec::new` none.
+    /// Of several, those that take as many `arguments` as it gives, when it
+    /// tells.
     #[must_use]
     pub fn resolve_call_in(
         &self,
@@ -837,16 +927,109 @@ impl SymbolTable {
         scope: CallScope<'_>,
         current_file: &Path,
         language: &str,
+        arguments: Option<u8>,
         fanout: usize,
     ) -> SymbolResolution {
         self.resolve(
             name,
             current_file,
             Some(language),
-            Reference::Name,
+            Reference::Call(arguments),
             scope,
             fanout,
         )
+    }
+
+    /// The definitions of `name` that are members of the type `owner`, at most
+    /// `fanout`: of those that `fit`, the nearest to `near`, the file that
+    /// defines the type. `None` when it has none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_member(
+        &self,
+        name: &str,
+        owner: &str,
+        near: &Path,
+        language: &str,
+        fits: impl Fn(&SymbolEntry) -> bool,
+        arguments: Option<u8>,
+        fanout: usize,
+    ) -> Option<SymbolResolution> {
+        let family = language_family(language);
+        let members: Vec<usize> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.entries.get(idx).is_some_and(|entry| {
+                    entry.owner.as_deref() == Some(owner)
+                        && language_family(&entry.language) == family
+                        && fits(entry)
+                })
+            })
+            .collect();
+        SymbolResolution::of_candidates(self.best_candidates(
+            &members,
+            near,
+            Some(language),
+            Reference::Call(arguments),
+            CallScope::Any,
+            fanout.max(1),
+        ))
+    }
+
+    /// The definitions of `name` that are members of no type in the files a
+    /// module is, as `holds` ranks them: how surely an entry is one of them,
+    /// the surest first, or that it is none. `None` when nothing says so.
+    pub(crate) fn resolve_in_module(
+        &self,
+        name: &str,
+        current_file: &Path,
+        language: &str,
+        holds: impl Fn(&SymbolEntry) -> Option<u8>,
+        arguments: Option<u8>,
+        fanout: usize,
+    ) -> Option<SymbolResolution> {
+        let family = language_family(language);
+        let held: Vec<(u8, usize)> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .filter_map(|&idx| {
+                let entry = self.entries.get(idx)?;
+                let fits = entry.owner.is_none()
+                    && language_family(&entry.language) == family
+                    && !matches!(entry.entity_type.as_str(), "module" | "namespace");
+                Some((fits.then(|| holds(entry)).flatten()?, idx))
+            })
+            .collect();
+        let best = held.iter().map(|(rank, _)| *rank).min()?;
+        if best >= crate::graph::typing::ELSEWHERE {
+            return None;
+        }
+        let indices: Vec<usize> = held
+            .iter()
+            .filter(|(rank, _)| *rank == best)
+            .map(|(_, idx)| *idx)
+            .collect();
+        SymbolResolution::of_candidates(self.best_candidates(
+            &indices,
+            current_file,
+            Some(language),
+            Reference::Call(arguments),
+            CallScope::Any,
+            fanout,
+        ))
+    }
+
+    /// The types that have a member called `name`, one a parameter of a
+    /// generic function names (`fun <T> T.log()`) among them.
+    pub(crate) fn owners_of(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|&idx| self.entries.get(idx)?.owner.as_deref())
     }
 
     /// [`Self::resolve_call_in`] for a name used as a value, not called — a
@@ -909,20 +1092,24 @@ impl SymbolTable {
         )
     }
 
-    /// The definitions of `name` in `current_file` alone, at most `fanout`,
-    /// earliest first: where a call to a common built-in name may link.
+    /// The definitions of `name` in `current_file` alone that a call in
+    /// `scope` may be of, at most `fanout`, earliest first: where a call to a
+    /// common built-in name may link.
     #[must_use]
     pub fn resolve_local(
         &self,
         name: &str,
+        scope: CallScope<'_>,
         current_file: &Path,
+        language: &str,
+        arguments: Option<u8>,
         fanout: usize,
     ) -> SymbolResolution {
         self.same_file_candidates(
             name,
             current_file,
-            Reference::Name,
-            CallScope::Any,
+            Reference::Call(arguments).within(scope, Some(language)),
+            scope,
             fanout.max(1),
         )
         .and_then(SymbolResolution::of_candidates)
@@ -974,14 +1161,7 @@ impl SymbolTable {
             }
         }
 
-        let reference = match scope {
-            CallScope::Receiver { .. }
-                if reference == Reference::Name && language.is_some_and(calls_members_only) =>
-            {
-                Reference::Member
-            }
-            _ => reference,
-        };
+        let reference = reference.within(scope, language);
 
         // 1. Same-file definitions win — a locally-defined `foo` shadows any
         //    import or project-wide entity named `foo` — but for a call on a
@@ -1344,10 +1524,18 @@ fn shared_components(a: &Path, b: &Path) -> usize {
 
 /// The file a module named by a relative path is, lexically: `./b.js` or
 /// `../api/orders` against the directory of the importing file, `.` and `..`
-/// resolved. `None` for a module named any other way.
+/// resolved, and Python's `.orders` and `..api.orders` as well. `None` for a
+/// module named any other way.
 fn module_file(module: &str, importing_file: &Path) -> Option<std::path::PathBuf> {
     if !(module.starts_with("./") || module.starts_with("../")) {
-        return None;
+        let path = module.trim_start_matches('.');
+        let dots = module.len() - path.len();
+        if dots == 0 || path.is_empty() || path.contains('/') {
+            return None;
+        }
+        // `.` is the importing file's package, each further dot a parent.
+        let package = (1..dots).try_fold(importing_file.parent()?, |dir, _| dir.parent())?;
+        return Some(package.join(path.split('.').collect::<PathBuf>()));
     }
     let mut file = importing_file.parent()?.to_path_buf();
     for part in Path::new(module).components() {
@@ -1406,6 +1594,36 @@ impl<'a> ModuleFiles<'a> {
             Self::Named(name) => names_module(file, name) || in_directory_named(file, name),
         }
     }
+
+    /// Whether `file` is the one `module` names in full: `shop/cart.py` for
+    /// `shop.cart`, where `admin/cart.py` is only called like it.
+    pub(crate) fn is(&self, module: &str, file: &Path) -> bool {
+        let is_index = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| matches!(stem, "__init__" | "index" | "mod"));
+        match self {
+            Self::File(module) => is_the_module_file(file, module),
+            Self::Package(directory) => is_index && file.parent() == Some(directory),
+            Self::Named(_) => {
+                let file = if is_index {
+                    file.parent().unwrap_or(file).to_path_buf()
+                } else {
+                    file.with_extension("")
+                };
+                let mut parts = file.components().rev();
+                module
+                    .rsplit(['.', ':', '\\', '/'])
+                    .filter(|part| !part.is_empty() && !matches!(*part, "crate" | "self" | "super"))
+                    .all(|part| {
+                        parts
+                            .next()
+                            .and_then(|of| of.as_os_str().to_str())
+                            .is_some_and(|of| same_type_name(of, part))
+                    })
+            }
+        }
+    }
 }
 
 /// The last segment of a module's name, which names its file or directory:
@@ -1424,8 +1642,8 @@ fn module_stem(module: &str) -> &str {
 }
 
 /// Whether `candidate` is the file `module` names: the same path, or the same
-/// without the extension the import left off, or the `index` of the directory
-/// it names.
+/// without the extension the import left off, or the `index` or `__init__` of
+/// the directory it names.
 fn is_the_module_file(candidate: &Path, module: &Path) -> bool {
     if candidate == module || candidate.with_extension("") == module {
         return true;
@@ -1433,7 +1651,10 @@ fn is_the_module_file(candidate: &Path, module: &Path) -> bool {
     if module.extension().is_some() && candidate.with_extension("") == module.with_extension("") {
         return true;
     }
-    candidate.parent() == Some(module) && candidate.file_stem().is_some_and(|stem| stem == "index")
+    candidate.parent() == Some(module)
+        && candidate
+            .file_stem()
+            .is_some_and(|stem| stem == "index" || stem == "__init__")
 }
 
 /// Whether a call on a value (`cart.total()`, C's `cart->validate(cart)`) is
@@ -1462,9 +1683,18 @@ pub(crate) fn calls_members_only(language: &str) -> bool {
     )
 }
 
+/// Whether a type's function is called only on a value or through a path in
+/// `language`, never by its name alone.
+fn needs_receiver(language: &str) -> bool {
+    matches!(
+        language,
+        "rust" | "go" | "php" | "python" | "javascript" | "typescript" | "tsx" | "vue" | "svelte"
+    )
+}
+
 /// Whether an unqualified call in a member may be of another member of its
 /// type (`pay()` for `this.pay()`) in `language`.
-fn calls_own_members(language: &str) -> bool {
+pub(crate) fn calls_own_members(language: &str) -> bool {
     matches!(
         language,
         "java"
@@ -1552,7 +1782,7 @@ mod tests {
         }
         let resolves = |name: &str, file: &str, language: &str| {
             !matches!(
-                table.resolve_call_in(name, CallScope::Any, Path::new(file), language, 1),
+                table.resolve_call_in(name, CallScope::Any, Path::new(file), language, None, 1),
                 SymbolResolution::Unresolved | SymbolResolution::External { .. }
             )
         };

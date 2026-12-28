@@ -29,6 +29,7 @@
 //! # }
 //! ```
 
+pub mod arity;
 pub mod cache;
 pub mod cleaning;
 pub mod cross_file;
@@ -44,6 +45,7 @@ pub mod python_comments;
 pub mod relationship_extraction;
 pub mod standard_methods;
 pub mod symbol_table;
+pub mod typing;
 pub mod validation;
 mod vb_source;
 
@@ -54,6 +56,8 @@ pub use symbol_table::{SymbolEntry, SymbolTable};
 
 // Re-export shared parsing constants
 pub mod constants;
+mod csharp_directives;
+mod rust_macros;
 pub use constants::{
     MAX_BODY_HARD_LIMIT as max_body_hard_limit, MAX_BODY_LENGTH as max_body_length,
     MAX_CONFIDENCE_SCORE as max_confidence_score, MAX_EXTENDS_LENGTH as max_extends_length,
@@ -435,6 +439,7 @@ impl TreeSitterParser {
                 entities,
                 relationships: Vec::new(),
                 refs: Vec::new(),
+                facts: Vec::new(),
                 imports: Vec::new(),
                 tree: None,
                 content: content.to_string(),
@@ -471,6 +476,7 @@ impl TreeSitterParser {
                 entities: Vec::new(),
                 relationships: Vec::new(),
                 refs: Vec::new(),
+                facts: Vec::new(),
                 imports: Vec::new(),
                 tree: None,
                 content: content.to_string(),
@@ -509,11 +515,45 @@ impl TreeSitterParser {
                 .parse(content, None)
                 .ok_or_else(|| Error::Parser("Failed to parse content".to_string()))
         };
+        let rust_macros = (language == "rust")
+            .then(|| rust_macros::Blanked::of(content))
+            .flatten();
         let (tree, macros_called) = match without_macros {
+            None if rust_macros.is_some() => {
+                let mut blanked = rust_macros;
+                let mut read = None;
+                // Once more without those that could not be read so.
+                for _ in 0..2 {
+                    let Some(text) = blanked.as_ref().map(rust_macros::Blanked::text) else {
+                        break;
+                    };
+                    let tree = parse(&text)?;
+                    let unread = unread_bytes(tree.root_node());
+                    if unread == 0 {
+                        read = Some(tree);
+                        break;
+                    }
+                    blanked = blanked.and_then(|blanked| blanked.without_unread(tree.root_node()));
+                    read = Some(tree);
+                }
+                let unread = read
+                    .as_ref()
+                    .map_or(usize::MAX, |tree| unread_bytes(tree.root_node()));
+                let tree = match read {
+                    Some(read) if unread == 0 => read,
+                    read => {
+                        let whole = parse(content)?;
+                        read.filter(|_| unread <= unread_bytes(whole.root_node()))
+                            .unwrap_or(whole)
+                    }
+                };
+                (tree, Vec::new())
+            }
             None => {
                 // F#'s are read with a comment at the end of a line taken for
-                // code, and VB.NET's with parts taken for errors.
+                // code, and C#'s and VB.NET's with parts taken for errors.
                 let without = match language {
+                    "c_sharp" => csharp_directives::blanked(content),
                     "fsharp" => fsharp_comments::blanked(content),
                     "vb_net" => vb_source::blanked(content),
                     _ => None,
@@ -556,6 +596,7 @@ impl TreeSitterParser {
         let relationship_extraction::Extraction {
             mut relationships,
             mut refs,
+            mut facts,
             module,
         } = relationship_extraction::extract_relationships(
             &tree,
@@ -579,6 +620,7 @@ impl TreeSitterParser {
             entities.append(&mut script_entities);
             relationships.extend(scripts.relationships);
             refs.extend(scripts.refs);
+            facts.extend(scripts.facts);
             script_imports.append(&mut imports);
         }
 
@@ -678,6 +720,7 @@ impl TreeSitterParser {
             entities,
             relationships,
             refs,
+            facts,
             imports,
             tree: Some(tree),
             content: content.to_string(),
@@ -799,6 +842,7 @@ impl TreeSitterParser {
             entities.append(&mut found);
             extraction.relationships.extend(script.relationships);
             extraction.refs.extend(script.refs);
+            extraction.facts.extend(script.facts);
         }
         Ok((entities, extraction, imports))
     }
@@ -834,6 +878,9 @@ pub struct ParsedFile {
     /// Every reference the file's entities make, resolved or not: what the
     /// edges into other files are derived from.
     pub refs: Vec<SymbolRef>,
+    /// What the file's names give wherever they are used, from which the
+    /// receivers of its references, and of others', are told.
+    pub facts: Vec<typing::TypeFact>,
     /// The file's imports, against which its references resolve.
     pub imports: Vec<ImportInfo>,
     /// Parse tree (for further analysis) — `None` for simple/config files
@@ -849,6 +896,7 @@ impl From<ParsedFile> for crate::database::FileRecord {
             entities: parsed.entities,
             relationships: parsed.relationships,
             refs: parsed.refs,
+            facts: parsed.facts,
             imports: parsed.imports,
         }
     }
@@ -863,6 +911,7 @@ impl ParsedFile {
             entities: self.entities.clone(),
             relationships: self.relationships.clone(),
             refs: self.refs.clone(),
+            facts: self.facts.clone(),
             imports: self.imports.clone(),
         }
     }
@@ -896,6 +945,8 @@ fn macro_calls(entities: &[Entity], called: &[(&str, u32)]) -> Vec<crate::entiti
         source_id: source.id(),
         kind: crate::entities::RelationshipType::Calls,
         target_name: name.to_string(),
+        receiver: None,
+        arguments: None,
         qualifier: None,
         line,
     };

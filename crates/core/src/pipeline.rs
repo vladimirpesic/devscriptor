@@ -20,9 +20,10 @@ use crate::embeddings::{EmbeddingConfig, EmbeddingService};
 use crate::entities::{Entity, EntityId};
 use crate::error::Result;
 use crate::graph::resolve::{Resolution, derive_edges_for_new_sources, rebuild_edges_for_sources};
+use crate::graph::typing::{StoredFact, path_key, place_key, place_name};
 use crate::parser::cross_file::CrossFileMode;
 use crate::parser::symbol_table::DEFAULT_AMBIGUOUS_FANOUT;
-use crate::parser::{ParserConfig, TreeSitterParser};
+use crate::parser::{ImportInfo, ParserConfig, TreeSitterParser};
 use crate::processing::scanner::{FileEntry, FileFilter, FileScanner};
 use crate::utils::memory_guard::MemoryGuard;
 use futures::StreamExt;
@@ -376,6 +377,74 @@ fn changed_names(before: Vec<(String, EntityId)>, after: &[(String, EntityId)]) 
             .filter(|name| !new.contains_key(name.as_str())),
     );
     changed.sort_unstable();
+    changed
+}
+
+/// What the files of a run say before it writes them, or after: what
+/// references anywhere resolve by.
+struct Said {
+    /// Those of them that are indexed.
+    files: Vec<String>,
+    /// Their definitions ([`Database::get_definitions_in_files`]).
+    definitions: Vec<(String, EntityId)>,
+    /// What their names give ([`Database::get_type_facts_in_files`]).
+    facts: Vec<StoredFact>,
+    /// Their imports, through which what their names give is read.
+    imports: HashMap<String, Vec<ImportInfo>>,
+}
+
+/// The names that give something else in `after` than in `before`: said to in
+/// another way, no longer or for the first time, or by a file whose imports
+/// changed, as those decide what it means. With them, the places an import may
+/// name ([`place_key`]) that a file added or removed is or is in.
+fn changed_facts(before: &Said, after: &Said) -> Vec<String> {
+    let imports = |said: &Said, file: &str| -> Vec<(String, String, Option<String>)> {
+        said.imports
+            .get(file)
+            .into_iter()
+            .flatten()
+            .map(|import| {
+                (
+                    import.local_name.clone(),
+                    import.source_module.clone(),
+                    import.original_name.clone(),
+                )
+            })
+            .collect()
+    };
+    let reimported: std::collections::HashSet<&str> = before
+        .imports
+        .keys()
+        .chain(after.imports.keys())
+        .map(String::as_str)
+        .filter(|file| imports(before, file) != imports(after, file))
+        .collect();
+    let (old, new): (std::collections::HashSet<_>, std::collections::HashSet<_>) =
+        (before.facts.iter().collect(), after.facts.iter().collect());
+    let mut changed: Vec<String> = old
+        .symmetric_difference(&new)
+        .copied()
+        .chain(
+            before
+                .facts
+                .iter()
+                .chain(&after.facts)
+                .filter(|stored| reimported.contains(stored.file_path.as_str())),
+        )
+        .map(|stored| stored.fact.name.clone())
+        .collect();
+    let (old, new): (std::collections::HashSet<_>, std::collections::HashSet<_>) =
+        (before.files.iter().collect(), after.files.iter().collect());
+    for file in old.symmetric_difference(&new) {
+        changed.extend(
+            Path::new(file)
+                .ancestors()
+                .filter_map(|part| part.file_stem()?.to_str())
+                .map(|part| place_key(&place_name(part))),
+        );
+    }
+    changed.sort_unstable();
+    changed.dedup();
     changed
 }
 
@@ -1303,21 +1372,26 @@ impl CodebasePipeline {
         self.config.enable_cross_file && self.scope.read().cross_file_mode != CrossFileMode::None
     }
 
-    /// The definitions in `files` before a run writes them
-    /// ([`Database::get_definitions_in_files`]), for [`Self::relink`] to tell
+    /// What `files` say before a run writes them, for [`Self::relink`] to tell
     /// which names the run changed. `None` when references do not resolve
     /// across files, or when nothing is indexed under `root` yet: every entity
     /// there after the run is then one it stored, so no reference elsewhere
     /// needs resolving again.
-    async fn definitions_before(
-        &self,
-        root: &Path,
-        files: &[String],
-    ) -> Result<Option<Vec<(String, EntityId)>>> {
+    async fn definitions_before(&self, root: &Path, files: &[String]) -> Result<Option<Said>> {
         if !self.resolves_references() || self.db.count_entities_under(root).await? == 0 {
             return Ok(None);
         }
-        Ok(Some(self.db.get_definitions_in_files(files).await?))
+        Ok(Some(self.said_in(files).await?))
+    }
+
+    /// What `files` say now.
+    async fn said_in(&self, files: &[String]) -> Result<Said> {
+        Ok(Said {
+            files: self.db.get_indexed_among(files).await?,
+            definitions: self.db.get_definitions_in_files(files).await?,
+            facts: self.db.get_type_facts_in_files(files).await?,
+            imports: self.db.get_file_imports(files).await?,
+        })
     }
 
     /// Phase 3 of a run over `files` (parsed or removed, under `root`): derive
@@ -1325,14 +1399,15 @@ impl CodebasePipeline {
     /// are the edges of the entities it stored (`stored`, in the order they
     /// were parsed), and of every other entity under `root` with a reference
     /// to a name whose definitions in `files` the run changed (`before`, from
-    /// [`Self::definitions_before`]). The files of the latter join the run in
+    /// [`Self::definitions_before`]), or in a file whose references were
+    /// resolved by what a name gives there, which it changed. The files of the latter join the run in
     /// `reindexing`. Without `before`, every source is new: its edges are only
     /// inserted ([`derive_edges_for_new_sources`]).
     async fn relink(
         &self,
         root: &Path,
         files: &[String],
-        before: Option<Vec<(String, EntityId)>>,
+        before: Option<Said>,
         mut sources: Vec<EntityId>,
         reindexing: &mut ReindexGuard<'_>,
         result: &mut PipelineResult,
@@ -1342,19 +1417,30 @@ impl CodebasePipeline {
         let parsed = sources.len();
         // Nothing was indexed under the root before: every source is new.
         let fresh = before.is_none();
-        let changed = match before {
+        let (changed, given) = match before {
             Some(before) => {
-                let after = self.db.get_definitions_in_files(files).await?;
-                changed_names(before, &after)
+                let after = self.said_in(files).await?;
+                let mut given = changed_facts(&before, &after);
+                let changed = changed_names(before.definitions, &after.definitions);
+                // The names no reference has for its own: a path's module or
+                // type, a constructor's whole name (Dart's `Cart.empty`).
+                given.extend(changed.iter().map(|name| path_key(name)));
+                given.extend(changed.iter().filter(|name| name.contains('.')).cloned());
+                (changed, given)
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
-        if !changed.is_empty() {
+        if !changed.is_empty() || !given.is_empty() {
             // A file that failed to parse keeps its entities, so its
             // references count as made elsewhere.
             let mut seen: std::collections::HashSet<EntityId> = sources.iter().copied().collect();
             let mut other_files = Vec::new();
-            for (source, file) in self.db.get_sources_referring_to(root, &changed).await? {
+            // A name given another type may be another definition's, too: an
+            // extension method's, or a field's that hides one.
+            let named: Vec<String> = changed.iter().chain(&given).cloned().collect();
+            let mut referring = self.db.get_sources_referring_to(root, &named).await?;
+            referring.extend(self.db.get_sources_resolved_by(root, &given).await?);
+            for (source, file) in referring {
                 if seen.insert(source) {
                     sources.push(source);
                     other_files.push(file);

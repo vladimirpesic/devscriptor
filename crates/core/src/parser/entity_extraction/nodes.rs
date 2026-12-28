@@ -107,6 +107,21 @@ pub(super) fn is_js_function_expression(kind: &str) -> bool {
     )
 }
 
+/// What binds a JavaScript or TypeScript function expression to a name, if
+/// anything does: a declaration, an object's property, an assignment, a field.
+pub(super) fn js_function_binding(node: Node) -> Option<Node> {
+    node.parent().filter(|parent| {
+        matches!(
+            parent.kind(),
+            "variable_declarator"
+                | "pair"
+                | "assignment_expression"
+                | "public_field_definition"
+                | "field_definition"
+        )
+    })
+}
+
 /// The name a JavaScript or TypeScript function expression is called by: the
 /// name it is bound to (`const total = () => …`, `{ total: () => … }`,
 /// `exports.total = function () …`, a class field `total = () => …`), else

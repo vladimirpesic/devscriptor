@@ -7,13 +7,16 @@ pub mod fts_query;
 pub mod operations;
 mod reindex_log;
 pub mod schema;
+mod type_facts;
 pub mod vector;
 
 use std::sync::Arc;
 
 use crate::entities::{Entity, EntityId, FileInfo, Relationship, SymbolRef};
 use crate::error::{Error, Result};
+use crate::graph::typing::StoredFact;
 use crate::parser::ImportInfo;
+use crate::parser::typing::TypeFact;
 use crate::utils::{path_like, path_pattern};
 
 /// Compute a SQLite cache size based on total system RAM.
@@ -53,6 +56,8 @@ pub struct FileRecord {
     pub relationships: Vec<Relationship>,
     /// The references its entities make, resolved or not.
     pub refs: Vec<SymbolRef>,
+    /// What its names give wherever they are used.
+    pub facts: Vec<TypeFact>,
     /// The file's imports.
     pub imports: Vec<ImportInfo>,
 }
@@ -649,6 +654,66 @@ impl Database {
         paths: &[String],
     ) -> Result<Vec<(String, EntityId)>> {
         operations::get_definitions_in_files(&self.pool, paths).await
+    }
+
+    /// Everything the files under `root` say one of `names` gives
+    /// ([`TypeFact`]).
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_type_facts_named(
+        &self,
+        names: &[String],
+        root: &std::path::Path,
+    ) -> Result<Vec<StoredFact>> {
+        type_facts::get_type_facts_named(&self.pool, names, root).await
+    }
+
+    /// Everything the files `paths` say their names give.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_type_facts_in_files(&self, paths: &[String]) -> Result<Vec<StoredFact>> {
+        type_facts::get_type_facts_in_files(&self.pool, paths).await
+    }
+
+    /// The path of every indexed file under `root`.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_file_paths_under(&self, root: &std::path::Path) -> Result<Vec<String>> {
+        type_facts::get_file_paths_under(&self.pool, root).await
+    }
+
+    /// Those of `paths` that are indexed files.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_indexed_among(&self, paths: &[String]) -> Result<Vec<String>> {
+        type_facts::get_indexed_among(&self.pool, paths).await
+    }
+
+    /// Record, for each file, the names whose facts its references were
+    /// resolved by, for [`Self::get_sources_resolved_by`].
+    ///
+    /// # Errors
+    /// Returns an error if the database write fails.
+    pub async fn add_type_dependents(&self, dependents: Vec<(String, Vec<String>)>) -> Result<()> {
+        type_facts::add_type_dependents(&self.pool, dependents).await
+    }
+
+    /// The entities under `root`, each with its file, of the files whose
+    /// references were resolved by what is said of one of `names`: when that
+    /// changes, what they resolve to may.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_sources_resolved_by(
+        &self,
+        root: &std::path::Path,
+        names: &[String],
+    ) -> Result<Vec<(EntityId, String)>> {
+        type_facts::get_sources_resolved_by(&self.pool, root, names).await
     }
 
     /// The entities under `root` with a reference that resolves by one of

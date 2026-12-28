@@ -29,6 +29,8 @@ pub(super) fn extract_import_relationship(
             kind: RelationshipType::Uses,
             target_name: name.to_string(),
             qualifier: None,
+            receiver: None,
+            arguments: None,
             line,
         });
         let (targets, candidates) = names.type_candidates(name);

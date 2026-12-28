@@ -131,7 +131,7 @@ fn is_shown(
                     .as_deref()
                     .is_some_and(|owner| same_type_name(owner, named));
         }
-        CallScope::Any | CallScope::Own(_) | CallScope::Macro => {}
+        CallScope::Any | CallScope::Free | CallScope::Own(_) | CallScope::Macro => {}
     }
 
     let mut of_the_name = imports

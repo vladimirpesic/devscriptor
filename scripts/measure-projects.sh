@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Measure Devscriptor's call graph on real projects against compiler-grade
+# indexes of them (scripts/measure-accuracy.py), and fail where a share is below
+# its minimum.
+#
+#   scripts/measure-projects.sh DIRECTORY [PROJECT ...]
+#
+# Clones each project at a pinned commit into DIRECTORY, installs the pinned
+# indexer of its language there, and scans it with the devscriptor binary named
+# by DEVSCRIPTOR_BIN (default: target/release/devscriptor). What DIRECTORY
+# already has is used again.
+#
+#   project   language     needs
+#   gin       Go           go
+#   flask     Python       node, npm
+#   hono      TypeScript   node, npm
+#   ripgrep   Rust         rust-analyzer
+#   json      C#           dotnet
+#   fmt       C++          cmake, ninja, a C++ compiler
+#   jekyll    Ruby         -
+#   http      Dart         dart
+#
+# Linux x86_64 only: scip-clang and scip-ruby are downloaded as binaries.
+set -euo pipefail
+
+projects=(gin flask hono ripgrep json fmt jekyll http)
+if [ $# -eq 0 ]; then
+  sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"
+  exit 2
+fi
+repository=$(cd "$(dirname "$0")/.." && pwd)
+binary=${DEVSCRIPTOR_BIN:-$repository/target/release/devscriptor}
+binary=$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")
+mkdir -p "$1/src" "$1/tools" "$1/scip" "$1/log"
+work=$(cd "$1" && pwd)
+shift
+tools=$work/tools
+
+# clone NAME REPOSITORY COMMIT: the project at that commit, in src/NAME.
+clone() {
+  local to=$work/src/$1
+  if [ "$(git -C "$to" rev-parse HEAD 2>/dev/null)" != "$3" ] || [ ! -e "$to/.git" ]; then
+    mkdir -p "$to"
+    git -C "$to" init -q
+    git -C "$to" fetch -q --depth 1 "https://github.com/$2" "$3"
+    git -C "$to" checkout -q --force FETCH_HEAD
+  fi
+}
+
+# download NAME URL SHA256: an indexer's binary, checked before it is used.
+download() {
+  if [ ! -x "$tools/$1" ]; then
+    curl -fsSL -o "$tools/$1.part" "$2"
+    echo "$3  $tools/$1.part" | sha256sum -c --quiet
+    chmod +x "$tools/$1.part"
+    mv "$tools/$1.part" "$tools/$1"
+  fi
+}
+
+npm_tool() {
+  if [ ! -d "$tools/node_modules/@sourcegraph/$1" ]; then
+    npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund "@sourcegraph/$1@$2"
+  fi
+}
+
+# measure NAME DIRECTORY OF ITS SOURCE, MINIMUMS...: scan it and compare.
+measure() {
+  local name=$1 root=$work/src/$2
+  shift 2
+  local database=$work/$name.db
+  rm -f "$database" "$database-wal" "$database-shm"
+  "$binary" -d "$database" scan "$root" --skip-embeddings > "$work/log/$name.scan" 2>&1
+  local minimums=()
+  for minimum in "$@"; do minimums+=(--min "$minimum"); done
+  python3 "$repository/scripts/measure-accuracy.py" \
+    "$root" "$work/scip/$name.scip" "$database" "${minimums[@]}"
+}
+
+# indexed NAME: whether its SCIP index is there from an earlier run.
+indexed() { [ -s "$work/scip/$1.scip" ]; }
+
+gin() {
+  clone gin gin-gonic/gin 6ad6205e9c94a4b8a320219e28c37c29d22a7a2c
+  if ! indexed gin; then
+    [ -x "$tools/scip-go" ] ||
+      GOBIN=$tools go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10
+    (cd "$work/src/gin" && "$tools/scip-go" --output "$work/scip/gin.scip")
+  fi >&2
+  measure gin gin certain_precision=0.97 recall=0.98
+}
+
+flask() {
+  clone flask pallets/flask 2c1b30d0503cfb064f1cb252e6614a06915a362a
+  if ! indexed flask; then
+    npm_tool scip-python 0.6.8
+    (cd "$work/src/flask" &&
+      node "$tools/node_modules/@sourcegraph/scip-python/index.js" index . \
+        --project-name flask --project-version 1 --output "$work/scip/flask.scip")
+  fi >&2
+  measure flask flask certain_precision=0.96 recall=0.94
+}
+
+hono() {
+  clone hono honojs/hono 5eb7c15bb11543fca0f2fb8ee0246d3cb8ec9c96
+  if ! indexed hono; then
+    npm_tool scip-typescript 0.6.2
+    (cd "$work/src/hono" &&
+      npm install --ignore-scripts --no-audit --no-fund &&
+      node "$tools/node_modules/.bin/scip-typescript" index --output "$work/scip/hono.scip")
+  fi >&2
+  measure hono hono certain_precision=0.97 recall=0.88
+}
+
+ripgrep() {
+  clone ripgrep BurntSushi/ripgrep af60c2de9d85e7f3d81c78601669468cf02dabab
+  if ! indexed ripgrep; then
+    (cd "$work/src/ripgrep" &&
+      CARGO_TARGET_DIR=$work/build-ripgrep rust-analyzer scip . --output "$work/scip/ripgrep.scip")
+  fi >&2
+  measure ripgrep ripgrep certain_precision=0.97 recall=0.96
+}
+
+json() {
+  clone json JamesNK/Newtonsoft.Json 4e13299d4b0ec96bd4df9954ef646bd2d1b5bf2a
+  if ! indexed json; then
+    [ -x "$tools/dotnet/scip-dotnet" ] ||
+      dotnet tool install --tool-path "$tools/dotnet" scip-dotnet --version 0.2.16
+    # The SDK it pins is not needed, and one framework is enough.
+    rm -f "$work/src/json/Src/global.json"
+    (cd "$work/src/json/Src/Newtonsoft.Json" &&
+      LibraryFrameworks=net8.0 "$tools/dotnet/scip-dotnet" index Newtonsoft.Json.csproj \
+        --output "$work/scip/json.scip")
+  fi >&2
+  measure json json/Src/Newtonsoft.Json certain_precision=0.93 recall=0.90
+}
+
+fmt() {
+  clone fmt fmtlib/fmt 407c905e45ad75fc29bf0f9bb7c5c2fd3475976f
+  if ! indexed fmt; then
+    download scip-clang \
+      https://github.com/sourcegraph/scip-clang/releases/download/v0.4.3/scip-clang-x86_64-linux \
+      53921e32f4ac7f9aa2f333769fb8b3f694a1a4f7228a4ff0f92c4ce9019b55a2
+    (cd "$work/src/fmt" &&
+      cmake -G Ninja -B "$work/build-fmt" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFMT_TEST=ON . &&
+      "$tools/scip-clang" --compdb-path="$work/build-fmt/compile_commands.json" \
+        --index-output-path="$work/scip/fmt.scip")
+  fi >&2
+  measure fmt fmt certain_precision=0.95 recall=0.93
+}
+
+jekyll() {
+  clone jekyll jekyll/jekyll 1f319fb273b6cdf876bc6edd38d7477935cdda8c
+  if ! indexed jekyll; then
+    download scip-ruby \
+      https://github.com/sourcegraph/scip-ruby/releases/download/scip-ruby-v0.5.1/scip-ruby-x86_64-linux \
+      3b0eec58c00d2c742e182fc9070a048d933ff6485098bcc3e3c8b28fbcf32c8e
+    (cd "$work/src/jekyll" &&
+      "$tools/scip-ruby" --index-file "$work/scip/jekyll.scip" --gem-metadata jekyll@1 lib)
+  fi >&2
+  measure jekyll jekyll certain_precision=0.95 recall=0.97
+}
+
+http() {
+  clone http dart-lang/http 3dff6d3baae03f091b9ca615fc281d12fd4efbfd
+  if ! indexed http; then
+    export PUB_CACHE=$tools/pub
+    (cd "$work/src/http/pkgs/http" &&
+      dart pub get &&
+      dart pub global activate scip_dart 1.8.1 &&
+      dart pub global run scip_dart . -o "$work/scip/http.scip")
+  fi >&2
+  measure http http/pkgs/http certain_precision=0.96 recall=0.96
+}
+
+for wanted in "$@"; do
+  case " ${projects[*]} " in
+    *" $wanted "*) ;;
+    *) echo "unknown project '$wanted'; one of: ${projects[*]}" >&2; exit 2 ;;
+  esac
+done
+if [ $# -gt 0 ]; then projects=("$@"); fi
+
+failed=""
+for project in "${projects[@]}"; do
+  echo "== $project"
+  # A subshell with its own `set -e`: one project's failure keeps the others.
+  set +e
+  (set -e; "$project") 2> "$work/log/$project.log"
+  status=$?
+  set -e
+  if [ $status -ne 0 ]; then
+    failed="$failed $project"
+    tail -n 20 "$work/log/$project.log"
+  fi
+done
+if [ -n "$failed" ]; then
+  echo "failed:$failed" >&2
+  exit 1
+fi

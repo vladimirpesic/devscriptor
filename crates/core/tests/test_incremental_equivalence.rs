@@ -96,7 +96,9 @@ fn edit(root: &Path, path: &str, edit: impl FnOnce(String) -> String) {
 }
 
 fn create(root: &Path, path: &str, content: &str) {
-    std::fs::write(root.join(path), content).expect("write new file");
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().expect("a file in a folder")).expect("make its folder");
+    std::fs::write(path, content).expect("write new file");
 }
 
 fn replace(from: &'static str, to: &'static str) -> impl FnOnce(String) -> String {
@@ -961,4 +963,176 @@ async fn edges_derived_in_separate_calls_equal_a_scans() {
         panic!("{report}");
     }
     assert_eq!(ambiguous_edges(&db, root), scanned.1);
+}
+
+/// Files whose calls resolve by what other files say, which the calls do not
+/// name: what a function gives, what a type extends, holds and is called.
+const TYPED: &[(&str, &str)] = &[
+    (
+        "shop/cart.py",
+        "class Cart:\n    def total(self):\n        return 1\n",
+    ),
+    (
+        "shop/order.py",
+        "class Base:\n    def close(self):\n        return 0\n\n\nclass Order:\n    def total(self):\n        return 2\n",
+    ),
+    (
+        "shop/load.py",
+        "from shop.cart import Cart\nfrom shop.order import Order\n\n\ndef load() -> Cart:\n    return Cart()\n",
+    ),
+    (
+        "shop/run.py",
+        "from shop.load import load\nimport tools\n\n\ndef run():\n    it = load()\n    it.total()\n    it.close()\n    tools.sweep()\n",
+    ),
+    (
+        "lib/cart.dart",
+        "class Cart {\n  Cart();\n  int size() => 0;\n}\n",
+    ),
+    (
+        "lib/main.dart",
+        "import 'cart.dart';\n\nvoid start() {\n  Cart.empty().size();\n}\n",
+    ),
+    ("geo/area.cpp", "int area() { return 1; }\n"),
+    ("app/main.cpp", "int measure() { return geo::area(); }\n"),
+    (
+        "app/Limits.java",
+        "class Limits { static final int MAX = 1; }\nclass Caps { static final int LOW = 1; }\n",
+    ),
+    (
+        "app/Use.java",
+        "class Use { int top() { return Limits.MAX; } }\n",
+    ),
+];
+
+/// Each edit with the edge it must change, by caller and callee, and whether
+/// that is there afterwards.
+type TypedScenario = (&'static str, fn(&Path), (&'static str, &'static str, bool));
+
+const TYPED_SCENARIOS: &[TypedScenario] = &[
+    (
+        "a type gains a supertype with the member",
+        |root| {
+            edit(root, "shop/cart.py", |s| {
+                format!(
+                    "from shop.order import Base\n\n\n{}",
+                    s.replacen("class Cart:", "class Cart(Base):", 1)
+                )
+            });
+        },
+        ("run", "close", true),
+    ),
+    (
+        "a function gives another type",
+        |root| {
+            edit(root, "shop/load.py", |s| {
+                s.replacen(
+                    "-> Cart:\n    return Cart()",
+                    "-> Order:\n    return Order()",
+                    1,
+                )
+            });
+        },
+        ("run", "close", false),
+    ),
+    (
+        "an import of the file between names another type",
+        |root| {
+            edit(root, "shop/load.py", |s| {
+                s.replacen(
+                    "from shop.order import Order",
+                    "from shop.cart import Cart as Order",
+                    1,
+                )
+            });
+        },
+        ("run", "close", true),
+    ),
+    (
+        "the module an import names is added",
+        |root| create(root, "tools.py", "def sweep():\n    return 1\n"),
+        ("run", "sweep", true),
+    ),
+    (
+        "a constructor known by its whole name is added",
+        |root| {
+            edit(root, "lib/cart.dart", |s| {
+                s.replacen("  Cart();\n", "  Cart();\n  Cart.empty();\n", 1)
+            });
+        },
+        ("start", "Cart.empty", true),
+    ),
+    (
+        "the namespace a path names is opened",
+        |root| {
+            edit(root, "geo/area.cpp", |s| {
+                format!("namespace geo {{\n{s}}}\n")
+            });
+        },
+        ("measure", "area", true),
+    ),
+    (
+        "a constant moves to another type",
+        |root| {
+            create(
+                root,
+                "app/Limits.java",
+                "class Limits { static final int LOW = 1; }\nclass Caps { static final int MAX = 1; }\n",
+            );
+        },
+        ("top", "MAX", false),
+    ),
+    (
+        "the file of a type is removed",
+        |root| std::fs::remove_file(root.join("shop/cart.py")).expect("remove a file"),
+        ("run", "close", false),
+    ),
+];
+
+/// A call links the member of its receiver's type, which may hang on files the
+/// call does not name: a re-index after an edit of one of them must derive its
+/// edges again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_follows_the_types_of_other_files_in_a_reindex() {
+    let linked = |graph: &Graph, caller: &str, callee: &str| {
+        graph.edges.iter().any(|(source, kind, target)| {
+            matches!(kind.as_str(), "calls" | "references" | "uses")
+                && source.2 == caller
+                && target.2 == callee
+        })
+    };
+    let mut failures = Vec::new();
+    for how in [Reindex::Incremental, Reindex::Full, Reindex::Paths] {
+        let tree = TempDir::new().expect("tempdir for the tree");
+        let root = tree.path();
+        for (path, content) in TYPED {
+            create(root, path, content);
+        }
+        let index = TempDir::new().expect("tempdir for the index");
+        let db = index.path().join("index.db");
+        corpus_pipeline(&db, false)
+            .analyze_directory(root)
+            .await
+            .expect("scan");
+        for &(scenario, apply, (caller, callee, is_there)) in TYPED_SCENARIOS {
+            reindex_after(corpus_pipeline, &db, root, how, apply).await;
+            let (want, _) = fresh_corpus(root).await;
+            assert_eq!(
+                linked(&want, caller, callee),
+                is_there,
+                "{scenario}: {caller} -> {callee} in a fresh scan: {:#?}",
+                want.edges
+            );
+            failures.extend(difference(
+                &format!("{scenario} ({how:?})"),
+                &graph(&db, root),
+                &want,
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} re-index(es) differ from a fresh scan:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

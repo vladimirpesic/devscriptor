@@ -1,5 +1,6 @@
 mod cart;
 mod order;
+mod shelf;
 
 use cart::{Cart, MAX_ITEMS, compute_total};
 use std::fs;

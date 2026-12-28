@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// The schema version this build writes, recorded under
 /// [`SCHEMA_VERSION_KEY`] in `metadata`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The `metadata` key holding the schema version.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -23,6 +23,8 @@ const INDEX_TABLES: &[&str] = &[
     "relationships",
     "symbol_refs",
     "file_imports",
+    "type_facts",
+    "type_dependents",
     "entities",
     "files",
     "scan_manifest",
@@ -164,6 +166,8 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL,      -- RelationshipType::as_str() of the forward edge
             target_name TEXT NOT NULL,
             qualifier TEXT,          -- receiver, or path ending in `::`, when the parser has one
+            receiver TEXT,           -- the steps to what that is, when the file tells
+            arguments INTEGER,       -- how many a call gives, when its syntax tells
             language TEXT NOT NULL,
             line INTEGER NOT NULL
         );
@@ -177,12 +181,36 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             module TEXT NOT NULL,
             imported_name TEXT,      -- NULL for whole-module imports
             alias TEXT,
-            line INTEGER             -- where it names the import; NULL before version 7
+            line INTEGER             -- where it names the import
         );
         CREATE INDEX IF NOT EXISTS idx_file_imports_file ON file_imports(file_path);
         -- The files that import a name, whose references may resolve to it
         -- through an alias.
         CREATE INDEX IF NOT EXISTS idx_file_imports_name ON file_imports(imported_name);
+
+        -- What each file says its names give: a type's supertypes and
+        -- parameters, a field's or a variable's value, what calling a function
+        -- gives. A reference's receiver is followed through them.
+        CREATE TABLE IF NOT EXISTS type_facts (
+            id INTEGER PRIMARY KEY,
+            file_path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+            language TEXT NOT NULL,
+            name TEXT NOT NULL,
+            owner TEXT,              -- the type it is a member of
+            kind TEXT NOT NULL,      -- FactKind::as_str()
+            gives TEXT NOT NULL      -- the steps to its value
+        );
+        CREATE INDEX IF NOT EXISTS idx_type_facts_name ON type_facts(name);
+        CREATE INDEX IF NOT EXISTS idx_type_facts_file ON type_facts(file_path);
+
+        -- The files whose references were resolved by what is said of a name,
+        -- whether or not anything is: hashes of the name and of the path.
+        CREATE TABLE IF NOT EXISTS type_dependents (
+            name INTEGER NOT NULL,
+            file INTEGER NOT NULL,
+            PRIMARY KEY (name, file)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_type_dependents_file ON type_dependents(file);
 
         -- Metadata table
         CREATE TABLE IF NOT EXISTS metadata (

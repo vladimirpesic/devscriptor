@@ -48,8 +48,10 @@ const PATH_ACCESSES: &[&str] = &[
 /// The kinds around a callee that add nothing to what it names, each with the
 /// field the callee is in, or none when it is the last named child: type
 /// arguments (`xs.collect::<Vec<_>>()`), Solidity's call options
-/// (`to.call{value: 1}()`), parentheses, F#'s pipe (`xs |> List.map f`).
-const CALLEE_WRAPPERS: &[(&str, Option<&str>)] = &[
+/// (`to.call{value: 1}()`), parentheses, F#'s pipe (`xs |> List.map f`), the
+/// `await` that TypeScript's grammar takes with a callee that has type
+/// arguments (`await load<Cart>()`).
+pub(super) const CALLEE_WRAPPERS: &[(&str, Option<&str>)] = &[
     ("generic_function", Some("function")),
     ("struct_expression", Some("type")),
     ("expression", None),
@@ -57,6 +59,7 @@ const CALLEE_WRAPPERS: &[(&str, Option<&str>)] = &[
     ("parenthesized_expression", None),
     ("paren_expression", None),
     ("infix_expression", None),
+    ("await_expression", None),
 ];
 
 /// What a call on a string literal is made on (`", ".join(parts)`), as
@@ -83,11 +86,16 @@ fn name_part(node: Node) -> Option<Node> {
     (part.start_byte() > node.start_byte()).then_some(part)
 }
 
-fn last_named_child(node: Node) -> Option<Node> {
-    let last = u32::try_from(node.named_child_count())
-        .ok()?
-        .checked_sub(1)?;
-    node.named_child(last)
+/// The last named child of `node` that is no comment.
+pub(super) fn last_named_child(node: Node) -> Option<Node> {
+    let mut last = u32::try_from(node.named_child_count()).ok()?;
+    loop {
+        last = last.checked_sub(1)?;
+        let child = node.named_child(last)?;
+        if !child.is_extra() {
+            return Some(child);
+        }
+    }
 }
 
 /// The name a member or path names, when `node` is one, down to the name
@@ -207,7 +215,7 @@ pub(super) fn call_receiver(
 
 /// What a Dart cascade is of: `cart` in `cart..add(1)..total()`, whose
 /// sections follow it.
-fn cascaded(call: Node) -> Option<Node> {
+pub(super) fn cascaded(call: Node) -> Option<Node> {
     let mut section = call.parent()?;
     while section.kind() != "cascade_section" {
         section = section.parent()?;

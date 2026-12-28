@@ -16,8 +16,7 @@ pub struct ImportInfo {
     pub is_wildcard: bool,
     /// The line it is named on, 1-based: in an import of several names over
     /// several lines, each name's own, where a language server reports it.
-    /// 0 for one read back from an index that recorded no lines (before
-    /// schema version 7), until its full rescan.
+    /// 0 when the index has none.
     pub line: u32,
 }
 

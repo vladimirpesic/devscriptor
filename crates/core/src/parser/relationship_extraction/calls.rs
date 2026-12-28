@@ -2,15 +2,18 @@
 //! receiver, and the names a function binds itself.
 
 use super::*;
+use crate::parser::arity::arguments_of;
+use crate::parser::rust_macros::is_macro_call;
+use crate::parser::typing::Chain;
 
 /// Record the call a call expression makes from its containing entity, and
 /// link it to each definition of the called name in this file (see
 /// [`LocalNames::candidates`]).
-pub(super) fn extract_call_relationships(
-    node: Node,
+pub(super) fn extract_call_relationships<'a>(
+    node: Node<'a>,
     content: &str,
     language: &str,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     line_index: &Extents,
     out: &mut Extraction,
 ) {
@@ -24,10 +27,17 @@ pub(super) fn extract_call_relationships(
         graphql_called_name(node, content)
     } else if node.kind() == "as_clause" {
         type_made_by(node, content)
+    } else if node.kind() == "implicit_object_creation_expression" {
+        type_wanted(node, content)
     } else {
         extract_called_function_name(node, content)
     };
-    let mut qualifier = if node.kind() == "macro_invocation" {
+    let is_macro = node.kind() == "macro_invocation"
+        || language == "rust"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|called| is_macro_call(content, called.end_byte()));
+    let mut qualifier = if is_macro {
         Some(MACRO.to_string())
     } else if language == "graphql" {
         graphql_selected_type(node, content)
@@ -47,7 +57,37 @@ pub(super) fn extract_call_relationships(
     if called_name.is_empty() {
         return;
     }
-    record_call(node, source_id, called_name, qualifier, names, out);
+    // An element of the page (`<button>`), not a component (`<Button>`).
+    if node.kind().starts_with("jsx_")
+        && qualifier.is_none()
+        && called_name.starts_with(|c: char| c.is_lowercase())
+    {
+        return;
+    }
+    let receiver = match qualifier.as_deref() {
+        Some(MACRO) => None,
+        Some(_) => names.receiver(
+            names.bindings.receiver(node),
+            source_id,
+            node,
+            names.bindings.object(node),
+        ),
+        None => names
+            .calls_a_value(&called_name, node)
+            .then(|| Chain::typed("fn()"))
+            .flatten(),
+    };
+    let call = Call {
+        name: called_name,
+        qualifier,
+        receiver,
+        arguments: if is_macro {
+            None
+        } else {
+            arguments_of(node, content, language)
+        },
+    };
+    record_call(node, source_id, call, names, out);
 }
 
 /// The fields of a declaration that hold what it is given rather than what it
@@ -189,10 +229,10 @@ pub(super) fn locally_bound_names(
 /// ([`qualifier_before`]). A macro
 /// invoked inside (`vec![…]`) is no call here: its own token tree is read in
 /// turn. A function defined inside (`fn helper()`) is no call either.
-pub(super) fn extract_token_tree_calls(
-    node: Node,
+pub(super) fn extract_token_tree_calls<'a>(
+    node: Node<'a>,
     content: &str,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     line_index: &Extents,
     out: &mut Extraction,
 ) {
@@ -200,6 +240,7 @@ pub(super) fn extract_token_tree_calls(
     let tokens: Vec<Node> = node.children(&mut cursor).collect();
     for (i, token) in tokens.iter().enumerate() {
         let is_call = token.kind() == "identifier"
+            && !is_macro_call(content, token.end_byte())
             && tokens.get(i + 1).is_some_and(|next| {
                 next.kind() == "token_tree" && node_text(*next, content).starts_with('(')
             })
@@ -210,22 +251,79 @@ pub(super) fn extract_token_tree_calls(
         let Some(source_id) = find_containing_entity(*token, line_index) else {
             continue;
         };
-        let qualifier = qualifier_before(*token, content);
         let name = node_text(*token, content).to_string();
-        record_call(*token, source_id, name, qualifier, names, out);
+        let qualifier = qualifier_before(*token, content);
+        let receiver = if qualifier.is_none() && names.calls_a_value(&name, *token) {
+            Chain::typed("fn()")
+        } else {
+            let before = names.bindings.before_token(*token);
+            names.receiver(before, source_id, *token, None)
+        };
+        let call = Call {
+            name,
+            qualifier,
+            receiver,
+            arguments: None,
+        };
+        record_call(*token, source_id, call, names, out);
     }
 }
 
-/// Record the call `node` makes from `source_id` to `called_name`, and link
-/// it to each definition of the name in this file.
+/// The name of the type a function written in one of its members is in, whose
+/// object the function names as the member does: a Python function or a
+/// JavaScript arrow function.
+pub(super) fn type_around<'a>(node: Node, content: &'a str, language: &str) -> Option<&'a str> {
+    let mut around = node.parent()?;
+    loop {
+        match around.kind() {
+            "class_definition" | "class_declaration" | "class" | "abstract_class_declaration" => {
+                let name = around.child_by_field_name("name")?;
+                return content.get(name.start_byte()..name.end_byte());
+            }
+            // These have a `this` of their own.
+            "function_declaration" | "function_expression" | "object" if language != "python" => {
+                return None;
+            }
+            _ => around = around.parent()?,
+        }
+    }
+}
+
+/// What a call names: what it calls, what it is written on, and what that is.
+pub(super) struct Call {
+    name: String,
+    qualifier: Option<String>,
+    receiver: Option<Chain>,
+    arguments: Option<u8>,
+}
+
+impl Call {
+    /// A call of `name` on nothing, with no argument.
+    pub(super) fn bare(name: String) -> Self {
+        Self {
+            name,
+            qualifier: None,
+            receiver: None,
+            arguments: Some(0),
+        }
+    }
+}
+
+/// Record the call `node` makes from `source_id`, and link it to each
+/// definition of its name in this file.
 pub(super) fn record_call(
     node: Node,
     source_id: Uuid,
-    called_name: String,
-    qualifier: Option<String>,
+    call: Call,
     names: &LocalNames,
     out: &mut Extraction,
 ) {
+    let Call {
+        name: called_name,
+        qualifier,
+        receiver,
+        arguments,
+    } = call;
     // A qualified call is of a member of the type its qualifier names, and
     // one through a path of nothing else.
     let scope = CallScope::of(
@@ -233,13 +331,21 @@ pub(super) fn record_call(
         names.owner_of(source_id),
         &called_name,
         names.language,
-    );
-    let (targets, candidates) = names.member_candidates(&called_name, scope);
+    )
+    .on(receiver.as_ref());
+    let (targets, candidates) = if qualifier.is_none() && receiver.is_some() {
+        // What a value of the function's own holds.
+        (Vec::new(), 0)
+    } else {
+        names.member_candidates(&called_name, scope)
+    };
     out.refs.push(SymbolRef {
         source_id,
         kind: RelationshipType::Calls,
         target_name: called_name.clone(),
         qualifier,
+        receiver: receiver.map(|chain| chain.encode()),
+        arguments,
         line: start_line(node),
     });
 
@@ -294,6 +400,46 @@ fn type_made_by(as_clause: Node, content: &str) -> String {
     let made = words.next().unwrap_or_default();
     let name = made.split('(').next().unwrap_or_default();
     last_segment(name).to_string()
+}
+
+/// The type C#'s `new()` makes one of: the one its declaration writes, or the
+/// function it is returned from; empty where neither is around it.
+fn type_wanted(node: Node, content: &str) -> String {
+    let mut around = node.parent();
+    let mut is_returned = false;
+    while let Some(outer) = around {
+        let field = match outer.kind() {
+            "variable_declarator"
+            | "equals_value_clause"
+            | "parenthesized_expression"
+            | "conditional_expression"
+            | "block"
+            | "if_statement"
+            | "else_clause" => {
+                around = outer.parent();
+                continue;
+            }
+            "return_statement" | "arrow_expression_clause" => {
+                is_returned = true;
+                around = outer.parent();
+                continue;
+            }
+            "variable_declaration" | "property_declaration" | "parameter" => "type",
+            "method_declaration" | "local_function_statement" if is_returned => "returns",
+            _ => break,
+        };
+        let written = outer
+            .child_by_field_name(field)
+            .or_else(|| outer.child_by_field_name("type"))
+            .map_or("", |ty| node_text(ty, content));
+        let name = written.split(['<', '?', '[']).next().unwrap_or_default();
+        return if name == "var" {
+            String::new()
+        } else {
+            last_segment(name.trim()).to_string()
+        };
+    }
+    String::new()
 }
 
 /// The type a GraphQL selection's field is of, as a path, where the document
@@ -367,9 +513,11 @@ pub(super) fn callee_name(node: Node, content: &str) -> String {
         .iter()
         .find_map(|field| node.child_by_field_name(field))
         .or_else(|| {
-            u32::try_from(node.named_child_count() - 1)
-                .ok()
-                .and_then(|last| node.named_child(last))
+            // Its name, not the types it is given: `List` of `new List<Cart>()`.
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|child| !child.kind().starts_with("type_arg"))
+                .last()
         });
         match next {
             Some(next) => node = next,

@@ -160,6 +160,26 @@ becoming a class, changes how unchanged callers resolve while the name stays. Th
 definitions a chunk resolves against are read per chunk rather than held for the
 whole project, so memory stays bounded ([Performance](performance.md#phase-3-edges-from-references)).
 
+### A receiver's type is read, not inferred
+
+A call on a value (`cart.total()`) links to the member of the value's type when the
+source writes out what that is: a declared type, a constructor, what a function is
+declared to give, a field, an element of a collection, through as many files as it
+takes ([Receiver Types](architecture.md#receiver-types)). When the type is known and
+has no such member, the call links to nothing. When it is not known, the name and
+what it is written on decide, and several equally good definitions stay marked as
+ambiguous.
+
+**Why:** most names of methods (`get`, `new`, `add`, `run`) are defined many times in
+a project, and a name alone cannot tell which is called; the type can, and most code
+says it within a few steps. Running each language's compiler would tell more, but it
+needs the project built, its dependencies fetched and its toolchain installed, for
+27 languages; the parse of the files as they are needs none of that and works on code
+that does not compile. Where a language server runs, the LSP tools answer with its
+precision. What each language's parser and rules get right is checked against
+hand-labelled programs on every test run, and against the compilers' own indexes of
+real projects ([Building](building.md#accuracy)).
+
 ### A file's dependencies need more than a name
 
 The cross-file analysis (cycles, coupling, clusters and their scores) works on one

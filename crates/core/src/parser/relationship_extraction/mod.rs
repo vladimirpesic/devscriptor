@@ -12,12 +12,17 @@ use crate::parser::language_config::{get_language_config, matches_node_type};
 use crate::parser::symbol_table::{
     CallScope, MACRO, calls_members_only, last_segment, names_module,
 };
+use crate::parser::typing::Chain;
+use crate::parser::typing::TypeFact;
 use std::path::Path;
 use time::OffsetDateTime;
 use tree_sitter::{Node, Tree};
 use uuid::Uuid;
 
+mod bindings;
 mod calls;
+mod documented;
+mod expressions;
 mod hierarchy;
 mod imports;
 mod nesting;
@@ -26,6 +31,7 @@ mod qualifiers;
 mod tests;
 mod value_uses;
 
+use bindings::Bindings;
 use calls::*;
 use hierarchy::*;
 pub(crate) use hierarchy::{Supertype, base_type_name, collect_supertypes, extended_kind};
@@ -54,6 +60,9 @@ pub struct Extraction {
     /// the file and spanning it, as a Python file's module is, it is the
     /// source of that code's references, which would otherwise have none.
     pub module: Option<Entity>,
+    /// What the file's names give wherever they are used: its types, their
+    /// members, its functions and variables.
+    pub facts: Vec<TypeFact>,
 }
 
 /// Extract relationships between entities from a parse tree, and the
@@ -94,7 +103,14 @@ pub fn extract_relationships(
 ) -> Result<Extraction> {
     let mut out = Extraction::default();
     let config = get_language_config(language);
-    let names = LocalNames::new(entities, imports, ambiguous_fanout, language, file_path);
+    let names = LocalNames::new(
+        entities,
+        imports,
+        ambiguous_fanout,
+        language,
+        file_path,
+        Bindings::read(tree, content, language),
+    );
     let module = provisional_module(tree, content, entities, language, file_path);
     let mut line_index = Extents::new(entities.iter().chain(&module));
 
@@ -164,6 +180,10 @@ pub fn extract_relationships(
     // its own containing entity.
     out.relationships.retain(|r| r.source_id != r.target_id);
     out.module = module;
+    out.facts
+        .extend(names.bindings.facts(entities, &line_index));
+    out.facts.sort_unstable();
+    out.facts.dedup();
 
     Ok(out)
 }
@@ -219,6 +239,8 @@ struct LocalNames<'a> {
     /// The names the file's imports bind (`json`, `np`, `os` of `os.path`):
     /// a call through one is of another file's module.
     bound: std::collections::HashSet<&'a str>,
+    /// The names its code binds, and what each is given.
+    bindings: Bindings<'a>,
 }
 
 impl<'a> LocalNames<'a> {
@@ -228,6 +250,7 @@ impl<'a> LocalNames<'a> {
         fanout: usize,
         language: &'a str,
         file: &'a str,
+        bindings: Bindings<'a>,
     ) -> Self {
         let mut by_name: std::collections::HashMap<&str, Vec<&Entity>> =
             std::collections::HashMap::new();
@@ -262,6 +285,7 @@ impl<'a> LocalNames<'a> {
                 .iter()
                 .filter_map(|import| import.bound_name(language))
                 .collect(),
+            bindings,
         }
     }
 
@@ -276,6 +300,45 @@ impl<'a> LocalNames<'a> {
     /// The type the entity `id` is a member of.
     fn owner_of(&self, id: Uuid) -> Option<&'a str> {
         entity_owner(self.by_id.get(&id)?)
+    }
+
+    /// Whether calling `name` at `node` calls what a parameter or a variable of
+    /// the function holds, which hides any function of that name: not where
+    /// the variable is the file's own function (`const add = () => …`).
+    fn calls_a_value(&self, name: &str, node: Node<'a>) -> bool {
+        self.bindings.is_called_value(name, node, || {
+            self.by_name.get(name).is_some_and(|definitions| {
+                definitions
+                    .iter()
+                    .any(|entity| matches!(entity, Entity::Function(_)))
+            })
+        })
+    }
+
+    /// What the call or use at `node`, in the entity `source`, is made on, from
+    /// `chain`, what its object gives. The object a function written in a
+    /// member names (`self` in a Python decorator's) is the member's.
+    fn receiver(
+        &self,
+        chain: Option<Chain>,
+        source: Uuid,
+        node: Node<'a>,
+        object: Option<Node<'a>>,
+    ) -> Option<Chain> {
+        let Some(mut chain) = chain else {
+            // Something the function calls so itself, whatever it is.
+            return object
+                .filter(|object| self.bindings.is_local(*object))
+                .map(|_| Chain::untold());
+        };
+        if chain.starts_with_own()
+            && self.owner_of(source).is_none()
+            && let Some(owner) = type_around(node, self.bindings.content, self.language)
+            && let Some(typed) = Chain::typed(owner)
+        {
+            chain.0.splice(..1, typed.0);
+        }
+        Some(chain)
     }
 
     /// Whether the file defines `name` on `line`: a declaration whose name is
@@ -312,6 +375,17 @@ impl<'a> LocalNames<'a> {
         };
         let chosen: Vec<&'a Entity> = match scope {
             CallScope::Any => definitions.to_vec(),
+            CallScope::Free => definitions
+                .iter()
+                .copied()
+                .filter(|entity| owner(entity).is_none() || !matches!(entity, Entity::Function(_)))
+                // Rust makes no value by an alias's name: `type Err = …;` in an
+                // implementation is not what `Err(…)` calls.
+                .filter(|entity| {
+                    self.language != "rust"
+                        || !matches!(entity, Entity::TypeAlias(_) | Entity::Trait(_))
+                })
+                .collect(),
             CallScope::Own(_) => {
                 let members = members();
                 if members.is_empty() {
@@ -388,7 +462,7 @@ impl<'a> LocalNames<'a> {
             .copied()
             .filter(|entity| matches!(entity, Entity::Function(_) | Entity::Constant(_)))
             .filter(|entity| {
-                matches!(scope, CallScope::Any | CallScope::Own(_))
+                matches!(scope, CallScope::Any | CallScope::Free | CallScope::Own(_))
                     || scope.names_owner(entity_owner(entity))
                     || (module_here && entity_owner(entity).is_none())
             })
@@ -509,6 +583,11 @@ impl Extents {
         Self { sorted, enclosing }
     }
 
+    /// The innermost entity whose extent holds the position `at`.
+    fn at(&self, at: Position) -> Option<Uuid> {
+        self.innermost(at, at, |(start, end, _)| *start <= at && at < *end)
+    }
+
     /// The innermost of the extents that `holds` accepts, all of which start
     /// at or before `from` and end at or after `reach`: of them, the one
     /// starting last, and of those starting there, the one ending first.
@@ -553,11 +632,10 @@ impl Extents {
 /// The entity a node is in: the innermost one whose extent holds where the
 /// node starts.
 fn find_containing_entity(node: Node, line_index: &Extents) -> Option<Uuid> {
-    let at = (
+    line_index.at((
         start_line(node),
         u32::try_from(node.start_position().column).unwrap_or(0),
-    );
-    line_index.innermost(at, at, |(start, end, _)| *start <= at && at < *end)
+    ))
 }
 
 /// Recursively traverse the tree and extract relationships
@@ -565,12 +643,12 @@ fn find_containing_entity(node: Node, line_index: &Extents) -> Option<Uuid> {
 const MAX_TRAVERSE_DEPTH: usize = 128;
 
 #[allow(clippy::too_many_arguments)]
-fn traverse_and_extract_relationships(
-    cursor: &mut tree_sitter::TreeCursor,
+fn traverse_and_extract_relationships<'a>(
+    cursor: &mut tree_sitter::TreeCursor<'a>,
     content: &str,
     language: &str,
     config: &crate::parser::language_config::LanguageNodeConfig,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     line_index: &Extents,
     out: &mut Extraction,
     depth: usize,
@@ -606,12 +684,12 @@ fn traverse_and_extract_relationships(
 }
 
 /// Try to extract relationships from a node
-fn try_extract_relationship(
-    node: Node,
+fn try_extract_relationship<'a>(
+    node: Node<'a>,
     content: &str,
     language: &str,
     config: &crate::parser::language_config::LanguageNodeConfig,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     line_index: &Extents,
     out: &mut Extraction,
 ) {

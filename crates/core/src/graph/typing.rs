@@ -1,0 +1,2103 @@
+//! What a call's receiver is: the steps its file recorded ([`Chain`]) followed
+//! through what every file says its names give ([`TypeFact`]).
+//!
+//! `cart.lines()[0].total()`, with `cart: &Cart`, starts at `Cart`; `Cart`'s
+//! `lines` gives `&[Line]`, one of which is a `Line`: the call is of `Line`'s
+//! `total`, or of one `Line` has from a trait or a class it extends. It is not
+//! of another type's `total`, however near that is.
+//!
+//! What is not told stays unknown, and is resolved by names as without this
+//! module. A type no file of the project defines has none of the project's
+//! members, so a call on one is of none of them.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::places::Places;
+use crate::analysis::test_code::is_test_path;
+use crate::parser::ImportInfo;
+use crate::parser::symbol_table::{ModuleFiles, SymbolTable, language_family, same_type_name};
+use crate::parser::typing::written::{self, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written};
+use crate::parser::typing::{ANY_TYPE, Chain, FactKind, Step, TypeFact, UNTOLD};
+
+/// How many types, values and aliases one receiver is followed through.
+const MAX_STEPS: usize = 64;
+
+/// How many types and aliases a supertype, or what a type parameter is bound
+/// to, is followed through, whatever was used up before it: a type's
+/// supertypes are the same wherever they are asked for.
+const SUPERTYPE_STEPS: usize = 32;
+
+/// How deep in one another supertypes and bounds are followed: a bound may
+/// name the type it is of (`T: Into<Self>`), and a type extend one of its own.
+const MAX_DEPTH: usize = 4;
+
+/// How many steps in all one receiver is followed through, its types'
+/// supertypes with it.
+const MAX_WORK: usize = 4096;
+
+/// The name of what a JavaScript module gives without one: `export default`.
+const DEFAULT: &str = "default";
+
+/// How [`Types::holds`] ranks a file that a module neither is nor passes on,
+/// as far as its name and path tell.
+pub(crate) const ELSEWHERE: u8 = 7;
+
+/// How many supertypes of a type are looked through for a member.
+const MAX_SUPERTYPES: usize = 48;
+
+/// A fact with the file that says it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StoredFact {
+    /// The fact.
+    pub fact: TypeFact,
+    /// The file that says it, as stored.
+    pub file_path: String,
+    /// The language it says it in.
+    pub language: String,
+}
+
+/// A file facts are said in, by its place in [`Facts::files`].
+pub(super) type FileId = usize;
+
+#[derive(Debug)]
+struct Fact {
+    owner: Option<String>,
+    kind: FactKind,
+    gives: String,
+    file: FileId,
+}
+
+/// What the files of a project say their names give, as far as read.
+#[derive(Debug, Default)]
+pub(super) struct Facts {
+    by_name: HashMap<String, Vec<Fact>>,
+    files: Vec<(PathBuf, String)>,
+    file_ids: HashMap<String, FileId>,
+    /// The names read, whether or not anything is said of them.
+    read: HashSet<String>,
+    /// The files whose imports were read.
+    imports_read: HashSet<FileId>,
+    /// What the project's own code is found under, once read.
+    places: Option<Places>,
+    held: usize,
+}
+
+impl Facts {
+    /// The place of the file at `path`, in `language`.
+    pub(super) fn file(&mut self, path: &str, language: &str) -> FileId {
+        if let Some(&id) = self.file_ids.get(path) {
+            return id;
+        }
+        self.files.push((PathBuf::from(path), language.to_string()));
+        self.file_ids.insert(path.to_string(), self.files.len() - 1);
+        self.files.len() - 1
+    }
+
+    /// Add everything said of `names`.
+    pub(super) fn add(&mut self, names: &[String], facts: Vec<StoredFact>) {
+        self.read.extend(names.iter().cloned());
+        self.held += facts.len();
+        for stored in facts {
+            let file = self.file(&stored.file_path, &stored.language);
+            self.by_name
+                .entry(stored.fact.name)
+                .or_default()
+                .push(Fact {
+                    owner: stored.fact.owner,
+                    kind: stored.fact.kind,
+                    gives: stored.fact.gives,
+                    file,
+                });
+        }
+    }
+
+    /// Note that the imports of `files` are in the symbol table.
+    pub(super) fn add_imports_of<'a>(&mut self, files: impl IntoIterator<Item = &'a str>) {
+        for file in files {
+            if let Some(&id) = self.file_ids.get(file) {
+                self.imports_read.insert(id);
+            }
+        }
+    }
+
+    /// None of what was read but the project's places, which every chunk of
+    /// its sources asks for.
+    pub(super) fn emptied(self) -> Self {
+        Self {
+            places: self.places,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the project's places were read.
+    pub(super) fn has_places(&self) -> bool {
+        self.places.is_some()
+    }
+
+    /// Set the project's places.
+    pub(super) fn set_places(&mut self, places: Places) {
+        self.places = Some(places);
+    }
+
+    /// Whether what is said of `name` was read.
+    pub(super) fn has_read(&self, name: &str) -> bool {
+        self.read.contains(name)
+    }
+
+    /// The stored path of the file `id`.
+    pub(super) fn path(&self, id: FileId) -> &Path {
+        &self.files[id].0
+    }
+
+    /// How many facts are held.
+    pub(super) fn len(&self) -> usize {
+        self.held
+    }
+}
+
+/// A type a value is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Type {
+    /// Its name.
+    pub(super) name: String,
+    args: Vec<Value>,
+    /// The file that defines it; `None` for one no file of the project does.
+    pub(super) home: Option<FileId>,
+    /// Whether it is taken from a module of the project's that no file is seen
+    /// to define it in: what it has is not told, unlike a library's type's.
+    pub(super) is_lost: bool,
+}
+
+impl Type {
+    /// The type `name` that `home` defines.
+    fn at(name: &str, args: Vec<Value>, home: FileId) -> Self {
+        Self {
+            name: name.to_string(),
+            args,
+            home: Some(home),
+            is_lost: false,
+        }
+    }
+
+    /// The type `name`, which no file of the project defines.
+    fn outside(name: &str, args: Vec<Value>) -> Self {
+        Self {
+            name: name.to_string(),
+            args,
+            home: None,
+            is_lost: false,
+        }
+    }
+}
+
+/// Why a type has no definition among the project's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// It is a library's, the language's, or a type parameter.
+    Outside,
+    /// A module of the project's gives it, and no file is seen to define it.
+    Lost,
+}
+
+/// What a chain comes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Value {
+    /// Nothing the project's files tell.
+    Unknown,
+    /// Something of a type outside the project, whose members are outside too.
+    Outside,
+    /// A value of this type.
+    Of(Type),
+    /// The type itself: `Cart` in `Cart.create()`.
+    Itself(Type),
+    /// A value of this type as its supertypes have it: `super`.
+    Above(Type),
+    /// The module of this name, as the file `.1` calls it.
+    Module(String, FileId),
+}
+
+/// What a call or a use is made on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Receiver {
+    /// Nothing the files tell: its name alone has to say.
+    Unknown,
+    /// Something no member of the project's is a member of.
+    Outside,
+    /// The module of this name, as the file `.1` calls it.
+    Module(Arc<str>, FileId),
+    /// A value of the first of these types; the others are those it extends or
+    /// implements, the nearest first.
+    Of(Arc<Vec<Type>>),
+}
+
+/// Where a name is written: in which file, in a member of which type, and what
+/// the type's parameters stand for there.
+#[derive(Debug, Clone)]
+struct Place<'a> {
+    file: FileId,
+    owner: Option<&'a str>,
+    parameters: Vec<(String, Value)>,
+}
+
+/// Follows chains through [`Facts`], noting the names it lacks.
+pub(super) struct Types<'a> {
+    facts: &'a Facts,
+    table: &'a SymbolTable,
+    /// The names nothing was read of yet.
+    wanted: RefCell<HashSet<String>>,
+    /// The files whose imports were not read yet.
+    wanted_imports: RefCell<HashSet<FileId>>,
+    /// Whether the project's places were asked for and not read yet.
+    wanted_places: Cell<bool>,
+    /// Every name asked for, a place's as [`place_key`] has it.
+    asked: RefCell<HashSet<String>>,
+    /// How many supertypes and bounds are being followed ([`MAX_DEPTH`]).
+    depth: Cell<usize>,
+    /// The steps made for one receiver ([`MAX_WORK`]).
+    work: Cell<usize>,
+}
+
+/// How a name is written, which tells what it may be of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// Called: a function or a type.
+    Called,
+    /// The start of a path: a type or a module.
+    Path,
+    /// Anything else: a value, a type or a module.
+    Value,
+}
+
+/// What a round of following receivers asked for.
+pub(super) struct Wanted {
+    /// The names nothing was read of yet.
+    pub(super) names: HashSet<String>,
+    /// The files whose imports were not read yet.
+    pub(super) imports: HashSet<FileId>,
+    /// Whether the project's places were not read yet.
+    pub(super) places: bool,
+    /// Every name asked for, read or not.
+    pub(super) asked: HashSet<String>,
+}
+
+impl<'a> Types<'a> {
+    pub(super) fn new(facts: &'a Facts, table: &'a SymbolTable) -> Self {
+        Self {
+            facts,
+            table,
+            wanted: RefCell::default(),
+            wanted_imports: RefCell::default(),
+            wanted_places: Cell::default(),
+            asked: RefCell::default(),
+            depth: Cell::default(),
+            work: Cell::default(),
+        }
+    }
+
+    /// What was asked for since the last time.
+    pub(super) fn take_wanted(&self) -> Wanted {
+        Wanted {
+            names: self.wanted.take(),
+            imports: self.wanted_imports.take(),
+            places: self.wanted_places.take(),
+            asked: self.asked.take(),
+        }
+    }
+
+    /// What `chain`, recorded in `file` in a member of `owner`, comes to.
+    /// Without a chain, a value of the member's own type.
+    pub(super) fn receiver(
+        &self,
+        chain: Option<&str>,
+        file: FileId,
+        owner: Option<&str>,
+    ) -> Receiver {
+        let place = Place {
+            file,
+            owner,
+            parameters: Vec::new(),
+        };
+        let mut steps = MAX_STEPS;
+        self.work.set(0);
+        let value = match chain {
+            Some(chain) => match Chain::decode(chain) {
+                Some(chain) => self.follow(&chain, &place, &mut steps),
+                None => Value::Unknown,
+            },
+            None => self.own(&place),
+        };
+        match value {
+            Value::Unknown => Receiver::Unknown,
+            Value::Module(module, file) => Receiver::Module(module.into(), file),
+            Value::Outside => Receiver::Outside,
+            Value::Of(ty) | Value::Itself(ty) => Receiver::Of(Arc::new(self.lineage(&ty))),
+            Value::Above(ty) => {
+                let mut types = self.lineage(&ty);
+                types.remove(0);
+                if types.is_empty() {
+                    Receiver::Outside
+                } else {
+                    Receiver::Of(Arc::new(types))
+                }
+            }
+        }
+    }
+
+    /// The stored path of the file `id`.
+    pub(super) fn path(&self, id: FileId) -> &'a Path {
+        self.facts.path(id)
+    }
+
+    /// Whether `name` is a field of the first of `types`, or of one it
+    /// extends.
+    pub(super) fn is_field(&self, name: &str, types: &[Type]) -> bool {
+        types.first().is_some_and(|ty| {
+            self.said_of_member(ty, name)
+                .iter()
+                .any(|(fact, _)| fact.kind == FactKind::Value)
+        })
+    }
+
+    /// The types in which `name` is a function called as a member of a value
+    /// of one of `types`: C#'s extension methods.
+    pub(super) fn extensions(&self, name: &str, types: &[Type]) -> Vec<(String, FileId)> {
+        let mut found = Vec::new();
+        self.work.set(0);
+        for fact in self.said(name) {
+            if fact.kind != FactKind::Extension {
+                continue;
+            }
+            let place = self.place_of(fact);
+            let mut steps = MAX_STEPS;
+            let takes = Chain::decode(&fact.gives).map_or(Value::Unknown, |chain| {
+                self.follow(&chain, &place, &mut steps)
+            });
+            let fits = match takes {
+                Value::Of(ty) => types.iter().any(|of| {
+                    of.name == ty.name
+                        // What a type outside the project implements is not
+                        // told: a list may be the `IEnumerable<T>` this takes.
+                        || (of.home.is_none() && ty.home.is_none() && is_interface(&ty.name))
+                }),
+                Value::Unknown => true,
+                _ => false,
+            };
+            if fits && let Some(owner) = &fact.owner {
+                found.push((owner.clone(), fact.file));
+            }
+        }
+        found
+    }
+
+    /// Whether `file`, in `language`, may be where the type `ty` has members:
+    /// any file, unless the project has several types of its name. One from
+    /// outside the project has what files give it — Rust's `impl Report for
+    /// Vec<T>`, Swift's `extension String` — unless the project has a type of
+    /// its name, whose members those are.
+    pub(super) fn may_extend(&self, ty: &Type, file: &Path, language: &str) -> bool {
+        let family = language_family(language);
+        let mut homes: Vec<&Path> = self
+            .said(&ty.name)
+            .iter()
+            .filter(|fact| {
+                fact.kind == FactKind::Type && language_family(self.language(fact.file)) == family
+            })
+            .map(|fact| self.facts.path(fact.file))
+            .collect();
+        homes.dedup();
+        let Some(home) = ty.home.map(|home| self.facts.path(home)) else {
+            return homes.is_empty();
+        };
+        if homes.len() < 2 || home == file {
+            return true;
+        }
+        let same_folder = home.parent() == file.parent();
+        // Of several types of one name, whose the members in `file` are.
+        let near = |home: &Path| {
+            let is_header = family == "c" && home.file_stem() == file.file_stem();
+            (home == file, is_header, shared_parts(home, file))
+        };
+        match language {
+            // One type, opened wherever something is added to it.
+            "ruby" | "swift" | "objc" | "objective_c" => true,
+            "python" | "java" | "php" | "javascript" | "typescript" | "tsx" | "vue" | "svelte"
+            | "solidity" => false,
+            "go" => same_folder,
+            "c_sharp" | "vb_net" if same_folder => true,
+            _ => {
+                let mine = near(home);
+                homes.iter().all(|other| near(other) <= mine)
+            }
+        }
+    }
+
+    /// Everything said of `name`.
+    fn said(&self, name: &str) -> &'a [Fact] {
+        if !self.asked.borrow().contains(name) {
+            self.asked.borrow_mut().insert(name.to_string());
+        }
+        if !self.facts.read.contains(name) {
+            self.wanted.borrow_mut().insert(name.to_string());
+            return &[];
+        }
+        self.facts.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn language(&self, file: FileId) -> &'a str {
+        &self.facts.files[file].1
+    }
+
+    fn place_of(&self, fact: &'a Fact) -> Place<'a> {
+        Place {
+            file: fact.file,
+            owner: fact.owner.as_deref(),
+            parameters: Vec::new(),
+        }
+    }
+
+    /// A value of the type the code at `place` is in.
+    fn own(&self, place: &Place<'_>) -> Value {
+        let Some(owner) = place.owner else {
+            return Value::Unknown;
+        };
+        let defined = self.type_named(owner, None, place.file);
+        // Rust's `impl<M: Matcher> Matcher for &M`.
+        if defined.is_none() && is_parameter(owner, self.language(place.file)) {
+            return self.bound_of(owner, owner);
+        }
+        let home = defined.map_or(place.file, |fact| fact.file);
+        Value::Of(Type::at(owner, self.parameters_of(owner, home), home))
+    }
+
+    /// The parameters of the type `name` that `home` defines, each what it is
+    /// bound to: a `Matcher` in `impl<M: Matcher> Core<M>`.
+    fn parameters_of(&self, name: &str, home: FileId) -> Vec<Value> {
+        self.parameter_names(name, home)
+            .iter()
+            .map(|parameter| self.bound_of(parameter, name))
+            .collect()
+    }
+
+    /// What `follow` comes to with steps of its own; `None` when that is
+    /// asked for in the course of too many like it.
+    fn deeper<T>(&self, follow: impl FnOnce(&mut usize) -> T) -> Option<T> {
+        let depth = self.depth.get();
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth.set(depth + 1);
+        let value = follow(&mut SUPERTYPE_STEPS.clone());
+        self.depth.set(depth);
+        Some(value)
+    }
+
+    /// What the parameter `name` of the type `owner` is bound to.
+    fn bound_of(&self, name: &str, owner: &str) -> Value {
+        self.alias_in(name, owner)
+            .and_then(|fact| self.deeper(|steps| self.said_by(fact, steps)))
+            .unwrap_or(Value::Unknown)
+    }
+
+    /// The type the code of the type `owner` calls `name`: a parameter's
+    /// bound, an associated type, an alias of its own.
+    fn alias_in(&self, name: &str, owner: &str) -> Option<&'a Fact> {
+        self.said(name)
+            .iter()
+            .find(|fact| fact.kind == FactKind::Alias && fact.owner.as_deref() == Some(owner))
+    }
+
+    fn parameter_names(&self, name: &str, home: FileId) -> Vec<&'a str> {
+        self.said(name)
+            .iter()
+            .find(|fact| fact.kind == FactKind::Type && fact.file == home && !fact.gives.is_empty())
+            .map(|fact| fact.gives.split(',').collect())
+            .unwrap_or_default()
+    }
+
+    /// Follow `chain`, written at `place`.
+    fn follow(&self, chain: &Chain, place: &Place<'_>, steps: &mut usize) -> Value {
+        let mut value = Value::Unknown;
+        let mut lost = false;
+        for (at, step) in chain.0.iter().enumerate() {
+            if *steps == 0 || self.work.get() >= MAX_WORK {
+                return Value::Unknown;
+            }
+            *steps -= 1;
+            self.work.set(self.work.get() + 1);
+            // What it is asked for as, when what gives it does not tell.
+            if let Step::Or(text) = step {
+                if lost || matches!(value, Value::Outside) {
+                    value = written::read(text, self.language(place.file))
+                        .map_or(Value::Unknown, |ty| self.typed(&ty, place, steps));
+                }
+                lost = value == Value::Unknown;
+                continue;
+            }
+            if lost {
+                continue;
+            }
+            let next = chain.0.get(at + 1);
+            value = match step {
+                Step::Typed(text) => written::read(text, self.language(place.file))
+                    .map_or(Value::Unknown, |ty| self.typed(&ty, place, steps)),
+                Step::Name(name) if next == Some(&Step::Call) => {
+                    self.named(name, Naming::Called, place, steps)
+                }
+                Step::Name(name) => self.named(name, Naming::Value, place, steps),
+                Step::Path(name) => self.named(name, Naming::Path, place, steps),
+                // `pair.0`.
+                Step::Member(name)
+                    if matches!(&value, Value::Of(ty) if ty.name == TUPLE)
+                        && name.starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    match (value, name.parse::<usize>()) {
+                        (Value::Of(ty), Ok(at)) => {
+                            ty.args.into_iter().nth(at).unwrap_or(Value::Unknown)
+                        }
+                        _ => Value::Unknown,
+                    }
+                }
+                Step::Member(name) => self.member(value, name, false, steps),
+                Step::Method(name) => self.member(value, name, true, steps),
+                Step::Call => match value {
+                    Value::Itself(ty) => Value::Of(ty),
+                    // Scala's `orders(0)`.
+                    Value::Of(ty) if ty.home.is_none() && ty.name != FUNCTION => {
+                        self.element(Value::Of(ty), None)
+                    }
+                    Value::Outside => Value::Outside,
+                    _ => Value::Unknown,
+                },
+                Step::Element => self.element(value, next),
+                Step::Unwrapped => unwrapped(value),
+                Step::Super => match value {
+                    Value::Of(ty) => Value::Above(ty),
+                    _ => Value::Unknown,
+                },
+                Step::Part(part) => match value {
+                    Value::Of(ty) if ty.name == TUPLE => {
+                        ty.args.get(*part).cloned().unwrap_or(Value::Unknown)
+                    }
+                    Value::Of(ty) if ty.name == ARRAY => {
+                        ty.args.into_iter().next().unwrap_or(Value::Unknown)
+                    }
+                    // Go's `cart, ok := carts[id]`.
+                    value if *part == 0 && self.language(place.file) == "go" => value,
+                    // Kotlin's `val (cart, order) = shelf`.
+                    Value::Of(ty) if ty.home.is_some() => {
+                        self.member(Value::Of(ty), &part.to_string(), false, steps)
+                    }
+                    _ => Value::Unknown,
+                },
+                Step::Passed(method, part) => {
+                    self.passed(value, method, *part, self.language(place.file), steps)
+                }
+                Step::Listed => Value::Of(Type::outside(ARRAY, vec![value])),
+                Step::Or(_) => value,
+            };
+            lost = value == Value::Unknown;
+        }
+        value
+    }
+
+    /// A value of the type `written` at `place`.
+    fn typed(&self, written: &Written, place: &Place<'_>, steps: &mut usize) -> Value {
+        if *steps == 0 {
+            return Value::Unknown;
+        }
+        *steps -= 1;
+        if written.name == SELF {
+            return self.own(place);
+        }
+        if written.path.is_none()
+            && let Some((_, value)) = place
+                .parameters
+                .iter()
+                .find(|(name, _)| *name == written.name)
+        {
+            return value.clone();
+        }
+        // One the type around, or the type it is qualified with, calls so.
+        let qualified = match (&written.path, place.owner) {
+            (None, Some(owner)) if owner != written.name => self.alias_in(&written.name, owner),
+            (Some(path), _) if last_name(path).starts_with(char::is_uppercase) => {
+                let of = Written {
+                    path: None,
+                    name: if last_name(path) == "Self" {
+                        SELF.to_string()
+                    } else {
+                        last_name(path).to_string()
+                    },
+                    args: Vec::new(),
+                };
+                match self.typed(&of, place, steps) {
+                    Value::Of(ty) => self
+                        .lineage(&ty)
+                        .iter()
+                        .find_map(|ty| self.alias_in(&written.name, &ty.name)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(fact) = qualified {
+            return self.said_by(fact, steps);
+        }
+        let args: Vec<Value> = written
+            .args
+            .iter()
+            .map(|arg| {
+                arg.as_ref()
+                    .map_or(Value::Unknown, |arg| self.typed(arg, place, steps))
+            })
+            .collect();
+        if written.name == CLASS_OF {
+            return match args.into_iter().next() {
+                Some(Value::Of(ty)) => Value::Itself(ty),
+                _ => Value::Unknown,
+            };
+        }
+        let built_in = matches!(written.name.as_str(), ARRAY | MAP | TUPLE | FUNCTION);
+        let defined = if built_in {
+            Err(Missing::Outside)
+        } else {
+            self.find_type(&written.name, written.path.as_deref(), place.file)
+        };
+        match defined {
+            Ok((fact, _)) if fact.kind == FactKind::Alias => {
+                let mut there = self.place_of(fact);
+                // `type Lines<T> = Vec<T>`: what the alias is given, by place.
+                there.parameters = self
+                    .parameter_names(&written.name, fact.file)
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .zip(args)
+                    .collect();
+                Chain::decode(&fact.gives)
+                    .map_or(Value::Unknown, |chain| self.follow(&chain, &there, steps))
+            }
+            Ok((fact, name)) => Value::Of(Type::at(name, args, fact.file)),
+            Err(_) if !built_in && is_parameter(&written.name, self.language(place.file)) => {
+                Value::Unknown
+            }
+            Err(missing) => Value::Of(Type {
+                is_lost: missing == Missing::Lost,
+                ..Type::outside(&written.name, args)
+            }),
+        }
+    }
+
+    /// The import of `file` that binds `name`.
+    fn import(&self, file: FileId, name: &str) -> Option<&'a ImportInfo> {
+        if !self.facts.imports_read.contains(&file) {
+            self.wanted_imports.borrow_mut().insert(file);
+            return None;
+        }
+        let (path, language) = &self.facts.files[file];
+        self.table.binding_import(path, Some(language), name)
+    }
+
+    /// The definition of the type `name`, as `path` qualifies it, in `file`.
+    fn type_named(&self, name: &str, path: Option<&str>, file: FileId) -> Option<&'a Fact> {
+        self.find_type(name, path, file).ok().map(|(fact, _)| fact)
+    }
+
+    /// As [`Self::type_named`], with the name it is defined under, which an
+    /// import may change; or why there is none.
+    fn find_type<'n>(
+        &self,
+        name: &'n str,
+        path: Option<&str>,
+        file: FileId,
+    ) -> Result<(&'a Fact, &'n str), Missing>
+    where
+        'a: 'n,
+    {
+        let head = path.map_or(name, |path| {
+            path.split(['.', ':', '\\'])
+                .find(|segment| !segment.is_empty())
+                .unwrap_or(path)
+        });
+        let import = self.import(file, head);
+        let wanted = match import {
+            // `import { Cart as Basket }`.
+            Some(import) if path.is_none() => imported_name(import),
+            _ => name,
+        };
+        let language = self.language(file);
+        let module = match (import, path) {
+            (Some(import), _) => Some(import.source_module.as_str()),
+            // `crate::cart::Cart`, `grep_regex::RegexMatcher`.
+            (None, Some(path)) if language == "rust" => Some(path),
+            _ => None,
+        };
+        let is_outside = match (module, path) {
+            (Some(module), _) => self.is_outside(module, wanted, file),
+            (None, Some(path)) => is_standard(path, language),
+            (None, None) => false,
+        };
+        if is_outside {
+            return Err(Missing::Outside);
+        }
+        let is_type = |fact: &Fact| {
+            fact.owner.is_none() && matches!(fact.kind, FactKind::Type | FactKind::Alias)
+        };
+        self.nearest(wanted, file, module, is_type)
+            .or_else(|| {
+                let module = self.gives_default(module, file)?;
+                self.nearest(DEFAULT, file, Some(module), is_type)
+            })
+            .map(|fact| (fact, wanted))
+            .ok_or(if module.is_some() {
+                Missing::Lost
+            } else {
+                Missing::Outside
+            })
+    }
+
+    /// The module `module` that `file` imports a name from, when what that is
+    /// may be what the module gives without a name (JavaScript's `export
+    /// default`), whatever the import calls it.
+    fn gives_default<'m>(&self, module: Option<&'m str>, file: FileId) -> Option<&'m str> {
+        module.filter(|module| {
+            language_family(self.language(file)) == "javascript" && module.starts_with('.')
+        })
+    }
+
+    /// How surely what the module `module`, as `file` calls it, gives is
+    /// defined in `of`, the surest first: in the module's own file, or in one
+    /// of its package that it may pass on; `None` when it is not.
+    pub(super) fn holds(&self, module: &str, file: FileId, of: &Path) -> Option<u8> {
+        let (path, language) = &self.facts.files[file];
+        let files = ModuleFiles::of(module, path);
+        let is = files.is(module, of);
+        let holds = is || files.hold(of);
+        if self.facts.places.is_none() {
+            self.wanted_places.set(true);
+        }
+        let package = self
+            .facts
+            .places
+            .as_ref()
+            .and_then(|places| places.package_of(module, language));
+        if let Some((folder, rest)) = package {
+            match of.strip_prefix(folder) {
+                Ok(within) => {
+                    return match language.as_str() {
+                        "go" => (within.parent() == Some(Path::new(rest))).then_some(0),
+                        "dart" if within == Path::new("lib").join(rest) => Some(0),
+                        _ if holds && !rest.is_empty() => Some(u8::from(!is)),
+                        _ => Some(if is_beside_code(within) { 6 } else { 2 }),
+                    };
+                }
+                Err(_) if language == "go" => return None,
+                // What a package passes on of another of the project's.
+                Err(_) => {}
+            }
+        }
+        Some(if is {
+            3
+        } else if holds {
+            4
+        } else if passes_on(module, of) {
+            // One a module passes on: `from shop import Cart`, which
+            // `shop/__init__.py` takes from `shop/cart.py`.
+            5
+        } else {
+            ELSEWHERE
+        })
+    }
+
+    /// Whether the module `module`, from which `file` imports `name`, is none
+    /// of the project's: a standard library's, or one that no folder, file or
+    /// package of the project is called after.
+    fn is_outside(&self, module: &str, name: &str, file: FileId) -> bool {
+        let language = self.language(file);
+        if is_standard(module, language) {
+            return true;
+        }
+        let is_place = |place: &str| {
+            let place = place_name(place);
+            self.asked.borrow_mut().insert(place_key(&place));
+            match &self.facts.places {
+                Some(places) => places.has(&place),
+                None => {
+                    self.wanted_places.set(true);
+                    true
+                }
+            }
+        };
+        match language_family(language) {
+            // A package says little of where its files are, but a class of a
+            // library's is seldom called as one of the project's.
+            "jvm" | "dotnet" => self.said(name).is_empty(),
+            "php" => {
+                let last = module.rsplit('\\').find(|part| !part.is_empty());
+                !last.is_some_and(is_place) && !is_place(name)
+            }
+            "rust" => {
+                let head = module.split("::").find(|part| !part.is_empty());
+                let Some(head) = head.filter(|head| !matches!(*head, "crate" | "super" | "self"))
+                else {
+                    return false;
+                };
+                // `grep_regex`, in the folder `regex`; an enum's variants; a
+                // module written in the file.
+                !is_place(head)
+                    && !head
+                        .rsplit_once('_')
+                        .is_some_and(|(_, last)| is_place(last))
+                    && self.said(head).is_empty()
+            }
+            "python" => {
+                let mut parts = module.split('.');
+                let (first, last) = (parts.next(), parts.next_back());
+                !module.is_empty()
+                    && first.is_some_and(|first| !first.is_empty() && !is_place(first))
+                    && !last.is_some_and(is_place)
+            }
+            "javascript" | "dart" => {
+                // `./cart`, and what a build's settings have for a folder.
+                if module.is_empty() || module.starts_with(['.', '/', '~', '#']) {
+                    return false;
+                }
+                let module = module
+                    .strip_prefix("package:")
+                    .unwrap_or(module)
+                    .trim_start_matches('@');
+                // `@acme/shop/cart`: the package `@acme/shop`, or `cart` in it.
+                let package = module
+                    .match_indices('/')
+                    .nth(1)
+                    .map_or(module, |(at, _)| &module[..at]);
+                let mut parts = module
+                    .split('/')
+                    .map(|part| part.split('.').next().unwrap_or(part));
+                let (first, last) = (parts.next(), parts.next_back());
+                !first.is_some_and(is_place) && !last.is_some_and(is_place) && !is_place(package)
+            }
+            "go" => {
+                let mut parts = module.rsplit('/');
+                let last = parts.next().unwrap_or_default();
+                // `…/shop/v2`.
+                let is_version = last
+                    .strip_prefix('v')
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty());
+                let last = if is_version { parts.next() } else { Some(last) };
+                !last.is_some_and(is_place)
+            }
+            _ => false,
+        }
+    }
+
+    /// The nearest thing said of `name` that `fits`, as code in `file` sees
+    /// it: its own file's, what `module` holds when an import binds the name
+    /// to it, else what its language lets it see without an import.
+    fn nearest(
+        &self,
+        name: &str,
+        file: FileId,
+        module: Option<&str>,
+        fits: impl Fn(&Fact) -> bool,
+    ) -> Option<&'a Fact> {
+        let (path, language) = &self.facts.files[file];
+        let family = language_family(language);
+        let candidates: Vec<&Fact> = self
+            .said(name)
+            .iter()
+            .filter(|fact| fits(fact) && language_family(self.language(fact.file)) == family)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let rank = |fact: &Fact, from: &Path| {
+            let of = self.facts.path(fact.file);
+            (
+                fact.file != file,
+                self.language(fact.file) != language,
+                std::cmp::Reverse(shared_parts(from, of)),
+                of,
+            )
+        };
+        if let Some(module) = module {
+            // A relative one says where it is.
+            let from = match ModuleFiles::of(module, path) {
+                ModuleFiles::File(module) => module,
+                _ => path.clone(),
+            };
+            return candidates
+                .into_iter()
+                .filter_map(|fact| {
+                    let holds = self.holds(module, file, self.facts.path(fact.file))?;
+                    Some((holds, fact))
+                })
+                .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| rank(x, &from).cmp(&rank(y, &from))))
+                .map(|(_, fact)| fact);
+        }
+        let has_wildcard = || {
+            if !self.facts.imports_read.contains(&file) {
+                self.wanted_imports.borrow_mut().insert(file);
+                return false;
+            }
+            self.table
+                .imports_of(path)
+                .iter()
+                .any(|import| import.is_wildcard)
+        };
+        let same_folder = |fact: &&&Fact| self.facts.path(fact.file).parent() == path.parent();
+        let sees = |fact: &&&Fact| {
+            if fact.file == file {
+                return true;
+            }
+            match language.as_str() {
+                // A name is another file's only through an import.
+                "javascript" | "typescript" | "tsx" | "vue" | "svelte" => false,
+                "python" | "rust" => has_wildcard(),
+                "go" => same_folder(fact),
+                "java" | "kotlin" | "scala" => {
+                    has_wildcard() || same_package(path, self.facts.path(fact.file))
+                }
+                _ => true,
+            }
+        };
+        candidates
+            .iter()
+            .filter(sees)
+            .min_by(|a, b| rank(a, path).cmp(&rank(b, path)))
+            .copied()
+    }
+
+    /// What `name`, written at `place`, stands for.
+    fn named(&self, name: &str, as_a: Naming, place: &Place<'_>, steps: &mut usize) -> Value {
+        let called = as_a == Naming::Called;
+        if name == "self" {
+            return self.own(place);
+        }
+        if name == UNTOLD {
+            return Value::Unknown;
+        }
+        let language = self.language(place.file);
+        // A member of the type around, named without it.
+        if as_a != Naming::Path
+            && let Some(owner) = place.owner
+            && sees_own_members(language)
+            && let Value::Of(ty) = self.own(place)
+            && owner != name
+        {
+            let mut found = self.said_of_member(&ty, name);
+            // Objective-C keeps the property `cart` in `_cart`.
+            if found.is_empty()
+                && matches!(language, "objc" | "objective_c")
+                && let Some(property) = name.strip_prefix('_')
+            {
+                found = self.said_of_member(&ty, property);
+            }
+            // Ruby reads and calls alike: `cart` is what its reader gives.
+            if let Some((fact, holder)) = found
+                .iter()
+                .find(|(fact, _)| (fact.kind == FactKind::Function) == called || language == "ruby")
+            {
+                let given = self.given_by(fact, holder, steps);
+                return if called { called_value(given) } else { given };
+            }
+        }
+        // What a function passes one given to it is said under its name.
+        let (called_name, passed) = match name.split_once('&') {
+            Some((name, _)) => (name, true),
+            None => (name, false),
+        };
+        let import = self.import(place.file, called_name);
+        let (module, wanted) = match import {
+            Some(import) if passed => (Some(import.source_module.as_str()), name),
+            Some(import) => (Some(import.source_module.as_str()), imported_name(import)),
+            None => (None, name),
+        };
+        let fits = |fact: &Fact| {
+            fact.owner.is_none()
+                && match fact.kind {
+                    FactKind::Type | FactKind::Alias => true,
+                    FactKind::Value => as_a == Naming::Value,
+                    FactKind::Function => called,
+                    _ => false,
+                }
+        };
+        let outside = module.is_some_and(|module| self.is_outside(module, wanted, place.file));
+        let found = (!outside)
+            .then(|| {
+                self.nearest(wanted, place.file, module, fits).or_else(|| {
+                    let module = self.gives_default(module, place.file)?;
+                    self.nearest(DEFAULT, place.file, Some(module), fits)
+                })
+            })
+            .flatten()
+            .filter(|fact| {
+                // A variable is another file's only in its package, or through
+                // an import.
+                fact.kind != FactKind::Value
+                    || fact.file == place.file
+                    || module.is_some()
+                    || self.facts.path(fact.file).parent() == self.facts.path(place.file).parent()
+            });
+        // Python's `from . import cli` is the module `cli`, though that has a
+        // `cli` of its own.
+        let is_submodule = |fact: &Fact| {
+            let is_named = |module: &str| {
+                self.facts
+                    .path(fact.file)
+                    .file_stem()
+                    .is_some_and(|stem| stem == module)
+            };
+            language == "python"
+                && fact.file != place.file
+                && is_named(wanted)
+                && module
+                    .is_some_and(|module| !is_named(module.rsplit('.').next().unwrap_or_default()))
+        };
+        if let Some(fact) = found.filter(|fact| !is_submodule(fact)) {
+            return match fact.kind {
+                FactKind::Type => Value::Itself(Type::at(
+                    wanted,
+                    self.parameters_of(wanted, fact.file),
+                    fact.file,
+                )),
+                FactKind::Alias => match self.said_by(fact, steps) {
+                    Value::Of(ty) => Value::Itself(ty),
+                    _ => Value::Unknown,
+                },
+                _ => match self.said_by(fact, steps) {
+                    // What it gives when called, or is: the chain calls it next.
+                    value if called => called_value(value),
+                    value => value,
+                },
+            };
+        }
+        let is_type = wanted.starts_with(char::is_uppercase)
+            && !is_parameter(wanted, language)
+            && wanted.contains(char::is_lowercase);
+        match module {
+            Some(module) if !outside => {
+                // `import shop.cart`, `use crate::cart`; `import { db }`, of
+                // which its module says nothing.
+                let module = match import.and_then(|import| import.original_name.as_ref()) {
+                    None => Some(module.to_string()),
+                    Some(_) => submodule(module, wanted, language),
+                };
+                module.map_or(Value::Unknown, |module| Value::Module(module, place.file))
+            }
+            // A path from the crate's root, or from another crate of the
+            // project: `crate::cart::load()`.
+            None if language == "rust"
+                && (matches!(name, "crate" | "super")
+                    || name.starts_with(char::is_lowercase)
+                        && !self.is_outside(name, name, place.file)) =>
+            {
+                Value::Module(name.to_string(), place.file)
+            }
+            // `File.read`, `Math.max`: a type of the language's or a library's.
+            _ if is_type => Value::Itself(Type::outside(wanted, Vec::new())),
+            Some(_) => Value::Outside,
+            None if is_standard(name, language) => Value::Outside,
+            // A C++ namespace: `shop::load()`.
+            None if matches!(language, "cpp" | "cuda") => {
+                Value::Module(name.to_string(), place.file)
+            }
+            None => Value::Unknown,
+        }
+    }
+
+    fn said_by(&self, fact: &'a Fact, steps: &mut usize) -> Value {
+        Chain::decode(&fact.gives).map_or(Value::Unknown, |chain| {
+            self.follow(&chain, &self.place_of(fact), steps)
+        })
+    }
+
+    /// What is said of the member `name` of `ty` or of the nearest type it is
+    /// also of, with that type.
+    fn said_of_member(&self, ty: &Type, name: &str) -> Vec<(&'a Fact, Type)> {
+        for holder in self.lineage(ty) {
+            let found: Vec<(&Fact, Type)> = self
+                .said(name)
+                .iter()
+                .filter(|fact| {
+                    matches!(fact.kind, FactKind::Value | FactKind::Function)
+                        && fact.owner.as_deref() == Some(holder.name.as_str())
+                        && self.may_extend(
+                            &holder,
+                            self.facts.path(fact.file),
+                            self.language(fact.file),
+                        )
+                })
+                .map(|fact| (fact, holder.clone()))
+                .collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
+    /// What `fact`, a member of `holder`, gives a value of that type.
+    fn given_by(&self, fact: &'a Fact, holder: &Type, steps: &mut usize) -> Value {
+        let mut place = self.place_of(fact);
+        if let Some(home) = holder.home {
+            place.parameters = self
+                .parameter_names(&holder.name, home)
+                .iter()
+                .map(|name| (*name).to_string())
+                .zip(holder.args.iter().cloned())
+                .collect();
+        }
+        let given = Chain::decode(&fact.gives)
+            .map_or(Value::Unknown, |chain| self.follow(&chain, &place, steps));
+        // What gives its own type gives this one: a builder's method, `Self`.
+        match given {
+            Value::Of(ty) if ty.name == holder.name && ty.home == holder.home => {
+                Value::Of(holder.clone())
+            }
+            given => given,
+        }
+    }
+
+    /// The member `name` of `value`, or what it gives when `called`.
+    fn member(&self, value: Value, name: &str, called: bool, steps: &mut usize) -> Value {
+        let (ty, is_type) = match value {
+            Value::Of(ty) => (ty, false),
+            Value::Itself(ty) => (ty, true),
+            Value::Above(ty) => {
+                let mut above = self.lineage(&ty);
+                above.remove(0);
+                return above.into_iter().next().map_or(Value::Unknown, |ty| {
+                    self.member(Value::Of(ty), name, called, steps)
+                });
+            }
+            Value::Module(module, file) => {
+                return self.of_module(&module, file, name, called, steps);
+            }
+            Value::Outside => return Value::Outside,
+            Value::Unknown => return Value::Unknown,
+        };
+        // A type of its own: `S::Error`, `Cart::value_type`.
+        if !called
+            && name.starts_with(char::is_uppercase)
+            && let Some(fact) = self
+                .lineage(&ty)
+                .iter()
+                .find_map(|ty| self.alias_in(name, &ty.name))
+        {
+            return match self.said_by(fact, steps) {
+                Value::Of(ty) => Value::Itself(ty),
+                value => value,
+            };
+        }
+        let said = self.said_of_member(&ty, name);
+        // Called or not as it was said, first: a field may hold what is called.
+        let is_function = |fact: &Fact| fact.kind == FactKind::Function;
+        let mut values = said
+            .iter()
+            .filter(|(fact, _)| is_function(fact) == called)
+            .chain(said.iter().filter(|(fact, _)| is_function(fact) != called))
+            .map(|(fact, holder)| self.given_by(fact, holder, steps))
+            .filter(|value| *value != Value::Unknown);
+        if let Some(value) = values.next() {
+            return value;
+        }
+        if !said.is_empty() {
+            return Value::Unknown;
+        }
+        // What makes a value of the type itself, or gives back the value.
+        let makes = is_type
+            && called
+            && matches!(
+                name,
+                "new"
+                    | "init"
+                    | "alloc"
+                    | "allocate"
+                    | "default"
+                    | "from"
+                    | "empty"
+                    | "getInstance"
+                    | "get_instance"
+                    | "shared"
+                    | "instance"
+            );
+        let holds_one = ty.home.is_none() && is_wrapper(&ty.name);
+        if makes || (!is_type && called && gives_itself(name) && !holds_one) {
+            return Value::Of(ty);
+        }
+        if let Some(home) = ty.home {
+            // A type or a module in this one: `Outer.Inner`, `Shop::Cart`.
+            if is_type
+                && name.starts_with(char::is_uppercase)
+                && let Some(fact) =
+                    self.nearest(name, home, None, |fact| fact.kind == FactKind::Type)
+            {
+                let inner = Type::at(name, self.parameters_of(name, fact.file), fact.file);
+                return if called {
+                    Value::Of(inner)
+                } else {
+                    Value::Itself(inner)
+                };
+            }
+            // Dart's `Cart.empty()` is a constructor when nothing says else.
+            if is_type && called && self.language(home) == "dart" {
+                return Value::Of(ty);
+            }
+            // One a type outside holds by extending it: `class Orders extends
+            // ArrayList<Order>`.
+            let outside = self
+                .lineage(&ty)
+                .into_iter()
+                .skip(1)
+                .find(|ty| ty.home.is_none() && !ty.args.is_empty());
+            return outside.map_or(Value::Unknown, |ty| Self::of_outside(&ty, name));
+        }
+        Self::of_outside(&ty, name)
+    }
+
+    /// What the module `module`, imported by `file`, gives under `name`.
+    fn of_module(
+        &self,
+        module: &str,
+        file: FileId,
+        name: &str,
+        called: bool,
+        steps: &mut usize,
+    ) -> Value {
+        let found = self.nearest(name, file, Some(module), |fact| {
+            fact.owner.is_none()
+                && match fact.kind {
+                    FactKind::Type | FactKind::Alias => true,
+                    FactKind::Value => !called,
+                    FactKind::Function => called,
+                    _ => false,
+                }
+        });
+        match found {
+            Some(fact) if matches!(fact.kind, FactKind::Type) => {
+                let ty = Type::at(name, self.parameters_of(name, fact.file), fact.file);
+                // `shop.Cart()` makes one.
+                if called {
+                    Value::Of(ty)
+                } else {
+                    Value::Itself(ty)
+                }
+            }
+            Some(fact) => self.said_by(fact, steps),
+            None if !called && !name.starts_with(char::is_uppercase) => {
+                submodule(module, name, self.language(file))
+                    .map_or(Value::Unknown, |module| Value::Module(module, file))
+            }
+            None => Value::Unknown,
+        }
+    }
+
+    /// What the member `name` of `ty`, a type no file here defines, gives: what
+    /// is known of the containers, promises and optionals every language has.
+    fn of_outside(ty: &Type, name: &str) -> Value {
+        let array = |of: Value| Value::Of(Type::outside(ARRAY, vec![of]));
+        // Nothing of the project's in it: nor in anything it gives.
+        if !holds_project_types(ty) {
+            return if ty.args.is_empty() && matches!(ty.name.as_str(), ARRAY | MAP) {
+                Value::Unknown
+            } else {
+                Value::Outside
+            };
+        }
+        let is_map = is_map(ty);
+        let (first, last) = (ty.args.first(), ty.args.last());
+        let held = if is_map { last } else { first };
+        let normal: String = name
+            .chars()
+            .filter(|c| *c != '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        match normal.as_str() {
+            "keys" | "keyset" => first.cloned().map_or(Value::Unknown, array),
+            "values" | "valuecollection" => held.cloned().map_or(Value::Unknown, array),
+            "entries" | "items" | "entryset" | "enumerate" | "iter" | "intoiter" | "itermut"
+                if is_map =>
+            {
+                array(Value::Of(Type::outside(TUPLE, ty.args.clone())))
+            }
+            "entries" | "enumerate" | "withindex" | "indexed" => array(Value::Of(Type::outside(
+                TUPLE,
+                vec![Value::Outside, held.cloned().unwrap_or(Value::Unknown)],
+            ))),
+            // `find().unwrap()`, `load().get()`: what is there.
+            _ if is_wrapper(&ty.name) && GIVE_ONE.contains(&normal.as_str()) => {
+                first.cloned().unwrap_or(Value::Unknown)
+            }
+            _ if gives_itself(name) || GIVE_THE_SAME.contains(&normal.as_str()) => {
+                Value::Of(ty.clone())
+            }
+            _ if GIVE_ONE.contains(&normal.as_str()) => held.cloned().unwrap_or(Value::Unknown),
+            _ => Value::Unknown,
+        }
+    }
+
+    /// One of what `value` holds.
+    fn element(&self, value: Value, next: Option<&Step>) -> Value {
+        let ty = match value {
+            Value::Of(ty) => ty,
+            Value::Outside => return Value::Outside,
+            _ => return Value::Unknown,
+        };
+        let holder = if ty.home.is_some() {
+            self.lineage(&ty)
+                .into_iter()
+                .skip(1)
+                .find(|ty| ty.home.is_none() && !ty.args.is_empty())
+        } else {
+            Some(ty)
+        };
+        let Some(ty) = holder else {
+            return Value::Unknown;
+        };
+        if is_map(&ty) {
+            // A map's entries are taken apart, one is looked up.
+            return if matches!(next, Some(Step::Part(_))) {
+                Value::Of(Type {
+                    name: TUPLE.to_string(),
+                    ..ty
+                })
+            } else {
+                ty.args.into_iter().next_back().unwrap_or(Value::Unknown)
+            };
+        }
+        match ty.args.first() {
+            Some(first) => first.clone(),
+            None => Value::Unknown,
+        }
+    }
+
+    /// What `method` of `value` passes a function given to it as its parameter
+    /// `part`.
+    fn passed(
+        &self,
+        value: Value,
+        method: &str,
+        part: usize,
+        language: &str,
+        steps: &mut usize,
+    ) -> Value {
+        // One of the project's own that says what it passes.
+        if let Value::Of(ty) | Value::Itself(ty) = &value
+            && ty.home.is_some()
+        {
+            let said = self.said_of_member(ty, &format!("{method}&{part}"));
+            if let Some(value) = said
+                .iter()
+                .map(|(fact, holder)| self.given_by(fact, holder, steps))
+                .find(|value| *value != Value::Unknown)
+            {
+                return value;
+            }
+        }
+        // Kotlin's `cart.let { it.total() }`, and as Ruby's `then` and `tap`.
+        if let Value::Of(ty) = &value
+            && matches!(
+                method,
+                "let" | "also" | "takeIf" | "takeUnless" | "tap" | "then"
+            )
+            && part == 0
+            && (ty.home.is_some() || method != "then")
+        {
+            return value;
+        }
+        let Value::Of(ty) = &value else {
+            return match value {
+                Value::Outside => Value::Outside,
+                _ => Value::Unknown,
+            };
+        };
+        if ty.home.is_none() && !holds_project_types(ty) {
+            return if ty.args.is_empty() {
+                Value::Unknown
+            } else {
+                Value::Outside
+            };
+        }
+        let normal = method.to_ascii_lowercase();
+        if is_map(ty) {
+            return match (language, part) {
+                // `prices.forEach((price, id) => …)`: JavaScript has the value
+                // first.
+                ("javascript" | "typescript" | "tsx" | "vue" | "svelte", 0) | (_, 1) => {
+                    ty.args.last().cloned().unwrap_or(Value::Unknown)
+                }
+                (_, 0) if matches!(language, "java" | "ruby" | "python") => {
+                    ty.args.first().cloned().unwrap_or(Value::Unknown)
+                }
+                _ => Value::Unknown,
+            };
+        }
+        let is_reducer = ["fold", "reduce", "inject", "aggregate"]
+            .iter()
+            .any(|reducer| normal.starts_with(reducer));
+        let compares =
+            normal.contains("sort") || normal.starts_with("max") || normal.starts_with("min");
+        if (is_reducer && part == 1) || (!is_reducer && (part == 0 || (compares && part == 1))) {
+            self.element(value, None)
+        } else {
+            Value::Unknown
+        }
+    }
+
+    /// `ty`, then the types it extends or implements, the nearest first.
+    fn lineage(&self, ty: &Type) -> Vec<Type> {
+        let mut types = vec![ty.clone()];
+        let mut at = 0;
+        while at < types.len() && types.len() < MAX_SUPERTYPES {
+            let ty = types[at].clone();
+            at += 1;
+            for fact in self.said(&ty.name) {
+                if fact.kind != FactKind::Supertype
+                    || !self.may_extend(&ty, self.facts.path(fact.file), self.language(fact.file))
+                {
+                    continue;
+                }
+                let mut place = Place {
+                    file: fact.file,
+                    owner: Some(ty.name.as_str()),
+                    parameters: Vec::new(),
+                };
+                if let Some(home) = ty.home {
+                    place.parameters = self
+                        .parameter_names(&ty.name, home)
+                        .iter()
+                        .map(|name| (*name).to_string())
+                        .zip(ty.args.iter().cloned())
+                        .collect();
+                }
+                let Some(chain) = Chain::decode(&fact.gives) else {
+                    continue;
+                };
+                if let Some(Value::Of(above)) =
+                    self.deeper(|steps| self.follow(&chain, &place, steps))
+                    && !types
+                        .iter()
+                        .any(|seen| seen.name == above.name && seen.home == above.home)
+                {
+                    types.push(above);
+                }
+            }
+        }
+        // What every type has: Rust's `impl<T> Report for T`.
+        for fact in self.said(ANY_TYPE) {
+            if let Some(chain) = Chain::decode(&fact.gives) {
+                let place = self.place_of(fact);
+                if let Some(Value::Of(above)) =
+                    self.deeper(|steps| self.follow(&chain, &place, steps))
+                    && above.home.is_some()
+                    && !types.contains(&above)
+                {
+                    types.push(above);
+                }
+            }
+        }
+        types
+    }
+}
+
+/// The name a folder, a file or a package is known by as a place, however an
+/// import writes it: `my-cart` is Rust's `my_cart`.
+pub(crate) fn place_name(name: &str) -> String {
+    name.replace('-', "_").to_lowercase()
+}
+
+/// How a place is named among the names a file's receivers were followed by.
+pub(crate) fn place_key(place: &str) -> String {
+    format!("/{place}")
+}
+
+/// How the name a call's path has (`geo` of `geo::area()`) is named among the
+/// names a file's receivers were followed by.
+pub(crate) fn path_key(name: &str) -> String {
+    format!("{name}::")
+}
+
+/// Whether the file at `path` in its package is a test's or an example's,
+/// which no import of the package gives.
+fn is_beside_code(path: &Path) -> bool {
+    let first = path.components().next();
+    is_test_path(path)
+        || first
+            .and_then(|first| first.as_os_str().to_str())
+            .is_some_and(|first| {
+                matches!(
+                    first,
+                    "example" | "examples" | "bench" | "benches" | "benchmarks" | "docs" | "demo"
+                )
+            })
+}
+
+/// Whether `path` starts in the standard library of `language`.
+fn is_standard(path: &str, language: &str) -> bool {
+    let head = path
+        .split([':', '.', '/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or_default();
+    match language {
+        // A module of the project's own: Python's `.json`.
+        _ if path.starts_with('.') => false,
+        "rust" => matches!(head, "std" | "core" | "alloc"),
+        "java" | "kotlin" | "scala" => matches!(
+            head,
+            "java" | "javax" | "jakarta" | "kotlin" | "kotlinx" | "scala" | "android" | "androidx"
+        ),
+        "c_sharp" | "fsharp" | "vb_net" => head == "System",
+        "c" | "cpp" | "cuda" => head == "std",
+        "javascript" | "typescript" | "tsx" | "vue" | "svelte" => path.starts_with("node:"),
+        "dart" => path.starts_with("dart:"),
+        "go" => GO_STANDARD.contains(&head),
+        "python" => PYTHON_STANDARD.contains(&head),
+        _ => false,
+    }
+}
+
+/// The first parts of the paths of Go's standard packages.
+const GO_STANDARD: &[&str] = &[
+    "archive",
+    "bufio",
+    "builtin",
+    "bytes",
+    "cmp",
+    "compress",
+    "container",
+    "context",
+    "crypto",
+    "database",
+    "debug",
+    "embed",
+    "encoding",
+    "errors",
+    "expvar",
+    "flag",
+    "fmt",
+    "go",
+    "hash",
+    "html",
+    "image",
+    "index",
+    "io",
+    "iter",
+    "log",
+    "maps",
+    "math",
+    "mime",
+    "net",
+    "os",
+    "path",
+    "plugin",
+    "reflect",
+    "regexp",
+    "runtime",
+    "slices",
+    "sort",
+    "strconv",
+    "strings",
+    "structs",
+    "sync",
+    "syscall",
+    "testing",
+    "text",
+    "time",
+    "unicode",
+    "unique",
+    "unsafe",
+    "weak",
+];
+
+/// The modules of Python's standard library most often imported, whose names
+/// a project's own files may have too: an import with no dots in front finds
+/// these first.
+const PYTHON_STANDARD: &[&str] = &[
+    "abc",
+    "argparse",
+    "ast",
+    "asyncio",
+    "base64",
+    "bisect",
+    "collections",
+    "concurrent",
+    "contextlib",
+    "copy",
+    "csv",
+    "dataclasses",
+    "datetime",
+    "decimal",
+    "difflib",
+    "enum",
+    "errno",
+    "fnmatch",
+    "functools",
+    "gc",
+    "getpass",
+    "glob",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "importlib",
+    "inspect",
+    "io",
+    "ipaddress",
+    "itertools",
+    "json",
+    "locale",
+    "logging",
+    "math",
+    "mimetypes",
+    "multiprocessing",
+    "operator",
+    "os",
+    "pathlib",
+    "pickle",
+    "pkgutil",
+    "platform",
+    "posixpath",
+    "pprint",
+    "queue",
+    "random",
+    "re",
+    "sched",
+    "secrets",
+    "select",
+    "shlex",
+    "shutil",
+    "signal",
+    "socket",
+    "sqlite3",
+    "ssl",
+    "stat",
+    "string",
+    "struct",
+    "subprocess",
+    "sys",
+    "sysconfig",
+    "tarfile",
+    "tempfile",
+    "textwrap",
+    "threading",
+    "time",
+    "timeit",
+    "traceback",
+    "types",
+    "typing",
+    "unicodedata",
+    "unittest",
+    "urllib",
+    "uuid",
+    "warnings",
+    "weakref",
+    "xml",
+    "zipfile",
+    "zlib",
+    "zoneinfo",
+];
+
+/// Whether `name` is one a type's parameter has in `language`: `T`, `K`, `T1`;
+/// where they are called so, `TKey`.
+pub(super) fn is_parameter(name: &str, language: &str) -> bool {
+    let prefixed = matches!(
+        language,
+        "c_sharp" | "fsharp" | "vb_net" | "javascript" | "typescript" | "tsx" | "vue" | "svelte"
+    );
+    let mut chars = name.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(first), None, _) => first.is_uppercase(),
+        (Some(first), Some(second), None) => first.is_uppercase() && second.is_ascii_digit(),
+        (Some('T'), Some(second), Some(third)) => {
+            prefixed && second.is_uppercase() && third.is_lowercase()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `name` is written as .NET's interfaces are, or is an array.
+fn is_interface(name: &str) -> bool {
+    let mut chars = name.chars();
+    name == ARRAY || (chars.next() == Some('I') && chars.next().is_some_and(char::is_uppercase))
+}
+
+/// How many folders `a` and `b` share from the root.
+fn shared_parts(a: &Path, b: &Path) -> usize {
+    a.components()
+        .zip(b.components())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// The module `name` in `module`, as `language` writes it; `None` where a name
+/// taken from a module is no module.
+fn submodule(module: &str, name: &str, language: &str) -> Option<String> {
+    let separator = match language {
+        "rust" => "::",
+        "php" => "\\",
+        "python" if module.ends_with('.') => "",
+        "python" | "java" | "kotlin" | "scala" | "c_sharp" | "vb_net" | "fsharp" => ".",
+        _ => return None,
+    };
+    Some(format!("{module}{separator}{name}"))
+}
+
+/// The name `import` takes from its module, whatever it binds it to.
+fn imported_name(import: &ImportInfo) -> &str {
+    last_name(import.original_name.as_ref().unwrap_or(&import.local_name))
+}
+
+/// The last segment of a name an import binds: `Cart` of `shop.cart.Cart`.
+fn last_name(name: &str) -> &str {
+    name.rsplit(['.', ':', '\\', '/'])
+        .next()
+        .filter(|last| !last.is_empty())
+        .unwrap_or(name)
+}
+
+/// Whether the module `module` may pass on what `file` defines: a folder of
+/// the file's path has the name of its first or its last part.
+fn passes_on(module: &str, file: &Path) -> bool {
+    let parts: Vec<&str> = module
+        .split(['.', '/', ':', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    // `./` and `crate::` are the project's.
+    if module.starts_with('.') || matches!(parts.first(), Some(&("crate" | "super" | "self"))) {
+        return true;
+    }
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+        return false;
+    };
+    file.components().any(|part| {
+        part.as_os_str().to_str().is_some_and(|part| {
+            let part = part.split('.').next().unwrap_or(part);
+            same_type_name(part, last)
+                || (same_type_name(part, first)
+                    && !matches!(*first, "com" | "org" | "java" | "std"))
+                || same_type_name(&part.replace('-', "_"), first)
+        })
+    })
+}
+
+/// Whether two files are of one Java package: in one folder, or in folders
+/// that differ only in what is before the package (`src/main/java`,
+/// `src/test/java`).
+fn same_package(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let package = |dir: &Path| -> Option<PathBuf> {
+        let parts: Vec<_> = dir.components().collect();
+        let at = parts.iter().rposition(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|part| matches!(part, "java" | "kotlin" | "scala"))
+        })?;
+        Some(parts[at + 1..].iter().collect())
+    };
+    a == b || package(a).is_some_and(|package_of_a| Some(package_of_a) == package(b))
+}
+
+/// Whether members of a type name each other without a receiver.
+fn sees_own_members(language: &str) -> bool {
+    matches!(
+        language,
+        "java"
+            | "c_sharp"
+            | "vb_net"
+            | "kotlin"
+            | "scala"
+            | "swift"
+            | "dart"
+            | "cpp"
+            | "cuda"
+            | "ruby"
+            | "solidity"
+            | "objc"
+            | "objective_c"
+    )
+}
+
+/// The value a chain has before its next step calls it, when calling it gives
+/// `value`.
+fn called_value(value: Value) -> Value {
+    match value {
+        Value::Of(ty) => Value::Itself(ty),
+        value => value,
+    }
+}
+
+/// What `value` holds once waited for or found present; itself, when it is no
+/// promise and no optional.
+fn unwrapped(value: Value) -> Value {
+    match value {
+        Value::Of(ty) if ty.home.is_none() && is_wrapper(&ty.name) => {
+            ty.args.into_iter().next().unwrap_or(Value::Unknown)
+        }
+        value => value,
+    }
+}
+
+/// Whether the library type `name` holds one value that is waited for, locked
+/// or may be missing.
+fn is_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "Option"
+            | "Optional"
+            | "Result"
+            | "Promise"
+            | "PromiseLike"
+            | "Future"
+            | "FutureOr"
+            | "CompletableFuture"
+            | "Task"
+            | "ValueTask"
+            | "Awaitable"
+            | "Coroutine"
+            | "Deferred"
+            | "Try"
+            | "Maybe"
+            | "Mono"
+            | "Single"
+            | "LazyLock"
+            | "OnceLock"
+            | "Mutex"
+            | "RwLock"
+    )
+}
+
+/// Whether a type outside the project holds something of it, or something not
+/// known.
+fn holds_project_types(ty: &Type) -> bool {
+    ty.args.iter().any(|arg| match arg {
+        Value::Unknown => true,
+        Value::Of(ty) | Value::Itself(ty) | Value::Above(ty) => {
+            ty.home.is_some() || holds_project_types(ty)
+        }
+        Value::Outside | Value::Module(..) => false,
+    })
+}
+
+/// Whether a type outside the project finds its last argument by its first.
+fn is_map(ty: &Type) -> bool {
+    ty.home.is_none()
+        && ty.args.len() >= 2
+        && (ty.name == MAP
+            || ty.name.ends_with("Map")
+            || ty.name.ends_with("Dictionary")
+            || matches!(
+                ty.name.as_str(),
+                "dict"
+                    | "Dict"
+                    | "defaultdict"
+                    | "OrderedDict"
+                    | "Record"
+                    | "Hash"
+                    | "Mapping"
+                    | "MutableMapping"
+                    | "unordered_map"
+                    | "Hashtable"
+                    | "KeyValuePair"
+            ))
+}
+
+/// Methods any value may have that give the value itself.
+fn gives_itself(name: &str) -> bool {
+    matches!(
+        name,
+        "unwrap"
+            | "expect"
+            | "clone"
+            | "cloned"
+            | "copied"
+            | "to_owned"
+            | "as_ref"
+            | "as_mut"
+            | "as_deref"
+            | "borrow"
+            | "borrow_mut"
+            | "into"
+            | "unwrap_or_default"
+            | "also"
+            | "apply"
+            | "tap"
+            | "dup"
+            | "freeze"
+            | "itself"
+            | "retain"
+            | "autorelease"
+            | "init"
+            | "asStateFlow"
+            | "requireNonNull"
+            | "ConfigureAwait"
+            | "with"
+    )
+}
+
+/// Methods of a container that give one of its kind with the same elements,
+/// in lowercase without underscores.
+const GIVE_THE_SAME: &[&str] = &[
+    "iter",
+    "itermut",
+    "intoiter",
+    "filter",
+    "where",
+    "skip",
+    "take",
+    "skipwhile",
+    "takewhile",
+    "rev",
+    "reverse",
+    "reversed",
+    "sort",
+    "sorted",
+    "sortby",
+    "sortedby",
+    "sortedwith",
+    "sortwith",
+    "orderby",
+    "orderbydescending",
+    "thenby",
+    "distinct",
+    "unique",
+    "uniq",
+    "dedup",
+    "tolist",
+    "toarray",
+    "tovec",
+    "toset",
+    "tomutablelist",
+    "toa",
+    "stream",
+    "parallelstream",
+    "slice",
+    "concat",
+    "append",
+    "plus",
+    "drop",
+    "dropwhile",
+    "dropfirst",
+    "droplast",
+    "prefix",
+    "suffix",
+    "peekable",
+    "chain",
+    "lock",
+    "read",
+    "write",
+    "collect",
+    "asenumerable",
+    "asreadonly",
+    "asqueryable",
+    "reject",
+    "limit",
+    "assequence",
+    "toseq",
+    "copy",
+    "shuffled",
+    "iterator",
+    "compact",
+    "flatten",
+    "ok",
+    "okor",
+    "okorelse",
+    "maperr",
+    "orelse",
+    "or",
+    "catch",
+    "finally",
+    "includes",
+    "include",
+    "asnotracking",
+    "tail",
+    "listiterator",
+];
+
+/// Methods of a container that give one of its elements, in lowercase without
+/// underscores.
+const GIVE_ONE: &[&str] = &[
+    "first",
+    "last",
+    "get",
+    "getmut",
+    "pop",
+    "popfront",
+    "popback",
+    "next",
+    "nextback",
+    "at",
+    "find",
+    "findlast",
+    "shift",
+    "min",
+    "max",
+    "minby",
+    "maxby",
+    "single",
+    "firstordefault",
+    "lastordefault",
+    "singleordefault",
+    "elementat",
+    "elementatordefault",
+    "firstornull",
+    "lastornull",
+    "singleornull",
+    "getornull",
+    "getorelse",
+    "getordefault",
+    "getordie",
+    "unwrap",
+    "expect",
+    "unwrapor",
+    "unwraporelse",
+    "unwrapordefault",
+    "orelsethrow",
+    "orelseget",
+    "value",
+    "result",
+    "peek",
+    "nth",
+    "head",
+    "detect",
+    "sample",
+    "remove",
+    "removefirst",
+    "removelast",
+    "removeat",
+    "front",
+    "back",
+    "top",
+    "poll",
+    "element",
+    "findfirst",
+    "findany",
+    "firstwhere",
+    "lastwhere",
+    "singlewhere",
+    "join",
+    "await",
+    "headoption",
+    "lastoption",
+    "getvalue",
+    "setdefault",
+    "computeifabsent",
+    "putifabsent",
+    "getoradd",
+    "getorput",
+    "dequeue",
+    "firstorfail",
+    "fetch",
+    "dig",
+    "findorfail",
+    "getfirst",
+    "getlast",
+    "waitforresult",
+    "getresult",
+];

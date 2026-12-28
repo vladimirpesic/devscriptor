@@ -199,9 +199,54 @@ static JS_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 static RUST_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "println", "eprintln", "format", "vec", "Box", "Option", "Result", "String", "Vec",
-        "HashMap", "BTreeMap", "Rc", "Arc",
+        "HashMap", "BTreeMap", "Rc", "Arc", "Some", "None", "Ok", "Err", "drop",
     ])
 });
+
+/// The macros of Rust's standard library.
+const RUST_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "include",
+    "include_bytes",
+    "include_str",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "thread_local",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+/// Whether `name` is a macro of Rust's standard library. One of a project's
+/// own of its name holds in the file that defines it.
+pub(crate) fn is_standard_macro(name: &str) -> bool {
+    RUST_MACROS.contains(&name)
+}
 
 static GO_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
@@ -271,6 +316,119 @@ static SQL_BUILTINS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 static COMMON_BUILTINS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| HashSet::from(["assert", "panic", "unwrap", "expect"]));
+
+/// What JavaScript's engines give every file besides [`JS_BUILTINS`], by names
+/// that a project's own classes and methods have too.
+static JS_GLOBALS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "Response",
+        "Request",
+        "Headers",
+        "URL",
+        "URLSearchParams",
+        "FormData",
+        "Blob",
+        "File",
+        "FileReader",
+        "Event",
+        "EventTarget",
+        "CustomEvent",
+        "MessageEvent",
+        "ErrorEvent",
+        "CloseEvent",
+        "AbortController",
+        "AbortSignal",
+        "WebSocket",
+        "Worker",
+        "MessageChannel",
+        "BroadcastChannel",
+        "XMLHttpRequest",
+        "Map",
+        "Set",
+        "WeakMap",
+        "WeakSet",
+        "WeakRef",
+        "FinalizationRegistry",
+        "Symbol",
+        "Proxy",
+        "RegExp",
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "EvalError",
+        "URIError",
+        "AggregateError",
+        "DOMException",
+        "Function",
+        "BigInt",
+        "ArrayBuffer",
+        "SharedArrayBuffer",
+        "DataView",
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+        "ReadableStream",
+        "WritableStream",
+        "TransformStream",
+        "CompressionStream",
+        "DecompressionStream",
+        "TextEncoder",
+        "TextDecoder",
+        "MutationObserver",
+        "IntersectionObserver",
+        "ResizeObserver",
+        "PerformanceObserver",
+        "Image",
+        "Audio",
+        "Option",
+        "Notification",
+        "structuredClone",
+        "queueMicrotask",
+        "clearTimeout",
+        "clearInterval",
+        "setImmediate",
+        "clearImmediate",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "requestIdleCallback",
+        "parseInt",
+        "parseFloat",
+        "isNaN",
+        "isFinite",
+        "encodeURIComponent",
+        "decodeURIComponent",
+        "encodeURI",
+        "decodeURI",
+        "alert",
+        "confirm",
+        "prompt",
+        "atob",
+        "btoa",
+        "eval",
+        "Buffer",
+    ])
+});
+
+/// Whether `name`, called on nothing in a file of `language` that neither
+/// defines nor imports it, is what every file has: JavaScript's `new
+/// Response()`, whatever the project's own `Response` is.
+#[must_use]
+pub fn is_global(name: &str, language: &str) -> bool {
+    matches!(
+        language,
+        "javascript" | "typescript" | "tsx" | "vue" | "svelte"
+    ) && JS_GLOBALS.contains(name)
+}
 
 /// Check if a name is a common built-in function of `language`. An empty
 /// `language`, or one with no list of its own, is checked against every list.

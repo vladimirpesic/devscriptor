@@ -2,6 +2,7 @@
 //! syntax, and SQL's foreign keys.
 
 use super::*;
+use crate::parser::typing::{ANY_TYPE, Chain, FactKind, TypeFact};
 
 /// Extract inheritance (`inherits`) and interface-conformance (`implements`)
 /// relationships from a class/struct/interface node, across all supported
@@ -37,17 +38,27 @@ pub(super) fn extract_class_hierarchy_relationships(
     if class_name.is_empty() {
         return;
     }
+    let supertypes = collect_supertypes(node, content);
+    // An extension of another file's type says what that one is as well.
+    let extended = last_segment(&class_name);
+    out.facts.extend(
+        supertypes
+            .iter()
+            .filter_map(|supertype| supertype_fact(extended, &supertype.written)),
+    );
     // The class this node declares, not another one of the same name.
     let Some(class) = names.defined_at(&class_name, start_line(node)) else {
         return;
     };
-    for supertype in collect_supertypes(node, content) {
+    for supertype in supertypes {
         if is_linked_supertype(&class_name, &supertype.name) {
             out.refs.push(SymbolRef {
                 source_id: class.id(),
                 kind: supertype_kind(supertype.implemented),
                 target_name: supertype.name.clone(),
                 qualifier: None,
+                receiver: None,
+                arguments: None,
                 line: start_line(node),
             });
         }
@@ -64,10 +75,10 @@ pub(super) fn extract_class_hierarchy_relationships(
 /// Rust `impl Trait for Type` → `Type implements Trait`. `impl_item` is not a
 /// class node, so it is dispatched separately. Inherent impls (`impl Type {}`,
 /// no `trait` field) yield no relationship.
-pub(super) fn extract_rust_impl_relationship(
-    node: Node,
+pub(super) fn extract_rust_impl_relationship<'a>(
+    node: Node<'a>,
     content: &str,
-    names: &LocalNames,
+    names: &LocalNames<'a>,
     out: &mut Extraction,
 ) {
     let (Some(trait_node), Some(type_node)) = (
@@ -78,6 +89,14 @@ pub(super) fn extract_rust_impl_relationship(
     };
     let trait_name = base_type_name(trait_node, content);
     let type_name = base_type_name(type_node, content);
+    // `impl<T: Shape> Report for T` makes a `Report` of any type.
+    let is_any = names
+        .bindings
+        .type_parameter(node_text(type_node, content).trim(), type_node.start_byte())
+        .is_some();
+    let implementor = if is_any { ANY_TYPE } else { &type_name };
+    out.facts
+        .extend(supertype_fact(implementor, node_text(trait_node, content)));
     // The implementing type is defined in this file, or the impl names no
     // entity of it.
     let implementors = names.type_candidates(&type_name);
@@ -88,6 +107,8 @@ pub(super) fn extract_rust_impl_relationship(
                 kind: RelationshipType::Implements,
                 target_name: trait_name.clone(),
                 qualifier: None,
+                receiver: None,
+                arguments: None,
                 line: start_line(node),
             }));
     }
@@ -101,6 +122,16 @@ pub(super) fn extract_rust_impl_relationship(
             names,
         ));
     }
+}
+
+/// That the type `name` is also of the type `supertype` writes.
+fn supertype_fact(name: &str, supertype: &str) -> Option<TypeFact> {
+    Some(TypeFact {
+        name: name.to_string(),
+        owner: None,
+        kind: FactKind::Supertype,
+        gives: Chain::typed(supertype)?.encode(),
+    })
 }
 
 /// SQL foreign keys. A `create_table` whose columns, or whose own constraints,
@@ -157,6 +188,8 @@ pub(super) fn extract_sql_fk_relationships(
                                     kind: RelationshipType::Uses,
                                     target_name: target.clone(),
                                     qualifier: None,
+                                    receiver: None,
+                                    arguments: None,
                                     line: start_line(part),
                                 });
                             }
@@ -304,6 +337,8 @@ pub(super) fn build_hierarchy_rels(
 pub(crate) struct Supertype {
     /// Its name, its last segment without type arguments.
     pub(crate) name: String,
+    /// It as written, from its last segment: `Repository<Order>`.
+    pub(crate) written: String,
     /// Whether it is named in an `implements` list rather than extended.
     pub(crate) implemented: bool,
 }
@@ -325,6 +360,7 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
         let heritage = crate::parser::vb_source::heritage(node_text(class_node, content));
         out.extend(heritage.map(|(name, implemented)| Supertype {
             name: name.to_string(),
+            written: name.to_string(),
             implemented,
         }));
     }
@@ -419,14 +455,21 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
             "argument_list" | "superclasses" => {
                 let mut c2 = child.walk();
                 for a in child.children(&mut c2) {
-                    if matches!(a.kind(), "identifier" | "attribute" | "dotted_name") {
-                        let name = node_text(a, content).trim().to_string();
-                        if !name.is_empty() {
-                            out.push(Supertype {
-                                name,
-                                implemented: false,
-                            });
-                        }
+                    // `Repository[Order]` is a `Repository`.
+                    let base = match a.kind() {
+                        "subscript" => a.child_by_field_name("value").unwrap_or(a),
+                        _ => a,
+                    };
+                    let name = node_text(base, content).trim();
+                    if matches!(base.kind(), "identifier" | "attribute" | "dotted_name")
+                        && !name.is_empty()
+                        && !matches!(last_segment(name), "Generic" | "Protocol" if a != base)
+                    {
+                        out.push(Supertype {
+                            name: name.to_string(),
+                            written: node_text(a, content).trim().to_string(),
+                            implemented: false,
+                        });
                     }
                 }
             }
@@ -445,13 +488,19 @@ pub(super) fn push_fsharp_supertype(
     out: &mut Vec<Supertype>,
 ) {
     let mut cursor = clause.walk();
-    let name = clause
+    let Some(ty) = clause
         .named_children(&mut cursor)
         .find(|part| part.kind().ends_with("_type"))
-        .map(|ty| base_type_name(ty, content))
-        .unwrap_or_default();
+    else {
+        return;
+    };
+    let name = base_type_name(ty, content);
     if !name.is_empty() {
-        out.push(Supertype { name, implemented });
+        out.push(Supertype {
+            name,
+            written: node_text(ty, content).trim().to_string(),
+            implemented,
+        });
     }
 }
 
@@ -464,17 +513,45 @@ pub(super) fn push_supertypes(
 ) {
     let mut names = Vec::new();
     collect_type_names(clause, content, &mut names);
-    out.extend(
-        names
-            .into_iter()
-            .map(|name| Supertype { name, implemented }),
-    );
+    out.extend(names.into_iter().map(|named| {
+        let name = node_text(named, content).trim();
+        Supertype {
+            name: name.to_string(),
+            written: format!("{name}{}", type_arguments_at(content, named.end_byte())),
+            implemented,
+        }
+    }));
+}
+
+/// The type arguments written at the byte `at`, right after a type's name:
+/// `<Order>`, `[Order]`, or nothing.
+fn type_arguments_at(content: &str, at: usize) -> &str {
+    /// Longer ones are no arguments of a type.
+    const MAX_LEN: usize = 200;
+    let rest = content.get(at..).unwrap_or_default();
+    if !rest.starts_with(['<', '[']) {
+        return "";
+    }
+    let mut depth = 0usize;
+    for (end, c) in rest.char_indices().take(MAX_LEN) {
+        match c {
+            '<' | '[' => depth += 1,
+            '>' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..=end];
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
 }
 
 /// Recursively collect type-name leaves from a heritage clause, skipping value
 /// and type-argument subtrees so constructor call arguments (Kotlin
 /// `: Super(x)`) and generic parameters are not mistaken for supertypes.
-pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String>) {
+pub(super) fn collect_type_names<'t>(node: Node<'t>, content: &str, out: &mut Vec<Node<'t>>) {
     match node.kind() {
         "value_arguments"
         | "arguments"
@@ -514,9 +591,8 @@ pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String
                 .last();
             match last {
                 Some(last) => {
-                    let name = node_text(last, content).trim();
-                    if !name.is_empty() {
-                        out.push(name.to_string());
+                    if !node_text(last, content).trim().is_empty() {
+                        out.push(last);
                     }
                 }
                 None => {
@@ -529,9 +605,8 @@ pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String
         }
         // PHP's and GraphQL's names are `name`s, Ruby's `constant`s.
         "type_identifier" | "identifier" | "name" | "constant" => {
-            let s = node_text(node, content).trim().to_string();
-            if !s.is_empty() {
-                out.push(s);
+            if !node_text(node, content).trim().is_empty() {
+                out.push(node);
             }
         }
         _ => {
@@ -547,5 +622,8 @@ pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String
 pub(crate) fn base_type_name(node: Node, content: &str) -> String {
     let mut names = Vec::new();
     collect_type_names(node, content, &mut names);
-    names.into_iter().next().unwrap_or_default()
+    names
+        .first()
+        .map(|name| node_text(*name, content).trim().to_string())
+        .unwrap_or_default()
 }
