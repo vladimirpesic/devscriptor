@@ -324,10 +324,7 @@ impl CoreModule {
 
     /// Validate a path parameter for tool inputs.
     ///
-    /// Rejects `..`, `~`, environment variable expansion, null
-    /// bytes, and shell metacharacters. When `project_root` is `Some`, also
-    /// rejects paths that escape the project directory, preventing an agent
-    /// from reading arbitrary files (e.g. `/etc/passwd`).
+    /// Resolved as far as it exists; `~` is not expanded and rejected.
     fn validate_tool_path(path: &str) -> Result<std::path::PathBuf, ToolError> {
         let opts = devscriptor_core::utils::validation::PathValidationOptions::default();
         devscriptor_core::utils::validation::validate_file_path(path, None, &opts)

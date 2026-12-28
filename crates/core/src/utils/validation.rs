@@ -6,7 +6,7 @@
 use crate::error::Error;
 use crate::error::Result;
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 // Maximum allowed file size (50MB default)
@@ -120,8 +120,14 @@ pub fn validate_file_path<P: AsRef<Path>>(
         ));
     }
 
-    // Check for dangerous patterns
-    check_dangerous_patterns(&path_str)?;
+    // The shell expands it; as a name it would be a folder called `~`.
+    if path.components().next() == Some(Component::Normal("~".as_ref())) {
+        return Err(Error::validation(
+            "Path starts with ~, the home directory, which is not expanded here",
+            "path",
+            path_str.to_string(),
+        ));
+    }
 
     // Resolve the path
     let absolute = if path.is_absolute() {
@@ -187,7 +193,8 @@ fn truncate_for_display(s: &str, n: usize) -> String {
 }
 
 /// Canonicalize a path, or if it does not yet exist, canonicalize its deepest
-/// existing parent and re-apply the suffix.
+/// existing parent and re-apply the suffix, which may not lead back up: what it
+/// would be in is not there.
 fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf> {
     if let Ok(c) = dunce::canonicalize(p) {
         return Ok(c);
@@ -207,45 +214,14 @@ fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf> {
     let suffix = p
         .strip_prefix(&cur)
         .map_err(|_| Error::Io(std::io::Error::other("prefix mismatch during canonicalize")))?;
+    if suffix.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::validation(
+            format!("Path does not exist: {}", p.display()),
+            "path",
+            p.display().to_string(),
+        ));
+    }
     Ok(canonical_parent.join(suffix))
-}
-
-/// Check for dangerous patterns in a path
-fn check_dangerous_patterns(path: &str) -> Result<()> {
-    // Check for parent directory references (path traversal)
-    if path.contains("..") {
-        return Err(Error::validation(
-            "Path contains dangerous pattern: parent directory reference (..)",
-            "path",
-            path.to_string(),
-        ));
-    }
-
-    // Check for home directory reference at start
-    if path.starts_with('~') {
-        return Err(Error::validation(
-            "Path contains dangerous pattern: home directory reference (~)",
-            "path",
-            path.to_string(),
-        ));
-    }
-
-    // Check for environment variable expansion ($VAR or %VAR%)
-    static ENV_REGEX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"\$\w+|%\w+%").expect("Static env var regex pattern is valid")
-    });
-
-    let env_regex = &*ENV_REGEX;
-
-    if env_regex.is_match(path) {
-        return Err(Error::validation(
-            "Path contains dangerous pattern: environment variable expansion",
-            "path",
-            path.to_string(),
-        ));
-    }
-
-    Ok(())
 }
 
 /// Validate file size is within limits.
@@ -499,28 +475,50 @@ mod tests {
         assert!(err.contains("Path cannot be empty"));
     }
 
+    /// What leads up is where it leads, if anywhere; within a base it may not
+    /// leave it.
     #[test]
-    fn test_validate_file_path_traversal() {
-        let result = validate_file_path("../etc/passwd", None, &PathValidationOptions::default());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("dangerous pattern"));
+    fn a_path_that_leads_up_is_where_it_leads() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = dunce::canonicalize(temp_dir.path()).unwrap();
+        let (shop, till) = (root.join("shop"), root.join("till"));
+        std::fs::create_dir(&shop).unwrap();
+        std::fs::create_dir(&till).unwrap();
+        let options = PathValidationOptions::default();
+        let up = shop.join("..").join("till");
+        assert_eq!(validate_file_path(&up, None, &options).unwrap(), till);
+        let err = validate_file_path(&up, Some(&shop), &options).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("traversal"), "{err}");
+        // Out of a folder that is not there it leads nowhere.
+        let nowhere = shop.join("gone").join("..").join("..").join("till");
+        for base in [None, Some(shop.as_path())] {
+            let err = validate_file_path(&nowhere, base, &options).unwrap_err();
+            assert!(err.to_string().contains("does not exist"), "{err}");
+        }
+    }
+
+    /// The names web frameworks give their routes: Next.js's catch-all, Remix's
+    /// parameter.
+    #[test]
+    fn a_name_may_have_dots_and_a_dollar_sign() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = dunce::canonicalize(temp_dir.path()).unwrap();
+        for name in ["[...slug]", "$postId.tsx", "100%total%", "a..b"] {
+            let path = root.join(name);
+            File::create(&path).unwrap();
+            let found =
+                validate_file_path(&path, Some(&root), &PathValidationOptions::must_be_file());
+            assert_eq!(found.unwrap(), path);
+        }
     }
 
     #[test]
     fn test_validate_file_path_home() {
-        let result = validate_file_path("~/.bashrc", None, &PathValidationOptions::default());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("home directory"));
-    }
-
-    #[test]
-    fn test_validate_file_path_env_var() {
-        let result = validate_file_path("$HOME/file", None, &PathValidationOptions::default());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("environment variable"));
+        for path in ["~/.bashrc", "~"] {
+            let result = validate_file_path(path, None, &PathValidationOptions::default());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("home directory"), "{err}");
+        }
     }
 
     #[test]
