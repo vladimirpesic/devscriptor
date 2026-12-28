@@ -66,6 +66,14 @@ pub struct CallGraphEdge {
     pub frequency: u32,
 }
 
+impl CallGraphEdge {
+    /// Whether the call is of this definition and no other fits it as well.
+    #[must_use]
+    pub fn is_certain(&self) -> bool {
+        self.confidence_score > 0.5
+    }
+}
+
 /// Represents a complete call graph
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CallGraph {
@@ -452,35 +460,18 @@ impl CallGraphGenerator {
                 if call_graph.nodes.contains_key(&source_id)
                     && call_graph.nodes.contains_key(&target_id)
                 {
-                    // Extract optional fields from metadata if available
-                    let line_number = rel
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("line_number"))
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32);
-                    let file_path = rel
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("file_path"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let confidence_score = rel
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("confidence_score"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.8);
-
+                    let lines = rel.lines();
                     let edge = CallGraphEdge {
                         source_id,
                         target_id,
                         call_type: "direct".to_string(),
-                        line_number,
-                        file_path,
+                        line_number: lines.first().copied(),
+                        file_path: call_graph
+                            .get_node(source_id)
+                            .map(|source| source.file_path.clone()),
                         context: None,
-                        confidence_score,
-                        frequency: 1,
+                        confidence_score: rel.confidence(),
+                        frequency: u32::try_from(lines.len()).unwrap_or(u32::MAX).max(1),
                     };
                     call_graph.add_edge(edge);
                 }
@@ -559,10 +550,12 @@ impl CallGraphGenerator {
         max_depth
     }
 
+    /// The cycles of calls linked to one definition each: one of several a call
+    /// may be of would close circles no code runs in.
     fn find_circular_dependencies(&self, call_graph: &mut CallGraph) {
         // Build adjacency list
         let mut adjacency: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
-        for edge in call_graph.edges.values() {
+        for edge in call_graph.edges.values().filter(|edge| edge.is_certain()) {
             adjacency
                 .entry(edge.source_id)
                 .or_default()
@@ -771,7 +764,7 @@ impl CallGraphGenerator {
         let mut call_counts: HashMap<EntityId, u32> = HashMap::new();
 
         // Count calls to each function
-        for edge in call_graph.edges.values() {
+        for edge in call_graph.edges.values().filter(|edge| edge.is_certain()) {
             *call_counts.entry(edge.target_id).or_insert(0) += edge.frequency;
         }
 
@@ -1378,6 +1371,28 @@ mod tests {
             .unwrap();
 
         assert!(!graph.cycles.is_empty());
+    }
+
+    /// A call that may be of several definitions closes no cycle, and an
+    /// edge counts the calls on its lines.
+    #[test]
+    fn a_call_of_one_of_several_closes_no_cycle() {
+        let func1 = create_test_function(EntityId::new_v4(), "func1", "test.rs");
+        let func2 = create_test_function(EntityId::new_v4(), "func2", "test.rs");
+        let mut there = create_test_relationship(func1.id, func2.id);
+        there.metadata = Some(serde_json::json!({ "lines": [4, 9] }));
+        let mut back = create_test_relationship(func2.id, func1.id);
+        back.mark_ambiguous(3);
+        let key = (func1.id, func2.id);
+
+        let graph = CallGraphGenerator::new()
+            .generate_call_graph(&[func1, func2], &[], &[there, back])
+            .unwrap();
+        assert!(graph.cycles.is_empty(), "{:?}", graph.cycles);
+        let edge = &graph.edges[&key];
+        assert_eq!((edge.line_number, edge.frequency), (Some(4), 2));
+        assert_eq!(edge.file_path.as_deref(), Some("test.rs"));
+        assert!(edge.is_certain());
     }
 
     #[test]

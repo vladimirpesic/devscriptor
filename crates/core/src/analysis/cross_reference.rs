@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::Severity;
 use crate::analysis::api::AnalysisSummary;
 use crate::database::Database;
+use crate::entities::{confidence_of, lines_of};
 use crate::error::Result;
 
 /// Type of reference between code entities
@@ -193,6 +194,8 @@ pub struct UsageStatistics {
     pub line: u32,
     /// Number of incoming references
     pub incoming_count: usize,
+    /// How many of them are to no other entity: of a name only this one fits.
+    pub certain_count: usize,
     /// Number of outgoing references
     pub outgoing_count: usize,
     /// Referenced by (source entities)
@@ -216,15 +219,17 @@ impl UsageStatistics {
             file_path: file_path.into(),
             line,
             incoming_count: 0,
+            certain_count: 0,
             outgoing_count: 0,
             referenced_by: Vec::new(),
             references_to: Vec::new(),
         }
     }
 
-    /// Add incoming reference
-    pub fn add_incoming(&mut self, source: impl Into<String>) {
+    /// Add a reference to it, certain or to one of several of its name.
+    pub fn add_incoming(&mut self, source: impl Into<String>, is_certain: bool) {
         self.incoming_count += 1;
+        self.certain_count += usize::from(is_certain);
         self.referenced_by.push(source.into());
     }
 
@@ -411,12 +416,14 @@ impl CrossReferenceAnalyzer {
             String,
             u32,
             String,
+            Option<String>,
         );
         let relationships: Vec<Row> = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             let mut stmt = conn.prepare(
                 "SELECT e1.name, e1.type, e1.file_path, e1.start_line,
-                        e2.name, e2.type, e2.file_path, e2.start_line, r.relationship_type
+                        e2.name, e2.type, e2.file_path, e2.start_line, r.relationship_type,
+                        r.metadata
                  FROM relationships r
                  JOIN entities e1 ON r.source_id = e1.id
                  JOIN entities e2 ON r.target_id = e2.id
@@ -435,6 +442,7 @@ impl CrossReferenceAnalyzer {
                         row.get(6)?,
                         row.get(7)?,
                         row.get(8)?,
+                        row.get(9)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -456,7 +464,11 @@ impl CrossReferenceAnalyzer {
                     target_path,
                     target_line,
                     rel_type,
+                    metadata,
                 )| {
+                    let metadata: Option<serde_json::Value> =
+                        metadata.and_then(|metadata| serde_json::from_str(&metadata).ok());
+                    let metadata = metadata.as_ref();
                     let reference_type = match crate::entities::RelationshipType::parse(&rel_type) {
                         Ok(crate::entities::RelationshipType::Calls) => ReferenceType::Call,
                         Ok(crate::entities::RelationshipType::Inherits) => {
@@ -474,8 +486,9 @@ impl CrossReferenceAnalyzer {
                         &target_name,
                         &target_path,
                         reference_type,
-                        source_line,
+                        lines_of(metadata).first().copied().unwrap_or(source_line),
                     )
+                    .with_confidence(confidence_of(metadata))
                     .with_target_line(target_line)
                     .with_entity_types(&source_type, &target_type)
                 },
@@ -534,10 +547,13 @@ impl CrossReferenceAnalyzer {
                         reference.target_line_number,
                     )
                 })
-                .add_incoming(format!(
-                    "{}:: {}",
-                    reference.source_file_path, reference.source_entity_name
-                ));
+                .add_incoming(
+                    format!(
+                        "{}:: {}",
+                        reference.source_file_path, reference.source_entity_name
+                    ),
+                    reference.confidence > 0.5,
+                );
         }
 
         stats
@@ -579,12 +595,12 @@ impl CrossReferenceAnalyzer {
     ) -> (Vec<UsageStatistics>, bool) {
         let mut highly_used: Vec<UsageStatistics> = stats
             .values()
-            .filter(|s| s.incoming_count >= 10)
+            .filter(|s| s.certain_count >= 10)
             .cloned()
             .collect();
 
-        // Sort by incoming count descending
-        highly_used.sort_by_key(|b| std::cmp::Reverse(b.incoming_count));
+        // The most used first
+        highly_used.sort_by_key(|b| std::cmp::Reverse(b.certain_count));
 
         let truncated = highly_used.len() > 20;
         highly_used.truncate(20); // Top 20
@@ -652,8 +668,9 @@ mod tests {
     fn test_usage_statistics() {
         let mut stats = UsageStatistics::new("MyClass", "class", "/test.py", 3);
 
-        stats.add_incoming("func1");
-        stats.add_incoming("func2");
+        stats.add_incoming("func1", true);
+        stats.add_incoming("func2", false);
+        assert_eq!(stats.certain_count, 1);
         stats.add_outgoing("BaseClass");
 
         assert_eq!(stats.incoming_count, 2);

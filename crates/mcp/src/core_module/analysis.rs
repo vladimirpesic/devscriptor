@@ -297,18 +297,7 @@ impl CoreModule {
                         if !seen.insert(key) {
                             continue;
                         }
-                        let lines = rel
-                            .metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata["lines"].as_array())
-                            .map(|lines| {
-                                lines
-                                    .iter()
-                                    .filter_map(Value::as_u64)
-                                    .filter_map(|line| u32::try_from(line).ok())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let lines = rel.lines();
                         let ambiguous = rel.is_ambiguous();
                         raw_edges.push((source_id, target_id, rel_type, ambiguous, lines));
                     }

@@ -1084,6 +1084,20 @@ impl Relationship {
         }
     }
 
+    /// How sure this edge is: 1 for the only definition a name resolves to, a
+    /// half for one of two that fit it equally ([`Self::mark_ambiguous`]).
+    #[must_use]
+    pub fn confidence(&self) -> f64 {
+        confidence_of(self.metadata.as_ref())
+    }
+
+    /// The lines of the source's file this edge's references are made on, in
+    /// order; none where the index records none.
+    #[must_use]
+    pub fn lines(&self) -> Vec<u32> {
+        lines_of(self.metadata.as_ref())
+    }
+
     /// Whether this edge is one of several equally good resolutions of a name
     /// (see [`Self::mark_ambiguous`]).
     #[must_use]
@@ -1092,6 +1106,29 @@ impl Relationship {
             .as_ref()
             .is_some_and(|metadata| metadata["ambiguous"] == true)
     }
+}
+
+/// [`Relationship::confidence`] of an edge with the metadata `metadata`.
+#[must_use]
+pub fn confidence_of(metadata: Option<&serde_json::Value>) -> f64 {
+    metadata
+        .filter(|metadata| metadata["ambiguous"] == true)
+        .map_or(1.0, |metadata| {
+            let candidates = metadata["candidates"].as_u64().unwrap_or(2);
+            1.0 / f64::from(u32::try_from(candidates).unwrap_or(u32::MAX).max(2))
+        })
+}
+
+/// [`Relationship::lines`] of an edge with the metadata `metadata`.
+#[must_use]
+pub fn lines_of(metadata: Option<&serde_json::Value>) -> Vec<u32> {
+    metadata
+        .and_then(|metadata| metadata["lines"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_u64)
+        .filter_map(|line| u32::try_from(line).ok())
+        .collect()
 }
 
 /// A name a source entity refers to — a call, a type it uses, a supertype it

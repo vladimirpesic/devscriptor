@@ -386,7 +386,8 @@ cycle), in any of them; a summary of the whole index is left out of a scoped
 answer. A finding gives its `file_path` and `line` — a clone pair's first
 copy, a cycle's first function — and what else the analysis knows of it in
 `details` (a clone's other place, a cycle's functions and files, a smell's
-suggestions). `cross_reference` reports what no call, use, reference or
+suggestions). `call_graph` reports cycles of calls, leaving out calls that may be of
+several definitions. `cross_reference` reports what no call, use, reference or
 supertype reaches; `find_dead_code` tells what of that a runtime, framework
 or test runner may still reach. `cross_file` reports the files that depend on
 each other in a circle, and those that depend on more than ten others. A Python,
@@ -601,7 +602,9 @@ diff or textconv programs, so a repository's config runs nothing.
 - **`dependents`** — what depends on them, up to `depth` relationships away (3
   by default, at most 6): callers, and the entities that use, reference, extend,
   implement or override them, then what depends on those. Each gives its
-  `depth` and the changed entities it `reaches`. Modules, namespaces and
+  `depth` and the changed entities it `reaches`. One with `"ambiguous": true`
+  only may depend on them: every way from it to the change has a reference that
+  several definitions fit equally well (see `get_relationships` above). Modules, namespaces and
   documentation sections are not followed: a module's imports would make every
   file that imports it a dependent.
 - **`tests`** — the test code among the changed entities (`depth` 0) and their

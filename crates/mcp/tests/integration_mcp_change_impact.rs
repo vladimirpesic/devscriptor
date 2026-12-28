@@ -253,3 +253,72 @@ async fn the_index_in_the_repository_is_no_part_of_a_change() {
     assert_eq!(files.len(), 1, "{impact}");
     assert!(files[0].ends_with("extra.py"), "{impact}");
 }
+
+/// What may call the changed method, or may as well call another of its name,
+/// is listed and marked; what surely calls it is not, nor is what depends on
+/// that, however else it is reached.
+#[tokio::test]
+async fn what_only_may_depend_on_a_change_is_marked() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let shop = |factor: u32| {
+        format!(
+            "class Cart:\n    def total(self):\n        return {factor}\n\n\nclass Order:\n    def total(self):\n        return 1\n"
+        )
+    };
+    write(root, "shop.py", &shop(2));
+    write(
+        root,
+        "report.py",
+        "from shop import Cart\n\n\ndef unknown(it):\n    return it.total()\n\n\ndef known(cart: Cart):\n    return cart.total()\n\n\ndef summary(it):\n    return unknown(it)\n\n\ndef both(it, cart):\n    return unknown(it) + direct(cart)\n\n\ndef direct(cart):\n    return known(cart)\n",
+    );
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "start",
+        ],
+    );
+    let index = TempDir::new().unwrap();
+    let state =
+        devscriptor_mcp::DevscriptorServerState::with_db_path(index.path().join("impact.db"))
+            .unwrap();
+    let module = CoreModule::new(Arc::new(state));
+    let path = root.display().to_string();
+    call(&module, "scan_codebase", json!({ "path": path })).await;
+    write(root, "shop.py", &shop(3));
+
+    let impact = call(&module, "get_change_impact", json!({ "path": path })).await;
+    let found: Vec<(&str, u64, bool)> = impact["dependents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap(),
+                entry["depth"].as_u64().unwrap(),
+                entry["ambiguous"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("known", 1, false),
+            ("unknown", 1, true),
+            // Reached through `unknown` first, and surely through `direct`.
+            ("both", 2, false),
+            ("direct", 2, false),
+            ("summary", 2, true),
+        ],
+        "{impact}"
+    );
+}

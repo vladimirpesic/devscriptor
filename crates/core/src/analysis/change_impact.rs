@@ -11,7 +11,9 @@
 //! From the changed entities the index's relationships are followed backwards,
 //! level by level, to what depends on them: their callers, the entities that
 //! use, reference, extend, implement or override them, then what depends on
-//! those. Modules, namespaces and documentation sections are left out of that
+//! those. An edge that is one of several equally good resolutions of a name is
+//! followed too, and what only such edges lead to is marked `ambiguous`: it may
+//! depend on the change. Modules, namespaces and documentation sections are left out of that
 //! walk: a module's imports would make every file that imports it a
 //! dependent, where the code that calls what changed is found directly. The tests among the changed entities and their dependents are
 //! listed apart ([`crate::analysis::test_code`]): the tests to run for the
@@ -477,6 +479,10 @@ pub struct Dependent {
     pub depth: usize,
     /// The changed entities it depends on, by name, at most five.
     pub reaches: Vec<String>,
+    /// Whether it only may depend on them: every way from it to the change has
+    /// a reference that several definitions fit equally well.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
 }
 
 /// How far [`impact`] looks and how much it lists.
@@ -550,6 +556,7 @@ pub async fn impact(
                 start_line: entity.location().start_line,
                 depth: 0,
                 reaches: vec![entity.name().to_string()],
+                ambiguous: false,
             });
         }
     }
@@ -558,7 +565,7 @@ pub async fn impact(
     let marks = db.get_entity_marks_by_ids(&dependent_ids).await?;
     let mut dependents = Vec::new();
     let mut headers = walk.headers;
-    for (id, (depth, origins)) in walk.found {
+    for (id, reached) in walk.found {
         let Some(header) = headers.remove(&id) else {
             continue;
         };
@@ -571,8 +578,14 @@ pub async fn impact(
             entity_type: header.entity_type,
             file_path: header.file_path,
             start_line: header.start_line,
-            depth,
-            reaches: origins.iter().take(5).map(|&i| names[i].clone()).collect(),
+            depth: reached.depth,
+            reaches: reached
+                .origins
+                .iter()
+                .take(5)
+                .map(|&i| names[i].clone())
+                .collect(),
+            ambiguous: !reached.is_certain,
         };
         if is_test {
             tests.push(dependent);
@@ -580,8 +593,14 @@ pub async fn impact(
             dependents.push(dependent);
         }
     }
+    // The nearest first, and of those the certain ones.
     let order = |a: &Dependent, b: &Dependent| {
-        (a.depth, &a.file_path, a.start_line).cmp(&(b.depth, &b.file_path, b.start_line))
+        (a.depth, a.ambiguous, &a.file_path, a.start_line).cmp(&(
+            b.depth,
+            b.ambiguous,
+            &b.file_path,
+            b.start_line,
+        ))
     };
     dependents.sort_by(order);
     tests.sort_by(order);
@@ -748,11 +767,20 @@ fn dependence(relationship: &Relationship) -> Option<(EntityId, EntityId)> {
     }
 }
 
+/// How [`dependents_of`] reached a dependent.
+struct Reached {
+    /// How many relationships away from the change it was met first.
+    depth: usize,
+    /// The changed entities it depends on, by their place among the origins.
+    origins: BTreeSet<usize>,
+    /// Whether some way to the change has no ambiguous edge.
+    is_certain: bool,
+}
+
 /// What [`dependents_of`] found.
 struct Walk {
-    /// Each dependent, with its depth and the changed entities (by their place
-    /// among the origins) it depends on.
-    found: HashMap<EntityId, (usize, BTreeSet<usize>)>,
+    /// Each dependent, and how it was reached.
+    found: HashMap<EntityId, Reached>,
     /// The name, kind and place of each dependent.
     headers: HashMap<EntityId, EntityHeader>,
     /// Whether the walk stopped at [`MAX_VISITED`] before its depth.
@@ -785,24 +813,28 @@ async fn dependents_of(db: &Database, origins: &[(EntityId, bool)], depth: usize
             walk.stopped = true;
             break;
         }
-        let in_frontier: HashSet<EntityId> = frontier.iter().copied().collect();
+        // Whether each entity to go on from is one the change surely reaches.
+        let in_frontier: HashMap<EntityId, bool> = frontier
+            .iter()
+            .map(|id| (*id, walk.found.get(id).is_none_or(|found| found.is_certain)))
+            .collect();
         let mut relationships = Vec::new();
         // Within SQLite's bound on a statement's parameters.
         for ids in frontier.chunks(RELATIONSHIP_QUERY_IDS) {
             relationships.extend(db.get_relationships_for_ids(ids).await?);
         }
-        let candidates: Vec<(EntityId, EntityId)> = relationships
+        let candidates: Vec<(EntityId, EntityId, bool)> = relationships
             .iter()
-            .filter_map(dependence)
-            .filter(|(dependent, dependency)| {
-                dependent != dependency
-                    && in_frontier.contains(dependency)
-                    && !changed_set.contains(dependent)
+            .filter_map(|edge| {
+                let (dependent, dependency) = dependence(edge)?;
+                let is_certain = *in_frontier.get(&dependency)? && !edge.is_ambiguous();
+                (dependent != dependency && !changed_set.contains(&dependent))
+                    .then_some((dependent, dependency, is_certain))
             })
             .collect();
         let unknown: Vec<EntityId> = candidates
             .iter()
-            .map(|(dependent, _)| *dependent)
+            .map(|(dependent, ..)| *dependent)
             .filter(|dependent| !walk.headers.contains_key(dependent))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -813,7 +845,7 @@ async fn dependents_of(db: &Database, origins: &[(EntityId, bool)], depth: usize
             }
         }
         let mut next = Vec::new();
-        for (dependent, dependency) in candidates {
+        for (dependent, dependency, is_certain) in candidates {
             let walked = walk
                 .headers
                 .get(&dependent)
@@ -824,15 +856,27 @@ async fn dependents_of(db: &Database, origins: &[(EntityId, bool)], depth: usize
             let reached = reaching.get(&dependency).cloned().unwrap_or_default();
             let entry = walk.found.entry(dependent).or_insert_with(|| {
                 next.push(dependent);
-                (level, BTreeSet::new())
+                Reached {
+                    depth: level,
+                    origins: BTreeSet::new(),
+                    is_certain,
+                }
             });
             // A dependent met again at its own level depends on more of the
             // change; met later, it was already found nearer.
-            if entry.0 == level {
-                entry.1.extend(reached.iter().copied());
+            if entry.depth == level {
+                entry.origins.extend(reached.iter().copied());
                 reaching.entry(dependent).or_default().extend(reached);
             }
+            // One that only may depend on the change, and now surely does: so
+            // does what depends on it.
+            if is_certain && !entry.is_certain {
+                entry.is_certain = true;
+                next.push(dependent);
+            }
         }
+        next.sort_unstable();
+        next.dedup();
         frontier = next;
     }
     Ok(walk)
