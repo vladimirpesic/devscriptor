@@ -275,7 +275,8 @@ there is no Phase 3, and each file stores every edge its own pass resolves withi
 
 Phase 2 stores, with each file, every reference its entities make, resolved in the
 file or not (`symbol_refs`): each call with the name it calls (the last name of the
-callee: `add` in `calc.add(1)`) and its receiver, each name used as a value — a
+callee: `add` in `calc.add(1)`) and what it is made on (`calc`; the ends of a long
+chain, `items.….filter()`), each name used as a value — a
 constant or property read or written, a function passed — with what it is a member
 of (`ReeferLimits` of `ReeferLimits.MAX_CELSIUS`), each type a signature names, each
 supertype, the tables a foreign key names, and imported names. Phase 3 derives the
@@ -318,6 +319,20 @@ target; resolution decides which entity that name means.
   external symbols and built-ins, which produce no edge. A call to a
   common built-in name (`print`, `len`, `log`, …), and in `Light` mode every call,
   resolves only to a definition in the caller's file.
+  What a call is made on (its qualifier) narrows these (`CallScope`):
+  - **an imported name** (`json.dumps(…)`, `fmt.Println(…)`): only the module's
+    definitions, else none. Only an import that binds a name takes a call:
+    `#include "cart.h"` and Ruby's `require "cart"` bind none.
+  - **a path** (`Order::new()`, `std::abs(x)`): only a member of the type it names,
+    or a function of the module it names.
+  - **a value** (`cart.total()`): first the members of the type it is named after,
+    wherever they are, then the steps above. What a call gives
+    (`CartBuilder::new().owner(id).build()`) is taken for the type the call has the
+    name of, then for the type the chain starts with. In a language where only
+    members are called on values (Rust, C, Objective-C, Go, PHP, Ruby, Python, Java,
+    C#, JavaScript's dialects), a function of no type is no candidate.
+  - **a value, with a name the language's standard types have** (`items.len()`,
+    `names.clear()`): only the members of the type it is named after.
 - **Per-file pass** (Phase 2, `relationship_extraction`): a name resolves to the
   definitions of that name in the same file. Its edges are stored only when
   references do not resolve across files (cross-file analysis off).

@@ -1693,3 +1693,369 @@ async fn an_interface_nothing_names_inherits_the_interface_it_extends() {
         )]
     );
 }
+
+/// A call is recorded with what it is made on in every grammar's syntax, a
+/// chain over several lines by what it starts and ends with: recorded with
+/// none, `names.clear()` would be a call of whichever `clear` the project has.
+#[test]
+fn a_call_is_recorded_with_what_it_is_made_on_in_every_grammar() {
+    /// A call: the name called and what it is made on.
+    type Call = (&'static str, Option<&'static str>);
+    let cases: [(&str, &str, &str, &[Call]); 18] = [
+        (
+            "cpp",
+            "a.cpp",
+            "int run(Cart* cart, Cart& other) {\n  cart->total();\n  other.pay<int>(1);\n  \
+             return helper();\n}\n",
+            &[
+                ("total", Some("cart")),
+                ("pay", Some("other")),
+                ("helper", None),
+            ],
+        ),
+        (
+            "c",
+            "a.c",
+            "int run(struct cart *cart) { return cart->total(cart) + helper(); }\n",
+            &[("total", Some("cart")), ("helper", None)],
+        ),
+        (
+            "c_sharp",
+            "A.cs",
+            "class A { int Run(Cart cart) { cart?.Clear(); Helper(); \
+             return cart.Total() + this.Fee(); } }\n",
+            &[
+                ("Clear", Some("cart")),
+                ("Helper", None),
+                ("Total", Some("cart")),
+                ("Fee", Some("this")),
+            ],
+        ),
+        (
+            "vb_net",
+            "A.vb",
+            "Module A\n  Function Run(cart As Cart) As Integer\n    Return cart.Total()\n  \
+             End Function\nEnd Module\n",
+            &[("Total", Some("cart"))],
+        ),
+        (
+            "fsharp",
+            "A.fs",
+            "module A\n\nlet run (cart: Cart) =\n    cart.Total()\n",
+            &[("Total", Some("cart"))],
+        ),
+        (
+            "kotlin",
+            "A.kt",
+            "fun run(cart: Cart): Int { cart?.clear(); helper(); return cart.total() }\n",
+            &[
+                ("clear", Some("cart")),
+                ("helper", None),
+                ("total", Some("cart")),
+            ],
+        ),
+        (
+            "swift",
+            "A.swift",
+            "func run(cart: Cart) -> Int { cart.clear(); helper(); return cart.lines.total() }\n",
+            &[
+                ("clear", Some("cart")),
+                ("helper", None),
+                ("total", Some("cart.lines")),
+            ],
+        ),
+        (
+            "objc",
+            "A.m",
+            "int run(Cart *cart) { [cart clear]; return [[cart lines] total]; }\n",
+            &[
+                ("clear", Some("cart")),
+                ("lines", Some("cart")),
+                ("total", Some("[cart lines]")),
+            ],
+        ),
+        (
+            "ruby",
+            "a.rb",
+            "def run(cart)\n  helper(1)\n  Cart.create(1)\n  cart.lines.total(2)\nend\n",
+            &[
+                ("helper", None),
+                ("create", Some("Cart::")),
+                ("lines", Some("cart")),
+                ("total", Some("cart.lines")),
+            ],
+        ),
+        (
+            "php",
+            "a.php",
+            "<?php\nfunction run($cart) { $cart?->clear(); return Cart::rate() + $cart->total(); }\n",
+            &[
+                ("clear", Some("$cart")),
+                ("rate", Some("Cart::")),
+                ("total", Some("$cart")),
+            ],
+        ),
+        (
+            "solidity",
+            "A.sol",
+            "contract A { function run(Cart cart) public returns (uint) { helper(); \
+             return cart.total(); } }\n",
+            &[("helper", None), ("total", Some("cart"))],
+        ),
+        (
+            "dart",
+            "a.dart",
+            "int run(Cart cart) {\n  cart..add(1)..clear();\n  cart?.pack();\n  \
+             each(() => cart.total(1));\n  return 0;\n}\n",
+            &[
+                ("add", Some("cart")),
+                ("clear", Some("cart")),
+                ("pack", Some("cart")),
+                ("each", None),
+                ("total", Some("cart")),
+            ],
+        ),
+        (
+            "scala",
+            "A.scala",
+            "object A { def run(cart: Cart): Int = { cart.clear(); cart.total() } }\n",
+            &[("clear", Some("cart")), ("total", Some("cart"))],
+        ),
+        (
+            "java",
+            "A.java",
+            "class A { int run(Cart cart) { return cart.lines()\n    .first()\n    .total(); } }\n",
+            &[
+                ("lines", Some("cart")),
+                ("first", Some("cart.lines()")),
+                ("total", Some("cart.….first()")),
+            ],
+        ),
+        (
+            "typescript",
+            "a.ts",
+            "function run(cart: Cart) {\n  \", \".join(1);\n  return cart!.lines?.total();\n}\n",
+            &[("join", Some("\"\"")), ("total", Some("cart!.lines"))],
+        ),
+        (
+            "python",
+            "a.py",
+            "def run(cart):\n    return (\n        cart.lines()\n        .first()\n        .total()\n    )\n",
+            &[
+                ("lines", Some("cart")),
+                ("first", Some("cart.lines()")),
+                ("total", Some("cart.….first()")),
+            ],
+        ),
+        (
+            "rust",
+            "a.rs",
+            "fn run(cart: &Cart) {\n    Cart::builder()\n        .owner(1)\n        .build::<u8>();\n    \
+             assert!(find(\"a\", 1).is_paid() && cart.lines[0].is_new());\n}\n",
+            &[
+                ("builder", Some("Cart::")),
+                ("owner", Some("Cart::builder()")),
+                ("build", Some("Cart.….owner()")),
+                ("assert", None),
+                ("find", None),
+                ("is_paid", Some("find()")),
+                ("is_new", Some("…")),
+            ],
+        ),
+        (
+            "go",
+            "a.go",
+            "package a\n\nfunc run(c *Cart) int { c.lines.Clear(); return c.Total() }\n",
+            &[("Clear", Some("c.lines")), ("Total", Some("c"))],
+        ),
+    ];
+    for (language, path, code, expected) in cases {
+        let parsed = parse_content_sync(code, language, Path::new(path)).expect("parse");
+        let found: BTreeSet<(String, Option<String>)> = parsed
+            .refs
+            .iter()
+            .filter(|r| r.kind == RelationshipType::Calls)
+            .map(|r| (r.target_name.clone(), r.qualifier.clone()))
+            .collect();
+        let expected: BTreeSet<(String, Option<String>)> = expected
+            .iter()
+            .map(|(name, on)| ((*name).to_string(), on.map(str::to_string)))
+            .collect();
+        assert_eq!(found, expected, "{language}");
+    }
+}
+
+/// The calls an index of `files` has, each as its caller, what it calls and
+/// that one's file, sorted.
+async fn calls_across(files: &[(&str, &str)]) -> Vec<(String, String, String)> {
+    let project = TempDir::new().expect("tempdir for the project");
+    for (file, source) in files {
+        let path = project.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(path, source).expect("write");
+    }
+    let index = TempDir::new().expect("tempdir for the index");
+    let db = index.path().join("index.db");
+    CodebasePipeline::new(PipelineConfig {
+        database: DatabaseConfig {
+            path: db.to_string_lossy().into_owned(),
+            ..DatabaseConfig::default()
+        },
+        enable_cross_file: true,
+        skip_embeddings: true,
+        ..PipelineConfig::default()
+    })
+    .expect("pipeline")
+    .analyze_directory(project.path())
+    .await
+    .expect("scan the project");
+    let conn = rusqlite::Connection::open(&db).expect("open the index");
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.name, t.name, t.file_path FROM relationships r \
+             JOIN entities s ON s.id = r.source_id \
+             JOIN entities t ON t.id = r.target_id \
+             WHERE r.relationship_type = 'calls'",
+        )
+        .expect("prepare");
+    let mut calls: Vec<(String, String, String)> = stmt
+        .query_map([], |row| {
+            let file: String = row.get(2)?;
+            let name = Path::new(&file)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok((row.get(0)?, row.get(1)?, name))
+        })
+        .expect("query calls")
+        .collect::<Result<_, _>>()
+        .expect("read calls");
+    calls.sort();
+    calls
+}
+
+/// [`calls_across`]' form of `calls`.
+fn called(calls: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+    calls
+        .iter()
+        .map(|(source, target, file)| {
+            (
+                (*source).to_string(),
+                (*target).to_string(),
+                (*file).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A call on a value is of the type the value is named after, wherever that
+/// type is — not of another type's method in the caller's file — and a chain
+/// of calls of the type it starts with, or of what an imported builder gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_on_a_value_is_of_the_type_it_is_named_after_or_starts_with() {
+    let calls = calls_across(&[
+        (
+            "src/search.rs",
+            "pub struct Searcher;\nimpl Searcher {\n    pub fn run_all(&self) {}\n}\n\
+             pub struct SearcherBuilder;\nimpl SearcherBuilder {\n    \
+             pub fn new() -> Self { SearcherBuilder }\n    \
+             pub fn heading(self, on: bool) -> Self { self }\n    \
+             pub fn finish(self) -> Searcher { Searcher }\n}\n",
+        ),
+        (
+            "src/print.rs",
+            "use crate::search::SearcherBuilder;\n\npub struct Printer;\nimpl Printer {\n    \
+             pub fn finish(self) {}\n    pub fn heading(&self) {}\n}\n\n\
+             pub fn chain() {\n    SearcherBuilder::new()\n        .heading(true)\n        \
+             .finish()\n        .run_all();\n}\n\n\
+             pub fn named(searcher_builder: SearcherBuilder) {\n    searcher_builder.finish();\n}\n",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls,
+        called(&[
+            ("chain", "finish", "search.rs"),
+            ("chain", "heading", "search.rs"),
+            ("chain", "new", "search.rs"),
+            ("chain", "run_all", "search.rs"),
+            ("named", "finish", "search.rs"),
+        ])
+    );
+}
+
+/// An `#include`, a Ruby `require` or an import for its effects binds no name:
+/// `cart`, a variable, is not the module `cart` they name. A `require` binds
+/// the variable it is assigned to, whatever its file is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_binds_no_name_takes_no_call() {
+    let calls = calls_across(&[
+        ("cpp/cart.hpp", "int unrelated();\n"),
+        (
+            "cpp/order.cpp",
+            "class Cart {\n public:\n  int weigh() { return 1; }\n};\n",
+        ),
+        (
+            "cpp/main.cpp",
+            "#include \"cart.hpp\"\n\nint main_cpp(Cart& cart) { return cart.weigh(); }\n",
+        ),
+        ("rb/cart.rb", "UNRELATED = 1\n"),
+        (
+            "rb/order.rb",
+            "class Cart\n  def pack(size)\n    size\n  end\nend\n",
+        ),
+        (
+            "rb/main.rb",
+            "require 'cart'\n\ndef main_rb(cart)\n  cart.pack(1)\nend\n",
+        ),
+        (
+            "js/store.js",
+            "function open() {}\nmodule.exports = { open };\n",
+        ),
+        (
+            "js/cart.js",
+            "class Cart {\n  ship() {}\n}\nmodule.exports = Cart;\n",
+        ),
+        ("js/other.js", "function open() {}\n"),
+        (
+            "js/main.js",
+            "import './cart.css';\nconst db = require('./store.js');\n\n\
+             function mainJs(cart) {\n  db.open();\n  cart.ship();\n}\n",
+        ),
+    ])
+    .await;
+    assert_eq!(
+        calls,
+        called(&[
+            ("mainJs", "open", "store.js"),
+            ("mainJs", "ship", "cart.js"),
+            ("main_cpp", "weigh", "order.cpp"),
+            ("main_rb", "pack", "order.rb"),
+        ])
+    );
+}
+
+/// A call on a value is of a member: C's `cart->validate(cart)` calls through a
+/// pointer and PHP's `$document->load()` is a method, neither the project's
+/// function of that name. In Kotlin it may be an extension function.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_on_a_value_is_no_call_of_a_free_function() {
+    let calls = calls_across(&[
+        (
+            "a.c",
+            "int validate(int x) { return x; }\n\
+             int check(struct cart *cart) { return cart->validate(cart); }\n",
+        ),
+        (
+            "a.php",
+            "<?php\nfunction load($x) { return $x; }\n\
+             function read($document) { return $document->load(1); }\n",
+        ),
+        (
+            "a.kt",
+            "fun Cart.weigh(): Int = 1\nfun pack(basket: Cart): Int = basket.weigh()\n",
+        ),
+    ])
+    .await;
+    assert_eq!(calls, called(&[("pack", "weigh", "a.kt")]));
+}

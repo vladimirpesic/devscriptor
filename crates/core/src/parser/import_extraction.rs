@@ -21,6 +21,26 @@ pub struct ImportInfo {
     pub line: u32,
 }
 
+impl ImportInfo {
+    /// The name the import binds in a file of `language`, which its code may
+    /// start an expression with: `json` of `import json`, `os` of Python's
+    /// `import os.path`, `np` of `import numpy as np`. None for a wildcard,
+    /// nor for what brings in a file's names and none of its own: C's
+    /// `#include "cart.h"`, Ruby's `require "cart"`, PHP's `require
+    /// 'cart.php'`, JavaScript's `import './cart.css'`.
+    #[must_use]
+    pub fn bound_name(&self, language: &str) -> Option<&str> {
+        if self.is_wildcard {
+            return None;
+        }
+        match language {
+            "c" | "cpp" | "cuda" | "objc" | "objective_c" | "ruby" => None,
+            "python" => self.local_name.split('.').next(),
+            _ => Some(self.local_name.as_str()).filter(|name| !name.contains(['.', '/', ':'])),
+        }
+    }
+}
+
 /// The 1-based line `node` starts on.
 fn line_of(node: Node) -> u32 {
     u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX)
@@ -218,7 +238,7 @@ fn parse_solidity_import(node: Node, content: &str) -> Vec<ImportInfo> {
     let children: Vec<Node> = node.children(&mut cursor).collect();
     if !children.iter().any(|child| child.kind() == "{") {
         let (local_name, is_wildcard) = match node.child_by_field_name("alias") {
-            Some(alias) => (text(alias), true),
+            Some(alias) => (text(alias), false),
             None => ("*".to_string(), true),
         };
         return vec![ImportInfo {
@@ -330,6 +350,54 @@ fn parse_python_import(node: Node, content: &str) -> Vec<ImportInfo> {
     }
 }
 
+/// The names a declaration gives what `require`, the call `call`, returns,
+/// each with the export it is of: `db` in `const db = require('./db')`,
+/// `connect` and `end`, of `close`, in `const { connect, close: end } =
+/// require('./db')`, `connect`, of `connect`, in `const connect =
+/// require('./db').connect`. None when it is used in any other way.
+fn required_names(call: Node, content: &str) -> Vec<(String, Option<String>)> {
+    let text = |part: Node| {
+        part.utf8_text(content.as_bytes())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let Some(mut declarator) = call.parent() else {
+        return Vec::new();
+    };
+    let mut export = None;
+    if declarator.kind() == "member_expression" {
+        export = declarator.child_by_field_name("property").map(text);
+        let Some(parent) = declarator.parent() else {
+            return Vec::new();
+        };
+        declarator = parent;
+    }
+    if declarator.kind() != "variable_declarator" {
+        return Vec::new();
+    }
+    let Some(name) = declarator.child_by_field_name("name") else {
+        return Vec::new();
+    };
+    match name.kind() {
+        "identifier" => vec![(text(name), export)],
+        "object_pattern" if export.is_none() => {
+            let mut cursor = name.walk();
+            name.named_children(&mut cursor)
+                .filter_map(|part| match part.kind() {
+                    "shorthand_property_identifier_pattern" => Some((text(part), Some(text(part)))),
+                    "pair_pattern" => {
+                        let value = part.child_by_field_name("value")?;
+                        (value.kind() == "identifier")
+                            .then(|| (text(value), part.child_by_field_name("key").map(text)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Parse JavaScript/TypeScript imports — returns all named imports from a single statement
 fn parse_js_import(node: Node, content: &str) -> Vec<ImportInfo> {
     let node_type = node.kind();
@@ -412,10 +480,10 @@ fn parse_js_import(node: Node, content: &str) -> Vec<ImportInfo> {
             }
         }
 
-        // Module import without clause: import 'polyfill'
+        // An import for its effects binds no name: `import './polyfill.js'`.
         if results.is_empty() {
             results.push(ImportInfo {
-                local_name: source.split('/').next_back().unwrap_or(source).to_string(),
+                local_name: source.to_string(),
                 source_module: source.to_string(),
                 original_name: None,
                 is_wildcard: false,
@@ -438,13 +506,21 @@ fn parse_js_import(node: Node, content: &str) -> Vec<ImportInfo> {
                 && let Ok(source) = child.utf8_text(content.as_bytes())
             {
                 let source = source.trim_matches('"').trim_matches('\'');
-                results.push(ImportInfo {
-                    local_name: source.split('/').next_back().unwrap_or(source).to_string(),
-                    source_module: source.to_string(),
-                    original_name: None,
-                    is_wildcard: false,
-                    line: line_of(child),
-                });
+                let mut names = required_names(node, content);
+                if names.is_empty() {
+                    names.push((source.to_string(), None));
+                }
+                results.extend(
+                    names
+                        .into_iter()
+                        .map(|(local_name, original_name)| ImportInfo {
+                            local_name,
+                            source_module: source.to_string(),
+                            original_name,
+                            is_wildcard: false,
+                            line: line_of(child),
+                        }),
+                );
             }
         }
     }
@@ -1110,6 +1186,76 @@ mod tests {
         assert_eq!(import.local_name, "React");
         assert_eq!(import.source_module, "react");
         assert!(!import.is_wildcard);
+    }
+
+    /// What an import binds, by language: a call on that name is of the
+    /// module, one on any other is not.
+    #[test]
+    fn an_import_binds_the_name_its_language_gives_it() {
+        let import = |name: &str| ImportInfo {
+            local_name: name.to_string(),
+            source_module: name.to_string(),
+            original_name: None,
+            is_wildcard: name == "*",
+            line: 1,
+        };
+        for (language, name, bound) in [
+            ("python", "json", Some("json")),
+            ("python", "os.path", Some("os")),
+            ("rust", "Cart", Some("Cart")),
+            ("typescript", "cart", Some("cart")),
+            ("typescript", "./cart.css", None),
+            ("php", "cart.php", None),
+            ("cpp", "cart.hpp", None),
+            ("cpp", "string", None),
+            ("objc", "UIKit.UIView", None),
+            ("ruby", "cart", None),
+            ("dart", "*", None),
+        ] {
+            assert_eq!(
+                import(name).bound_name(language),
+                bound,
+                "{language} {name}"
+            );
+        }
+    }
+
+    /// `require` gives the names its declaration does, whatever its file is
+    /// called, and none when it is called for its effects.
+    #[test]
+    fn a_require_binds_what_it_is_assigned_to() {
+        let source = "const db = require('./store.js');\n\
+                      const { open, close: end } = require('./store.js');\n\
+                      const connect = require('./store.js').connectAll;\n\
+                      require('./polyfill.js');\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(
+                &crate::parser::language_loader::get_language("javascript").expect("the grammar"),
+            )
+            .expect("the grammar loads");
+        let tree = parser.parse(source, None).expect("parse");
+        let imports = extract_imports(tree.root_node(), source, "javascript");
+        let names: Vec<(&str, Option<&str>, u32)> = imports
+            .iter()
+            .map(|import| {
+                (
+                    import.local_name.as_str(),
+                    import.original_name.as_deref(),
+                    import.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("db", None, 1),
+                ("open", Some("open"), 2),
+                ("end", Some("close"), 2),
+                ("connect", Some("connectAll"), 3),
+                ("./polyfill.js", None, 4),
+            ]
+        );
     }
 
     #[test]

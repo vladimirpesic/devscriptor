@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::parser::cross_file::is_common_builtin;
 use crate::parser::import_extraction::ImportInfo;
 use crate::parser::language_config::{get_language_config, matches_node_type};
-use crate::parser::symbol_table::{CallScope, names_module};
+use crate::parser::symbol_table::{CallScope, calls_members_only, names_module};
 use std::path::Path;
 use time::OffsetDateTime;
 use tree_sitter::{Node, Tree};
@@ -19,6 +19,7 @@ mod calls;
 mod hierarchy;
 mod imports;
 mod nesting;
+mod qualifiers;
 #[cfg(test)]
 mod tests;
 mod value_uses;
@@ -31,6 +32,7 @@ pub(crate) use hierarchy::{
 use imports::*;
 pub(crate) use nesting::generate_reverse_relationships;
 use nesting::*;
+use qualifiers::*;
 use value_uses::*;
 
 /// What a file's parse tree yields besides its entities.
@@ -265,8 +267,7 @@ impl<'a> LocalNames<'a> {
             file: Path::new(file),
             bound: imports
                 .iter()
-                .filter(|import| !import.is_wildcard)
-                .filter_map(|import| import.local_name.split('.').next())
+                .filter_map(|import| import.bound_name(language))
                 .collect(),
         }
     }
@@ -321,7 +322,16 @@ impl<'a> LocalNames<'a> {
             CallScope::Receiver { .. } => {
                 let members = members();
                 if members.is_empty() {
-                    definitions.to_vec()
+                    let members_only = calls_members_only(self.language);
+                    definitions
+                        .iter()
+                        .copied()
+                        .filter(|entity| {
+                            !members_only
+                                || owner(entity).is_some()
+                                || !matches!(entity, Entity::Function(_))
+                        })
+                        .collect()
                 } else {
                     members
                 }

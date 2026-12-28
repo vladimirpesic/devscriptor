@@ -4,38 +4,6 @@
 
 use super::*;
 
-/// The member and path kinds, by grammar, each with the fields its name may be
-/// in, looked for in order: a kind with none (Kotlin's `navigation_expression`,
-/// PHP's `class_constant_access_expression`, F#'s `long_identifier`) names its
-/// last named child.
-pub(super) const MEMBER_ACCESSES: &[(&str, &[&str])] = &[
-    ("attribute", &["attribute"]),
-    ("member_expression", &["property"]),
-    ("field_expression", &["field"]),
-    ("selector_expression", &["field"]),
-    ("field_access", &["field"]),
-    ("navigation_expression", &["suffix"]),
-    ("member_access_expression", &["name"]),
-    ("member_access", &["member"]),
-    ("scoped_identifier", &["name"]),
-    ("qualified_identifier", &["name"]),
-    ("scope_resolution", &["name"]),
-    ("scoped_property_access_expression", &["name"]),
-    ("class_constant_access_expression", &[]),
-    ("long_identifier", &[]),
-];
-
-/// The kinds of [`MEMBER_ACCESSES`] whose object is a path — a type or a
-/// module, never a value — whose qualifier keeps its `::`, as a call's does
-/// ([`call_receiver`]).
-pub(super) const PATH_ACCESSES: &[&str] = &[
-    "scoped_identifier",
-    "qualified_identifier",
-    "scope_resolution",
-    "scoped_property_access_expression",
-    "class_constant_access_expression",
-];
-
 /// The kinds of a bare name, by grammar: most grammars' `identifier`, Swift's
 /// and Kotlin's `simple_identifier`, Ruby's `constant`, PHP's `name`, the
 /// shell's `variable_name` (in `$MAX`) and JavaScript's
@@ -272,7 +240,7 @@ impl ValueUses<'_, '_> {
             }
             return Some(ValueUse {
                 name: text.to_string(),
-                qualifier: qualifier_of(node, name, self.content),
+                qualifier: qualifier_of(node, self.config, self.content),
                 line: start_line(name),
             });
         }
@@ -294,6 +262,10 @@ impl ValueUses<'_, '_> {
         }
         let text = node_text(node, self.content).trim();
         let line = start_line(node);
+        // A macro's arguments are tokens, a member's name among them.
+        let qualifier = (parent.kind() == "token_tree")
+            .then(|| qualifier_before(node, self.content))
+            .flatten();
         // A built-in's name is the built-in, unless the file defines it
         // (`xs.map(::format)` of its own `format`).
         // What a whole-module import binds is the object of its members
@@ -323,7 +295,7 @@ impl ValueUses<'_, '_> {
         }
         Some(ValueUse {
             name: text.to_string(),
-            qualifier: None,
+            qualifier,
             line,
         })
     }
@@ -348,86 +320,6 @@ impl ValueUses<'_, '_> {
         }
         false
     }
-}
-
-/// The name a member or path names, when `node` is one ([`MEMBER_ACCESSES`]),
-/// down to the name itself: Swift's is the `suffix` of its
-/// `navigation_suffix`, PHP's `Limits::$count` the `name` of its variable.
-pub(super) fn member_name(node: Node) -> Option<Node> {
-    let &(_, fields) = MEMBER_ACCESSES
-        .iter()
-        .find(|(kind, _)| *kind == node.kind())?;
-    let count = u32::try_from(node.named_child_count()).ok()?;
-    if count < 2 {
-        return None;
-    }
-    let name = fields
-        .iter()
-        .find_map(|field| node.child_by_field_name(field))
-        .or_else(|| node.named_child(count - 1))?;
-    name_leaf(name)
-}
-
-/// The name a member's name node is: itself when a leaf name, else the one
-/// name inside it.
-pub(super) fn name_leaf(node: Node) -> Option<Node> {
-    /// `navigation_suffix` → `simple_identifier`, `variable_name` → `name`.
-    const MAX_DESCENT: usize = 3;
-    let mut node = node;
-    for _ in 0..MAX_DESCENT {
-        if node.named_child_count() == 0 {
-            return (node.kind().ends_with("identifier") || NAME_KINDS.contains(&node.kind()))
-                .then_some(node);
-        }
-        node = node
-            .child_by_field_name("suffix")
-            .or_else(|| node.child_by_field_name("name"))
-            .or_else(|| {
-                (node.named_child_count() == 1)
-                    .then(|| node.named_child(0))
-                    .flatten()
-            })?;
-    }
-    None
-}
-
-/// What the member `node`, named `name`, is of: the text before the name,
-/// without its `.`, `?.`, `->` or `::`, when short and on one line; a path's
-/// with its `::`.
-pub(super) fn qualifier_of(node: Node, name: Node, content: &str) -> Option<String> {
-    /// Longer objects are chained calls or literals, not a name.
-    const MAX_LEN: usize = 64;
-    let text = content.get(node.start_byte()..name.start_byte())?;
-    let text = text
-        .trim_end()
-        .trim_end_matches(['.', ':', '>', '-', '?', '$'])
-        .trim();
-    if text.is_empty() || text.len() > MAX_LEN || text.contains('\n') {
-        return None;
-    }
-    Some(if PATH_ACCESSES.contains(&node.kind()) {
-        format!("{text}::")
-    } else {
-        text.to_string()
-    })
-}
-
-/// Whether `node` is the name of a member or path around it, however its
-/// grammar wraps the name (Swift's `navigation_suffix`).
-pub(super) fn is_member_name(node: Node) -> bool {
-    /// The name, its wrapper, the member.
-    const MAX_ASCENT: usize = 3;
-    let mut ancestor = node.parent();
-    for _ in 0..MAX_ASCENT {
-        let Some(member) = ancestor else {
-            return false;
-        };
-        if member_name(member) == Some(node) {
-            return true;
-        }
-        ancestor = member.parent();
-    }
-    false
 }
 
 /// Whether `node` is in `field` of its parent.

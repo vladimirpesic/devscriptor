@@ -699,7 +699,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             macro_nodes: vec![],
             import_nodes: vec!["import_or_export", "import_specification"],
             // Calls, a constructor invoked without `new` or `const` included.
-            call_nodes: vec!["call_expression"],
+            call_nodes: vec!["call_expression", "cascade_call_expression"],
             documentation_nodes: vec!["comment", "documentation_block_comment"],
             component_nodes: vec![],
             property_nodes: vec!["initialized_identifier"],

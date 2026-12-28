@@ -28,7 +28,7 @@ pub(super) fn extract_call_relationships(
     if called_name.is_empty() {
         return;
     }
-    let qualifier = call_receiver(node, content);
+    let qualifier = call_receiver(node, get_language_config(language), content);
     record_call(node, source_id, called_name, qualifier, names, out);
 }
 
@@ -167,8 +167,8 @@ pub(super) fn locally_bound_names(
 }
 
 /// The calls written in a Rust token tree (a macro's arguments): a name
-/// followed by a parenthesized group, its qualifier the path segment or
-/// receiver before it (`Money` in `Money::zero()`, `v` in `v.len()`). A macro
+/// followed by a parenthesized group, its qualifier what is written before it
+/// ([`qualifier_before`]). A macro
 /// invoked inside (`vec![…]`) is no call here: its own token tree is read in
 /// turn. A function defined inside (`fn helper()`) is no call either.
 pub(super) fn extract_token_tree_calls(
@@ -192,18 +192,7 @@ pub(super) fn extract_token_tree_calls(
         let Some(source_id) = find_containing_entity(*token, line_index) else {
             continue;
         };
-        // `Money::new(…)`'s path keeps its `::`, as [`call_receiver`]'s does.
-        let qualifier = (i >= 2 && matches!(tokens[i - 1].kind(), "." | "::"))
-            .then(|| tokens[i - 2])
-            .filter(|before| matches!(before.kind(), "identifier" | "self"))
-            .map(|before| {
-                let separator = if tokens[i - 1].kind() == "::" {
-                    "::"
-                } else {
-                    ""
-                };
-                format!("{}{separator}", node_text(before, content))
-            });
+        let qualifier = qualifier_before(*token, content);
         let name = node_text(*token, content).to_string();
         record_call(*token, source_id, name, qualifier, names, out);
     }
@@ -259,34 +248,6 @@ pub(super) fn record_call(
         relationship.mark_ambiguous(candidates);
         relationship
     }));
-}
-
-/// What a method call is made on, when it is a short expression on one line:
-/// `orders` in `orders.total()`; a path ends with its `::` — `Money::` in
-/// `Money::new()`, `std::` in C++'s `std::abs(x)`, `Tax::` in PHP's
-/// `Tax::rate()` — as it names a type or a module, never a value (see
-/// [`CallScope`]).
-pub(super) fn call_receiver(node: Node, content: &str) -> Option<String> {
-    /// Longer receivers are chained calls or literals, not a name.
-    const MAX_LEN: usize = 64;
-    let function = node.child_by_field_name("function");
-    [function, Some(node)]
-        .into_iter()
-        .flatten()
-        .find_map(|callee| {
-            ["object", "value", "operand", "path", "scope"]
-                .iter()
-                .find_map(|&field| Some((field, callee.child_by_field_name(field)?)))
-        })
-        .map(|(field, receiver)| {
-            let text = node_text(receiver, content).trim();
-            if matches!(field, "path" | "scope") {
-                format!("{text}::")
-            } else {
-                text.to_string()
-            }
-        })
-        .filter(|text| !text.is_empty() && text.len() <= MAX_LEN && !text.contains('\n'))
 }
 
 /// The name a GraphQL selection (`order(id: 1)`, `mine: order`) or directive

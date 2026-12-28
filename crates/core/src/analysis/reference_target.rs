@@ -108,9 +108,8 @@ fn is_shown(
         !is_library(&import.source_module)
             && ModuleFiles::of(&import.source_module, importer).hold(file)
     };
-    let binds = |import: &ImportInfo, name: &str| {
-        !import.is_wildcard && import.local_name.split('.').next() == Some(name)
-    };
+    let binds =
+        |import: &ImportInfo, name: &str| import.bound_name(&reference.language) == Some(name);
 
     match CallScope::of(
         qualifier,
@@ -125,7 +124,7 @@ fn is_shown(
                     .iter()
                     .any(|import| binds(import, root(path)) && is_library(&import.source_module));
         }
-        CallScope::Receiver { named, head } | CallScope::Standard { named, head } => {
+        CallScope::Receiver { named, head, .. } | CallScope::Standard { named, head, .. } => {
             return imports.iter().any(|import| binds(import, head))
                 || definition
                     .owner
