@@ -13,7 +13,7 @@ use crate::entities::{Entity, EntityId, Relationship, TYPE_DEFINITIONS};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::utils::escape_like;
+use crate::utils::{escape_like, path_like, path_pattern};
 
 /// Compute a fuzzy match score between 0.0 and 1.0 for a name against a query.
 ///
@@ -905,11 +905,9 @@ impl CodebaseSearcher {
 
             // Add file pattern filter
             if let Some(pattern) = options.file_pattern {
-                sql.push_str(" AND file_path LIKE ? ESCAPE '\\'");
-                params.push(rusqlite::types::Value::Text(format!(
-                    "%{}%",
-                    escape_like(&pattern)
-                )));
+                sql.push_str(" AND ");
+                sql.push_str(&path_like("file_path", "?"));
+                params.push(rusqlite::types::Value::Text(path_pattern(&pattern)));
             }
 
             // Add sorting. A fuzzy search puts a name equal to the query first,
@@ -1040,10 +1038,15 @@ mod tests {
 
     /// Insert a dummy file row (required by FK) and one Function entity.
     async fn seed_function(db: &Database, name: &str) {
+        seed_function_in(db, name, &format!("/test/{name}.rs")).await;
+    }
+
+    /// [`seed_function`], in the file at `file_path`.
+    async fn seed_function_in(db: &Database, name: &str, file_path: &str) {
         use crate::database::operations::upsert_file;
         use crate::entities::FileInfo;
 
-        let file_path = format!("/test/{name}.rs");
+        let file_path = file_path.to_string();
         let file = FileInfo {
             id: EntityId::new_v4(),
             path: file_path.clone(),
@@ -1252,6 +1255,42 @@ mod tests {
             found.iter().map(|r| r.entity.name()).collect::<Vec<_>>(),
             ["Batch"]
         );
+    }
+
+    /// A file filter and the statistics of a path match a stored path
+    /// whichever separator either of them uses.
+    #[tokio::test]
+    async fn a_path_filter_takes_either_separator() {
+        let (_dir, db) = make_test_db();
+        seed_function_in(&db, "connect", r"C:\work\app\src\config.rs").await;
+        seed_function_in(&db, "connect_all", "/work/app/src/pool.rs").await;
+        let searcher = CodebaseSearcher::new(db.conn_pool().clone());
+
+        for (fragment, name) in [
+            ("src/config.rs", Some("connect")),
+            (r"src\config.rs", Some("connect")),
+            ("src/pool.rs", Some("connect_all")),
+            (r"src\pool.rs", Some("connect_all")),
+            ("src/state.rs", None),
+        ] {
+            let options = SearchOptions {
+                fuzzy: true,
+                file_pattern: Some(fragment.to_string()),
+                ..SearchOptions::default()
+            };
+            let found = searcher.search_entities("connect", options).await.unwrap();
+            assert_eq!(
+                found.iter().map(|r| r.entity.name()).collect::<Vec<_>>(),
+                Vec::from_iter(name),
+                "{fragment}"
+            );
+            let count = usize::from(name.is_some());
+            assert_eq!(
+                db.get_stats_for_path(fragment).await.unwrap(),
+                (count, count, 0),
+                "{fragment}"
+            );
+        }
     }
 
     /// An offset without a limit skips that many results; SQLite accepts an

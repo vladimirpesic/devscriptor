@@ -209,3 +209,70 @@ async fn search_classes_finds_the_types_of_languages_without_classes() {
         pairs(&[("Committer", "interface")])
     );
 }
+
+/// Every `file_path` filter takes `/` and `\` alike, whichever the scan
+/// stored: `\` on Windows, `/` elsewhere.
+#[tokio::test]
+async fn a_file_filter_takes_either_separator() {
+    let (module, dir) = setup();
+    for folder in ["billing", "orders"] {
+        let folder = dir.path().join("app").join(folder);
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        std::fs::write(
+            folder.join("rules.py"),
+            "def apply_rules(value):\n    if value > 1:\n        return check(value)\n    \
+             return value\n\n\ndef check(value):\n    return value\n",
+        )
+        .expect("write");
+    }
+    let scan = module
+        .handle_tool(
+            "scan_codebase",
+            Some(json!({ "path": dir.path().to_string_lossy() })),
+        )
+        .await
+        .expect("scan");
+    let _ = text(scan);
+
+    for file in ["billing/rules.py", r"billing\rules.py"] {
+        for (tool, args) in [
+            (
+                "search_functions",
+                json!({ "query": "apply_rules", "file_path": file }),
+            ),
+            (
+                "get_entity_details",
+                json!({ "entity_type": "function", "name": "apply_rules", "file_path": file }),
+            ),
+            (
+                "get_relationships",
+                json!({ "entity_name": "apply_rules", "file_path": file }),
+            ),
+            ("analyze_complexity", json!({ "file_path": file })),
+            (
+                "query_with_context",
+                json!({ "query": "apply_rules", "file_path": file, "force_broad_search": true }),
+            ),
+        ] {
+            let out = text(module.handle_tool(tool, Some(args)).await.expect(tool));
+            assert!(out.contains("apply_rules"), "{tool} with {file}: {out}");
+            assert!(
+                out.replace("\\\\", "/").contains("app/billing/rules.py"),
+                "{tool} with {file} missed the file: {out}"
+            );
+            assert!(
+                !out.contains("orders"),
+                "{tool} with {file} answered from another file: {out}"
+            );
+        }
+
+        let stats = text(
+            module
+                .handle_tool("get_statistics", Some(json!({ "path": file })))
+                .await
+                .expect("statistics"),
+        );
+        let stats: serde_json::Value = serde_json::from_str(&stats).expect("JSON");
+        assert_eq!(stats["total_files"], 1, "{file}: {stats}");
+    }
+}

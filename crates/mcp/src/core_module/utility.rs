@@ -1,5 +1,6 @@
 //! Utility tool implementations: health check, validate edit, query with context
 
+use devscriptor_core::utils::path_contains;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -179,7 +180,7 @@ impl CoreModule {
             .map_err(|e| ToolError::Internal(format!("Search failed for '{query}': {e}")))?;
         let results: Vec<_> = results
             .into_iter()
-            .filter(|r| file_path.is_none_or(|fp| r.file_path.contains(fp)))
+            .filter(|r| file_path.is_none_or(|fp| path_contains(&r.file_path, fp)))
             .take(limit)
             .collect();
         let ids: Vec<_> = results.iter().map(|r| r.id).collect();

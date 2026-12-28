@@ -14,7 +14,7 @@ pub mod validation;
 
 pub use gitignore_filter::GitignoreFilter;
 pub use numbered::number_lines;
-pub use paths::canonical;
+pub use paths::{canonical, path_contains, path_like, path_pattern, slashed};
 pub use security::{
     FileChangeDetector, compute_file_hash, contains_shell_metacharacters, sanitize_error_message,
     sanitize_for_shell, sanitize_path_for_display, verify_file_hash,

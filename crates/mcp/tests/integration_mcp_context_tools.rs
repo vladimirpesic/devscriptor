@@ -284,6 +284,69 @@ async fn test_get_related_context_tool() {
     }
 }
 
+/// A note is found by its file whichever separator the link and the caller
+/// use: a link keeps the spelling it was made with, on whatever machine.
+#[tokio::test]
+async fn a_linked_note_is_found_with_either_path_separator() {
+    let (module, _temp) = setup();
+    for (title, path) in [
+        ("relative", r"src\config.rs"),
+        ("windows", r"C:\work\app\src\retry_rate%.rs"),
+        ("windows decoy", r"C:\work\app\src\retryXrate%.rs"),
+        ("unix", "/work/app/src/state.rs"),
+    ] {
+        let added = module
+            .handle_tool(
+                "add_context_note",
+                Some(json!({
+                    "note_type": "adr",
+                    "title": title,
+                    "content": "A decision about this file.",
+                    "related_entities": [{
+                        "entity_type": "function",
+                        "entity_name": "connect",
+                        "file_path": path,
+                    }]
+                })),
+            )
+            .await
+            .expect("the note is added");
+        extract_text(added);
+    }
+
+    for (fragment, title) in [
+        ("config.rs", Some("relative")),
+        ("src/config.rs", Some("relative")),
+        (r"src\config.rs", Some("relative")),
+        ("src/retry_rate%.rs", Some("windows")),
+        (r"src\retry_rate%.rs", Some("windows")),
+        ("src/state.rs", Some("unix")),
+        (r"src\state.rs", Some("unix")),
+        ("src/pool.rs", None),
+    ] {
+        let related = module
+            .handle_tool(
+                "get_related_context",
+                Some(json!({
+                    "entity_type": "function",
+                    "entity_name": "connect",
+                    "file_path": fragment,
+                })),
+            )
+            .await
+            .expect("the lookup runs");
+        let related: serde_json::Value =
+            serde_json::from_str(&extract_text(related)).expect("JSON");
+        let titles: Vec<&str> = related["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .filter_map(|note| note["title"].as_str())
+            .collect();
+        assert_eq!(titles, Vec::from_iter(title), "{fragment}");
+    }
+}
+
 // ============================================================================
 // get_context_statistics
 // ============================================================================

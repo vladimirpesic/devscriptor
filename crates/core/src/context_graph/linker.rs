@@ -223,7 +223,7 @@ impl NoteLinker {
         let entity_type = entity_type.to_string();
         let entity_id = entity_id.map(String::from);
         let entity_name = entity_name.map(String::from);
-        let file_path = file_path.map(String::from);
+        let file_path = file_path.map(|path| crate::utils::slashed(path).into_owned());
 
         let note_ids = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
@@ -245,7 +245,9 @@ impl NoteLinker {
                 params.push(name);
             }
             if let Some(ref path) = file_path {
-                sql.push_str(&format!(" AND file_path = ?{next_param}"));
+                sql.push_str(&format!(
+                    r" AND replace(file_path, '\', '/') = ?{next_param}"
+                ));
                 params.push(path);
             }
 

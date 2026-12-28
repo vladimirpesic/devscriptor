@@ -940,22 +940,22 @@ impl CrossFileAnalyzer {
     ) -> Option<String> {
         // Handle relative imports
         if import_path.starts_with('.') {
-            let source_dir = std::path::Path::new(source_file)
-                .parent()
-                .map(|p| p.to_str().unwrap_or(""))
-                .unwrap_or("");
+            // The files are keyed by their stored paths, whose folders `\`
+            // separates on Windows; an import separates its own with `/`.
+            let (source_dir, separator) = source_file
+                .rfind(['/', '\\'])
+                .map_or(("", "/"), |at| (&source_file[..at], &source_file[at..=at]));
 
-            let import_clean = if let Some(stripped) = import_path.strip_prefix("./") {
-                stripped
-            } else {
-                import_path
-            };
+            let import_clean = import_path
+                .strip_prefix("./")
+                .unwrap_or(import_path)
+                .replace('/', separator);
 
             // Resolve relative path
             let resolved = if source_dir.is_empty() {
-                import_clean.to_string()
+                import_clean
             } else {
-                format!("{source_dir}/{import_clean}")
+                format!("{source_dir}{separator}{import_clean}")
             };
 
             // Try common extensions
@@ -969,14 +969,14 @@ impl CrossFileAnalyzer {
             }
 
             // Try __init__.py for Python packages
-            let init_path = format!("{resolved}/__init__.py");
+            let init_path = format!("{resolved}{separator}__init__.py");
             if files_content.contains_key(&init_path) {
                 return Some(init_path);
             }
 
             // Try index files
             for index_file in &["index.js", "index.ts", "mod.rs", "lib.rs"] {
-                let index_path = format!("{resolved}/{index_file}");
+                let index_path = format!("{resolved}{separator}{index_file}");
                 if files_content.contains_key(&index_path) {
                     return Some(index_path);
                 }
@@ -1259,12 +1259,9 @@ impl CrossFileAnalyzer {
     /// The first layer whose path or basename pattern matches wins.
     /// This is configurable via [`Self::with_layer_patterns`].
     fn classify_file_layer(&self, file_path: &str) -> String {
-        let path_lower = file_path.to_lowercase();
-        let basename = std::path::Path::new(file_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
+        // The patterns name folders with `/`, as `/api/`.
+        let path_lower = crate::utils::slashed(file_path).to_lowercase();
+        let basename = path_lower.rsplit('/').next().unwrap_or("");
 
         for (layer_name, pattern) in &self.layer_patterns {
             let path_match = pattern
@@ -1477,6 +1474,47 @@ mod tests {
             "infrastructure"
         );
         assert_eq!(analyzer.classify_file_layer("tests/unit/test.py"), "tests");
+
+        // A Windows path, by its folders alone.
+        for (path, layer) in [
+            (r"C:\app\src\api\user.py", "api"),
+            (r"C:\app\src\service\order.rs", "business"),
+            (r"C:\app\src\repository\user.py", "data"),
+        ] {
+            assert_eq!(analyzer.classify_file_layer(path), layer, "{path}");
+        }
+    }
+
+    /// A relative import resolves to the stored path of its file, whichever
+    /// separator that path has.
+    #[test]
+    fn a_relative_import_resolves_on_every_platform() {
+        let analyzer = CrossFileAnalyzer::new();
+        for (source, file, index) in [
+            (
+                "/app/src/main.js",
+                "/app/src/lib/util.js",
+                "/app/src/view/index.js",
+            ),
+            (
+                r"C:\app\src\main.js",
+                r"C:\app\src\lib\util.js",
+                r"C:\app\src\view\index.js",
+            ),
+        ] {
+            let files: HashMap<String, String> = [source, file, index]
+                .into_iter()
+                .map(|path| (path.to_string(), String::new()))
+                .collect();
+            assert_eq!(
+                analyzer.resolve_import_path("./lib/util", source, &files),
+                Some(file.to_string())
+            );
+            assert_eq!(
+                analyzer.resolve_import_path("./view", source, &files),
+                Some(index.to_string())
+            );
+        }
     }
 
     #[test]

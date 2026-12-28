@@ -462,8 +462,7 @@ impl ContextSearch {
         let pool = pool.clone();
         let entity_type = entity_type.to_string();
         let entity_name = entity_name.map(ToString::to_string);
-        let file_path =
-            file_path.map(|p| format!("%{}%", crate::utils::validation::escape_like(p)));
+        let file_path = file_path.map(crate::utils::path_pattern);
 
         let results = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
@@ -486,10 +485,9 @@ impl ContextSearch {
             }
             if let Some(pattern) = file_path {
                 params.push(rusqlite::types::Value::Text(pattern));
-                sql.push_str(&format!(
-                    " AND l.file_path LIKE ?{} ESCAPE '\\'",
-                    params.len()
-                ));
+                let placeholder = format!("?{}", params.len());
+                sql.push_str(" AND ");
+                sql.push_str(&crate::utils::path_like("l.file_path", &placeholder));
             }
 
             sql.push_str(" ORDER BY n.priority DESC, n.created_at DESC");

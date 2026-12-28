@@ -1,6 +1,7 @@
 //! Analysis tool implementations: dead code, complexity, entity details, relationships
 
 use devscriptor_core::entities::RelationshipType;
+use devscriptor_core::utils::path_contains;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
@@ -156,7 +157,7 @@ impl CoreModule {
         let entities: Vec<_> = match file_path {
             Some(needle) => entities
                 .into_iter()
-                .filter(|e| e.file_path().contains(needle))
+                .filter(|e| path_contains(e.file_path(), needle))
                 .collect(),
             None => entities,
         };
@@ -230,7 +231,7 @@ impl CoreModule {
         let matching_entities: Vec<_> = matching_entities
             .into_iter()
             .filter(|e| entity_type.is_none_or(|wanted| e.entity_type() == wanted))
-            .filter(|e| file_path.is_none_or(|needle| e.file_path().contains(needle)))
+            .filter(|e| file_path.is_none_or(|needle| path_contains(e.file_path(), needle)))
             .collect();
 
         let mut entity_ids = Vec::new();
@@ -600,7 +601,7 @@ impl CoreModule {
                     .as_ref()
                     .is_none_or(|dir| m.file_path.starts_with(&*dir.to_string_lossy()))
             })
-            .filter(|m| file_path.is_none_or(|needle| m.file_path.contains(needle)))
+            .filter(|m| file_path.is_none_or(|needle| path_contains(&m.file_path, needle)))
             .collect();
         let total = functions.len();
         let sum: u64 = functions

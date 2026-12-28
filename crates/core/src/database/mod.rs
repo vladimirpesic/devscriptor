@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::entities::{Entity, EntityId, FileInfo, Relationship, SymbolRef};
 use crate::error::{Error, Result};
 use crate::parser::ImportInfo;
+use crate::utils::{path_like, path_pattern};
 
 /// Compute a SQLite cache size based on total system RAM.
 ///
@@ -1277,28 +1278,36 @@ impl Database {
     pub async fn get_stats_for_path(&self, path: &str) -> Result<(usize, usize, usize)> {
         let pool = self.pool.clone();
         let timeout_seconds = self.config.query_timeout_seconds;
-        let pattern = format!("%{}%", crate::utils::validation::escape_like(path));
+        let pattern = path_pattern(path);
 
         let task = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
             let file_count: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT file_path) FROM entities
-                 WHERE file_path LIKE ?1 ESCAPE '\\'",
+                &format!(
+                    "SELECT COUNT(DISTINCT file_path) FROM entities WHERE {}",
+                    path_like("file_path", "?1")
+                ),
                 [&pattern],
                 |row| row.get(0),
             )?;
 
             let entity_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM entities WHERE file_path LIKE ?1 ESCAPE '\\'",
+                &format!(
+                    "SELECT COUNT(*) FROM entities WHERE {}",
+                    path_like("file_path", "?1")
+                ),
                 [&pattern],
                 |row| row.get(0),
             )?;
 
             let relationship_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM relationships r
-                 JOIN entities e ON r.source_id = e.id
-                 WHERE e.file_path LIKE ?1 ESCAPE '\\'",
+                &format!(
+                    "SELECT COUNT(*) FROM relationships r
+                     JOIN entities e ON r.source_id = e.id
+                     WHERE {}",
+                    path_like("e.file_path", "?1")
+                ),
                 [&pattern],
                 |row| row.get(0),
             )?;

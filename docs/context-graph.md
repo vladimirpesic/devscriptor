@@ -128,8 +128,9 @@ stored: kept, it would link the note to no entity in particular.
 ```
 
 `entity_name` matches the linked entity's name exactly; `file_path` matches as a
-substring, so a relative fragment matches an absolute stored path. Supplying both
-ANDs them. Omitting both returns every note linked to that entity **type**.
+substring, so a relative fragment matches an absolute stored path. `/` and `\`
+count as the same separator, so a link made on Windows is found from Linux or
+macOS and the reverse. Supplying both ANDs them. Omitting both returns every note linked to that entity **type**.
 
 ## CLI Commands
 
