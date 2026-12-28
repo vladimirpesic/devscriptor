@@ -321,7 +321,8 @@ pub(super) fn ruby_constant(
 
 /// A JavaScript or TypeScript module constant: one declarator of a `const`
 /// declaration at the top of a module, exported or not, whose value is not a
-/// function or class (those are extracted as what they are). `let`, `var`,
+/// function or class (those are extracted as what they are) nor a module's: `const
+/// db = require('./db')` imports it, as `import db from './db'` does. `let`, `var`,
 /// locals and destructuring patterns make none.
 pub(super) fn module_constant(
     declarator: Node,
@@ -360,7 +361,7 @@ pub(super) fn module_constant(
                 | "generator_function"
                 | "class"
                 | "class_expression"
-        )
+        ) || crate::parser::import_extraction::is_required(value, content)
     }) {
         return None;
     }

@@ -152,6 +152,16 @@ def is_declared(path, before):
     )
 
 
+def is_made_by_macro(path, name, symbol):
+    """Whether `name`, on a line of `path`, is a C macro's that makes the
+    function `symbol`: the source calls no function there, `TEST_ENTRY(open)`."""
+    return (
+        is_cpp(path)
+        and re.fullmatch(r"[A-Z][A-Z0-9_]+", name) is not None
+        and re.search(rf"\b{name}\([^()]*\)\.$", symbol) is None
+    )
+
+
 class Project:
     """What the SCIP index says of the project's files."""
 
@@ -187,6 +197,8 @@ class Project:
                 # The parenthesis, after type arguments if any.
                 called = re.match(r"\s*(::)?(<[^()]*>)?\s*\(", lines[line][end:])
                 if called and is_declared(path, lines[line][:start]):
+                    continue
+                if is_made_by_macro(path, name, symbol):
                     continue
                 if called and is_function(symbol) and symbol in self.defined:
                     self.calls[path, line + 1, name].add(symbol)

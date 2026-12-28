@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::parser::ImportInfo;
 use crate::parser::arity::Arity;
 use crate::parser::overloads::has_overloads;
-use crate::parser::symbol_table::{SymbolEntry, is_explicit};
+use crate::parser::symbol_table::{Reach, SymbolEntry, Written};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1040,42 +1040,58 @@ pub async fn get_symbol_entries_named(
             let sql = format!(
                 "SELECT id, name, file_path, language, type, start_line, \
                         json_extract(data, '$.parent_class'), \
-                        CASE type WHEN 'function' THEN \
-                            ifnull(json_extract(data, '$.parameters'), '()') END, \
-                        CASE type WHEN 'function' THEN \
-                            json_extract(data, '$.implements') END \
+                        CASE type WHEN 'function' THEN json_extract(data, '$.parameters') END, \
+                        CASE type WHEN 'function' THEN json_extract(data, '$.implements') END, \
+                        CASE type WHEN 'function' THEN json_extract(data, '$.modifiers') END, \
+                        CASE type WHEN 'function' THEN json_extract(data, '$.return_type') END, \
+                        CASE type WHEN 'function' THEN json_extract(data, '$.parent_function') END, \
+                        CASE type WHEN 'macro' THEN body END \
                  FROM entities WHERE name IN ({}) AND file_path >= ? AND file_path < ?",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;
-            let params = chunk.iter().chain([&low, &high]);
-            let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, u32>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, name, file_path, language, entity_type, start_line, owner, takes, of) =
-                    row?;
-                let Ok(id) = uuid::Uuid::parse_str(&id) else {
+            let mut rows = stmt.query(rusqlite::params_from_iter(
+                chunk.iter().chain([&low, &high]),
+            ))?;
+            while let Some(row) = rows.next()? {
+                let Ok(id) = uuid::Uuid::parse_str(&row.get::<_, String>(0)?) else {
                     continue;
                 };
+                let file_path = PathBuf::from(row.get::<_, String>(2)?);
+                let language: String = row.get(3)?;
+                let entity_type: String = row.get(4)?;
+                let owner: Option<String> = row.get(6)?;
+                let parameters: Option<String> = row.get(7)?;
+                let text = |column: usize| -> rusqlite::Result<Option<String>> { row.get(column) };
+                let (implements, modifiers, return_type) = (text(8)?, text(9)?, text(10)?);
+                let (function, definition) = (text(11)?, text(12)?);
+                let name: String = row.get(1)?;
+                let reach = Reach::of(
+                    &entity_type,
+                    &name,
+                    &language,
+                    &file_path,
+                    Written {
+                        modifiers: modifiers.as_deref(),
+                        parameters: parameters.as_deref(),
+                        return_type: return_type.as_deref(),
+                        implements: implements.as_deref(),
+                        owner: owner.as_deref(),
+                        function: function.as_deref(),
+                        definition: definition.as_deref(),
+                    },
+                );
+                // A function without a list of them takes none.
+                let takes = (entity_type == "function")
+                    .then(|| parameters.unwrap_or_else(|| "()".to_string()));
                 entries.push(SymbolEntry {
                     arity: takes.as_deref().and_then(|list| Arity::of(list, &language)),
                     parameters: takes.filter(|_| has_overloads(&language)),
-                    is_explicit: is_explicit(of.as_deref(), &language),
+                    reach,
                     id,
                     name,
-                    file_path: PathBuf::from(file_path),
-                    start_line,
+                    file_path,
+                    start_line: row.get(5)?,
                     language,
                     entity_type,
                     owner,

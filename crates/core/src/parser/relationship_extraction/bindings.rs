@@ -7,10 +7,11 @@
 //! file's own names give wherever they are used ([`Bindings::facts`]).
 
 use super::*;
+use crate::parser::entity_extraction::js_object_name;
 use crate::parser::symbol_table::UNNAMED;
 use crate::parser::typing::{Chain, FactKind, Step, TypeFact};
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a scope's names are, besides bound in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +106,7 @@ pub(super) struct Bindings<'t> {
     called: HashMap<usize, &'t str>,
     /// The scopes of C++ templates, which hold what one declares and nothing
     /// else.
-    templates: std::collections::HashSet<usize>,
+    templates: HashSet<usize>,
     /// How the scopes nest, once asked for.
     nest: OnceCell<Nest>,
     names: Vec<(&'t str, Binding<'t>)>,
@@ -128,6 +129,9 @@ pub(super) struct Bindings<'t> {
     /// The types of functions' parameters, each with its place: what a function
     /// given for one is passed.
     taken: Vec<(String, usize)>,
+    /// JavaScript's objects that the file puts functions in, each with what it
+    /// is besides: `app` of `const app = new App(); app.start = () => {}`.
+    objects: Vec<(&'t str, Option<Given<'t>>)>,
     /// Where each line starts.
     lines: Vec<usize>,
 }
@@ -334,6 +338,7 @@ impl<'t> Bindings<'t> {
             exported: Vec::new(),
             narrowed: Vec::new(),
             taken: Vec::new(),
+            objects: Vec::new(),
             lines: std::iter::once(0)
                 .chain(content.match_indices('\n').map(|(at, _)| at + 1))
                 .collect(),
@@ -346,6 +351,9 @@ impl<'t> Bindings<'t> {
             return read;
         }
         let config = get_language_config(language);
+        // What JavaScript's functions are put in.
+        let has_objects = matches!(language, "javascript" | "typescript" | "tsx");
+        let mut objects: HashSet<String> = HashSet::new();
         // The scope each kind opens, asked once per kind.
         let mut opens: HashMap<u16, Option<ScopeKind>> = HashMap::new();
         let mut cursor = root.walk();
@@ -392,6 +400,9 @@ impl<'t> Bindings<'t> {
                     }
                 }
                 read.declare(node, scope, &around);
+                if has_objects {
+                    objects.extend(js_object_name(node, content));
+                }
                 if around.len() < MAX_DEPTH && cursor.goto_first_child() {
                     around.push((node, scope));
                     enter = true;
@@ -415,7 +426,25 @@ impl<'t> Bindings<'t> {
         for (at, (name, _)) in read.names.iter().enumerate() {
             read.by_name.entry(name).or_default().push(at);
         }
+        read.name_objects(&objects);
         read
+    }
+
+    /// Have the file's variables among `objects` be of types of their own names,
+    /// which have the functions put in them.
+    fn name_objects(&mut self, objects: &HashSet<String>) {
+        for (name, binding) in &mut self.names {
+            if self.scopes[binding.scope].kind != ScopeKind::File || !objects.contains(*name) {
+                continue;
+            }
+            let was = std::mem::replace(
+                &mut binding.given,
+                Source::Typed((*name).to_string()).into(),
+            );
+            let is_literal = matches!(&was.source, Source::Value(value) if value.kind() == "object")
+                && was.steps.is_empty();
+            self.objects.push((name, (!is_literal).then_some(was)));
+        }
     }
 
     /// Open a scope from the byte `start` to `end`.
@@ -1522,7 +1551,40 @@ impl<'t> Bindings<'t> {
                 }
             }
         }
-        for (alias, name) in named {
+        self.say_exported(&named);
+    }
+
+    /// What a CommonJS module gives under another name than its own:
+    /// `module.exports = Cart`, `exports.get = load`, `module.exports = { get:
+    /// load }`.
+    fn declare_given_out(&mut self, left: Node<'t>, right: Node<'t>) {
+        let mut named: Vec<(&str, &str)> = Vec::new();
+        let is_exports = |node: Node| matches!(self.text(node), "exports" | "module.exports");
+        if is_exports(left) {
+            if right.kind() == "identifier" {
+                named.push(("default", self.text(right)));
+            } else if right.kind() == "object" {
+                let mut cursor = right.walk();
+                named.extend(right.named_children(&mut cursor).filter_map(|pair| {
+                    let key = pair.child_by_field_name("key")?;
+                    let value = pair.child_by_field_name("value")?;
+                    (value.kind() == "identifier").then(|| (self.text(key), self.text(value)))
+                }));
+            }
+        } else if let Some(name) = left.child_by_field_name("property")
+            && left.child_by_field_name("object").is_some_and(is_exports)
+            && right.kind() == "identifier"
+        {
+            named.push((self.text(name), self.text(right)));
+        }
+        named.retain(|(alias, name)| alias != name);
+        self.say_exported(&named);
+    }
+
+    /// Record that the module gives the file's `name` as `alias`, for each of
+    /// `named`.
+    fn say_exported(&mut self, named: &[(&str, &str)]) {
+        for &(alias, name) in named {
             let mut say = |kind: FactKind, gives: Option<Chain>| {
                 self.exported.extend(gives.map(|gives| TypeFact {
                     name: alias.to_string(),
@@ -1763,6 +1825,11 @@ impl<'t> Bindings<'t> {
         ) else {
             return;
         };
+        if let Some(right) = right
+            && language_family(self.language) == "javascript"
+        {
+            self.declare_given_out(left, right);
+        }
         let typed = self.declared_type(node).or_else(|| {
             let name = member_name(left).unwrap_or(left);
             self.documented(node, name)
@@ -2583,6 +2650,9 @@ impl<'t> Bindings<'t> {
                 }
             }
         }
+        if matches!(self.language, "javascript" | "typescript" | "tsx") {
+            self.declare_objects(entities, &mut facts);
+        }
         for entity in entities {
             match entity {
                 Entity::Function(function) => {
@@ -2719,7 +2789,7 @@ impl<'t> Bindings<'t> {
             };
             value(name, Some(owner), given, self.chain_given(given));
         }
-        let declared: std::collections::HashSet<(String, Option<String>)> = values
+        let declared: HashSet<(String, Option<String>)> = values
             .iter()
             .filter(|(_, declared)| *declared)
             .map(|(fact, _)| (fact.name.clone(), fact.owner.clone()))
@@ -2761,6 +2831,35 @@ impl<'t> Bindings<'t> {
         facts.sort_unstable();
         facts.dedup();
         facts
+    }
+
+    /// Add to `facts` that what the functions among `entities` are put in is a
+    /// type of its own, with them for its members: the constructor `View` of
+    /// `View.prototype.lookup = …`, and the objects of the file.
+    fn declare_objects(&self, entities: &[Entity], facts: &mut Vec<TypeFact>) {
+        let mut say = |name: &str, kind: FactKind, gives: String| {
+            facts.push(TypeFact {
+                name: name.to_string(),
+                owner: None,
+                kind,
+                gives,
+            });
+        };
+        for (name, was) in &self.objects {
+            say(name, FactKind::Type, String::new());
+            if let Some(was) = was.as_ref().and_then(|was| self.chain_given(was)) {
+                say(name, FactKind::Supertype, was.encode());
+            }
+        }
+        let owners: HashSet<&str> = entities.iter().filter_map(entity_owner).collect();
+        for entity in entities {
+            if let Entity::Function(function) = entity
+                && function.parent_class.is_none()
+                && owners.contains(function.name.as_str())
+            {
+                say(&function.name, FactKind::Type, String::new());
+            }
+        }
     }
 
     /// The line and column of the byte `at`.

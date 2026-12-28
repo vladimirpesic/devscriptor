@@ -448,6 +448,18 @@ fn parse_python_import(node: Node, content: &str) -> Vec<ImportInfo> {
     }
 }
 
+/// Whether `value` is what a module gives: `require('./db')`, or
+/// `require('./db').connect`.
+pub(crate) fn is_required(value: Node, content: &str) -> bool {
+    let call = match value.kind() {
+        "member_expression" => value.child_by_field_name("object"),
+        _ => Some(value),
+    };
+    call.filter(|call| call.kind() == "call_expression")
+        .and_then(|call| call.child_by_field_name("function"))
+        .is_some_and(|called| called.utf8_text(content.as_bytes()) == Ok("require"))
+}
+
 /// The names a declaration gives what `require`, the call `call`, returns,
 /// each with the export it is of: `db` in `const db = require('./db')`,
 /// `connect` and `end`, of `close`, in `const { connect, close: end } =

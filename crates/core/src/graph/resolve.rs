@@ -172,10 +172,14 @@ fn resolve_named(
             // `new` is no Rust built-in: read for every language, it made a
             // Rust `Order::new()` a call no other file could answer.
             let is_macro = reference.qualifier.as_deref() == Some(MACRO);
+            // In C, whose library's functions a project may write itself, it is
+            // the project's where its header is included.
+            let is_c = matches!(source.language, "c" | "cpp" | "cuda" | "objective_c");
             let builtin = ((is_macro && is_standard_macro(name))
                 || is_common_builtin(name, source.language)
                 || (reference.qualifier.is_none() && is_global(name, source.language)))
-                && !table.imports_name(file, name);
+                && !table.imports_name(file, name)
+                && !(is_c && table.includes_header_of(file, name));
             // A qualified call is of a member of the type its qualifier names,
             // and one through a path of nothing else.
             let scope = scope_of(source, reference);
@@ -252,6 +256,9 @@ fn resolve_member(
         Receiver::Unknown | Receiver::Itself(..) => return None,
         Receiver::Module(module, file) => {
             let holding = types.holding(module, *file);
+            if let Some((real, there)) = types.given_out_by(module, Some(name), *file) {
+                return Some(table.resolve_free(real, there, is_value, fanout));
+            }
             return table.resolve_in_module(
                 name,
                 source.file_path,
@@ -548,7 +555,6 @@ async fn derive_edges(
     // The definitions of every name read so far, and the imports of every
     // file: all a name has under the root, or all a file has.
     let mut table = SymbolTable::new();
-    let mut names_read: HashSet<String> = HashSet::new();
     let mut files_read: HashSet<String> = HashSet::new();
     let mut facts = Facts::default();
     // Where the time goes, and how many definitions were read.
@@ -557,7 +563,6 @@ async fn derive_edges(
         if table.len() + facts.len() > KEPT_DEFINITIONS {
             table = SymbolTable::new();
             facts = facts.emptied();
-            names_read.clear();
             files_read.clear();
         }
         let started = Instant::now();
@@ -637,28 +642,26 @@ async fn derive_edges(
                 .path();
                 std::iter::once(stored.reference.target_name.as_str()).chain(path)
             })
-            .filter(|name| !names_read.contains(*name))
+            .filter(|name| !table.has_whole(name))
             .map(str::to_string)
             .collect();
         names.extend(
             refs.iter()
                 .filter_map(constructor_named)
-                .filter(|name| !names_read.contains(name)),
+                .filter(|name| !table.has_whole(name)),
         );
         names.extend(
             imports
                 .values()
                 .flatten()
                 .map(|import| import.original_name.as_ref().unwrap_or(&import.local_name))
-                .filter(|name| !names_read.contains(*name))
+                .filter(|name| !table.has_whole(name))
                 .cloned(),
         );
         let names: Vec<String> = names.into_iter().collect();
-        for entry in db.get_symbol_entries_named(&names, resolution.root).await? {
-            timing.definitions_read += 1;
-            table.add_entry(entry);
-        }
-        names_read.extend(names);
+        let entries = db.get_symbol_entries_named(&names, resolution.root).await?;
+        timing.definitions_read += entries.len();
+        table.add_whole(names, entries);
         for (file, file_imports) in imports {
             table.add_imports(Path::new(&file), file_imports);
         }
@@ -685,19 +688,15 @@ async fn derive_edges(
         let names: Vec<String> = receivers
             .values()
             .filter_map(|receiver| match receiver {
-                Receiver::Itself(name, ..) if !names_read.contains(&**name) => {
-                    Some(name.to_string())
-                }
+                Receiver::Itself(name, ..) if !table.has_whole(name) => Some(name.to_string()),
                 _ => None,
             })
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        for entry in db.get_symbol_entries_named(&names, resolution.root).await? {
-            timing.definitions_read += 1;
-            table.add_entry(entry);
-        }
-        names_read.extend(names);
+        let entries = db.get_symbol_entries_named(&names, resolution.root).await?;
+        timing.definitions_read += entries.len();
+        table.add_whole(names, entries);
         let sources = Sources {
             names: &names_of,
             owners: &owners_of,
@@ -920,6 +919,32 @@ impl<'a> Sources<'a> {
                     self.resolution.fanout,
                 )),
             });
+        // A name that an import binds: to what its module calls otherwise, or to
+        // what is none of the project's, though one of its definitions is called
+        // alike.
+        let member = member.or_else(|| {
+            let name = stored.reference.target_name.as_str();
+            let is_bare = matches!(
+                stored.reference.kind,
+                RelationshipType::Calls | RelationshipType::References
+            ) && stored.reference.qualifier.is_none()
+                && !table.sees(name, source.file_path, source.language);
+            if !is_bare {
+                return None;
+            }
+            if let Some((real, there)) = types.given_out(name, source.file_path) {
+                let is_value = stored.reference.kind == RelationshipType::References;
+                let fanout = self.resolution.fanout;
+                return Some(if self.resolution.cross_file_calls {
+                    table.resolve_free(real, there, is_value, fanout)
+                } else {
+                    SymbolResolution::Unresolved
+                });
+            }
+            types
+                .is_from_outside(name, source.file_path)
+                .then_some(SymbolResolution::Unresolved)
+        });
         resolve_reference(
             table,
             source,
@@ -1204,7 +1229,7 @@ fn resolve_placed(
     if !resolution.cross_file_calls && file != source.file_path {
         return SymbolResolution::Unresolved;
     }
-    table.resolve_free(name, file, resolution.fanout)
+    table.resolve_free(name, file, false, resolution.fanout)
 }
 
 /// What `reference`, of an import in `source`, takes: the definitions of
@@ -1255,7 +1280,14 @@ fn resolve_taken(
     let resolution = if whole {
         of_module()
     } else {
-        found(true).or_else(of_module).or_else(|| found(false))
+        let otherwise = || {
+            let (real, there) = types.given_out_by(module, Some(name), *file)?;
+            Some(table.resolve_free(real, there, false, fanout))
+        };
+        found(true)
+            .or_else(of_module)
+            .or_else(otherwise)
+            .or_else(|| found(false))
     };
     resolution.unwrap_or(SymbolResolution::Unresolved)
 }
@@ -1375,7 +1407,8 @@ async fn follow_keys<'k>(
 }
 
 /// Read what is `missing`: what is said of its names into `facts`, the imports
-/// of its files into `table`, and the project's places.
+/// of its files and the definitions it asks for into `table`, and the project's
+/// places.
 async fn read_wanted(
     db: &Database,
     missing: Wanted,
@@ -1391,6 +1424,15 @@ async fn read_wanted(
     if !names.is_empty() {
         let found = db.get_type_facts_named(&names, root).await?;
         facts.add(&names, found);
+    }
+    let names: Vec<String> = missing
+        .definitions
+        .into_iter()
+        .filter(|name| !table.has_whole(name))
+        .collect();
+    if !names.is_empty() {
+        let entries = db.get_symbol_entries_named(&names, root).await?;
+        table.add_whole(names, entries);
     }
     if missing.places && !facts.has_places() {
         facts.set_places(read_places(db, root).await?);

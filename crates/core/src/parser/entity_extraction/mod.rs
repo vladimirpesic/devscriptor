@@ -30,6 +30,7 @@ use constants::*;
 use functions::*;
 pub(crate) use modules::file_module;
 use modules::*;
+pub(crate) use names::js_object_name;
 use names::*;
 pub(crate) use nodes::get_source_location;
 use nodes::*;

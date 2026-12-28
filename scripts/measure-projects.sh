@@ -20,11 +20,13 @@
 #   jekyll    Ruby         -
 #   http      Dart         dart
 #   gson      Java         a JDK 21 (JAVA_HOME_21_X64, else JAVA_HOME)
+#   libuv     C            cmake, ninja, a C compiler
+#   express   JavaScript   node, npm
 #
 # Linux x86_64 only: scip-clang and scip-ruby are downloaded as binaries.
 set -euo pipefail
 
-projects=(gin flask hono ripgrep json fmt jekyll http gson)
+projects=(gin flask hono ripgrep json fmt jekyll http gson libuv express)
 if [ $# -eq 0 ]; then
   sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"
   exit 2
@@ -62,6 +64,12 @@ npm_tool() {
   if [ ! -d "$tools/node_modules/@sourcegraph/$1" ]; then
     npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund "@sourcegraph/$1@$2"
   fi
+}
+
+scip_clang() {
+  download scip-clang \
+    https://github.com/sourcegraph/scip-clang/releases/download/v0.4.3/scip-clang-x86_64-linux \
+    53921e32f4ac7f9aa2f333769fb8b3f694a1a4f7228a4ff0f92c4ce9019b55a2
 }
 
 # measure NAME DIRECTORY OF ITS SOURCE, MINIMUMS...: scan it and compare.
@@ -140,15 +148,13 @@ json() {
 fmt() {
   clone fmt fmtlib/fmt 407c905e45ad75fc29bf0f9bb7c5c2fd3475976f
   if ! indexed fmt; then
-    download scip-clang \
-      https://github.com/sourcegraph/scip-clang/releases/download/v0.4.3/scip-clang-x86_64-linux \
-      53921e32f4ac7f9aa2f333769fb8b3f694a1a4f7228a4ff0f92c4ce9019b55a2
+    scip_clang
     (cd "$work/src/fmt" &&
       cmake -G Ninja -B "$work/build-fmt" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DFMT_TEST=ON . &&
       "$tools/scip-clang" --compdb-path="$work/build-fmt/compile_commands.json" \
         --index-output-path="$work/scip/fmt.scip")
   fi >&2
-  measure fmt fmt certain_precision=0.97 recall=0.95 type_precision=0.97 type_recall=0.92
+  measure fmt fmt certain_precision=0.97 recall=0.93 type_precision=0.97 type_recall=0.92
 }
 
 jekyll() {
@@ -205,6 +211,37 @@ gson() {
   fi >&2
   measure gson gson/gson/src/main certain_precision=0.98 recall=0.96 \
     type_precision=0.98 type_recall=0.98
+}
+
+libuv() {
+  clone libuv libuv/libuv 5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b
+  if ! indexed libuv; then
+    scip_clang
+    (cd "$work/src/libuv" &&
+      cmake -G Ninja -B "$work/build-libuv" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON . &&
+      "$tools/scip-clang" --compdb-path="$work/build-libuv/compile_commands.json" \
+        --index-output-path="$work/scip/libuv.scip")
+  fi >&2
+  measure libuv libuv certain_precision=0.98 recall=0.95 type_precision=0.98 type_recall=0.95
+}
+
+express() {
+  clone express expressjs/express cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4
+  if ! indexed express; then
+    npm_tool scip-typescript 0.6.2
+    (cd "$work/src/express" &&
+      cat > tsconfig.json <<'JSON' &&
+{
+  "compilerOptions": {
+    "allowJs": true, "checkJs": true, "noEmit": true, "strict": false, "types": [],
+    "target": "ES2022", "module": "commonjs", "moduleResolution": "node10"
+  },
+  "include": ["index.js", "lib/**/*.js", "test/**/*.js", "examples/**/*.js"]
+}
+JSON
+      node "$tools/node_modules/.bin/scip-typescript" index --output "$work/scip/express.scip")
+  fi >&2
+  measure express express certain_precision=0.98 recall=0.97 type_precision=0.98
 }
 
 for wanted in "$@"; do

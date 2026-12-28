@@ -20,7 +20,7 @@ use crate::analysis::test_code::is_test_path;
 use crate::parser::ImportInfo;
 use crate::parser::cross_file::is_common_builtin;
 use crate::parser::symbol_table::{
-    ModuleFiles, SymbolTable, UNNAMED, language_family, same_type_name,
+    ModuleFiles, SymbolTable, UNNAMED, is_the_module_file, language_family, same_type_name,
 };
 use crate::parser::typing::written::{
     self, ANYTHING, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written,
@@ -80,6 +80,19 @@ struct Fact {
     kind: FactKind,
     gives: String,
     file: FileId,
+}
+
+impl Fact {
+    /// The one name that what is said is of, when it says no more: a type's of
+    /// an alias, else a function's or a variable's.
+    fn names(&self) -> Option<&str> {
+        let name = match self.kind {
+            FactKind::Alias => self.gives.strip_prefix(':')?,
+            _ => self.gives.as_str(),
+        };
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        name.chars().all(is_name).then_some(name)
+    }
 }
 
 /// What the files of a project say their names give, as far as read.
@@ -274,6 +287,8 @@ pub(super) struct Types<'a> {
     wanted_imports: RefCell<HashSet<FileId>>,
     /// Whether the project's places were asked for and not read yet.
     wanted_places: Cell<bool>,
+    /// The names whose definitions were asked for and not read yet.
+    wanted_definitions: RefCell<HashSet<String>>,
     /// Every name asked for, a place's as [`place_key`] has it.
     asked: RefCell<HashSet<String>>,
     /// How many supertypes and bounds are being followed ([`MAX_DEPTH`]).
@@ -513,6 +528,8 @@ pub(super) struct Wanted {
     pub(super) imports: HashSet<FileId>,
     /// Whether the project's places were not read yet.
     pub(super) places: bool,
+    /// The names whose definitions were not read yet.
+    pub(super) definitions: HashSet<String>,
     /// Every name asked for, read or not.
     pub(super) asked: HashSet<String>,
 }
@@ -520,7 +537,10 @@ pub(super) struct Wanted {
 impl Wanted {
     /// Whether something was asked for that is still to be read.
     pub(super) fn is_missing(&self) -> bool {
-        !self.names.is_empty() || !self.imports.is_empty() || self.places
+        !self.names.is_empty()
+            || !self.imports.is_empty()
+            || self.places
+            || !self.definitions.is_empty()
     }
 
     /// Add what is to be read of `other`.
@@ -528,6 +548,7 @@ impl Wanted {
         self.names.extend(other.names.drain());
         self.imports.extend(other.imports.drain());
         self.places |= other.places;
+        self.definitions.extend(other.definitions.drain());
     }
 }
 
@@ -539,6 +560,7 @@ impl<'a> Types<'a> {
             wanted: RefCell::default(),
             wanted_imports: RefCell::default(),
             wanted_places: Cell::default(),
+            wanted_definitions: RefCell::default(),
             asked: RefCell::default(),
             depth: Cell::default(),
             deepest: Cell::default(),
@@ -556,6 +578,7 @@ impl<'a> Types<'a> {
             names: self.wanted.take(),
             imports: self.wanted_imports.take(),
             places: self.wanted_places.take(),
+            definitions: self.wanted_definitions.take(),
             asked: self.asked.take(),
         }
     }
@@ -720,6 +743,68 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// Whether the file at `path` imports what it calls `name` from a module that
+    /// is none of the project's.
+    pub(super) fn is_from_outside(&self, name: &str, path: &Path) -> bool {
+        let Some(file) = self.facts.id_of(path) else {
+            return false;
+        };
+        self.table
+            .imports_of(path)
+            .iter()
+            .find(|import| import.local_name == name)
+            .is_some_and(|import| {
+                let imported = import.original_name.as_deref().unwrap_or(name);
+                self.is_outside(&import.source_module, imported, file)
+            })
+    }
+
+    /// What the module that the file at `path` imports `name` from calls it, and
+    /// where that is defined, when it gives it out under another name
+    /// ([`Self::given_out_by`]).
+    pub(super) fn given_out(&self, name: &str, path: &Path) -> Option<(&'a str, &'a Path)> {
+        let file = self.facts.id_of(path)?;
+        if language_family(self.language(file)) != "javascript" {
+            return None;
+        }
+        let import = self.import(file, name)?;
+        self.given_out_by(&import.source_module, import.original_name.as_deref(), file)
+    }
+
+    /// The definition that the JavaScript module `module`, imported by `file`,
+    /// gives as `name` though it calls it otherwise, with its file: `load` of
+    /// `export { load as get }` and of `module.exports = { get: load }`; without
+    /// a name, or where it has none of that one, what it gives without one:
+    /// `Cart` of `export default Cart` and of `module.exports = Cart`. `None`
+    /// when it defines the name.
+    pub(super) fn given_out_by(
+        &self,
+        module: &str,
+        name: Option<&str>,
+        file: FileId,
+    ) -> Option<(&'a str, &'a Path)> {
+        let ModuleFiles::File(is) = ModuleFiles::of(module, self.facts.path(file)) else {
+            return None;
+        };
+        let its = |fact: &Fact| {
+            matches!(fact.kind, FactKind::Alias | FactKind::Value)
+                && fact.owner.is_none()
+                && is_the_module_file(self.facts.path(fact.file), &is)
+        };
+        let named = name.and_then(|name| self.nearest(name, file, Some(module), its));
+        let fact = named.or_else(|| {
+            self.default_of(Some(module), file, |fact| {
+                matches!(fact.kind, FactKind::Alias | FactKind::Value)
+            })
+        })?;
+        let there = self.facts.path(fact.file);
+        if name.is_some_and(|name| self.table.defines(name, there)) {
+            return None;
+        }
+        let real = fact.names()?;
+        self.has_definitions(real).then_some((real, there))
+    }
+
     /// The stored path of the file `id`.
     pub(super) fn path(&self, id: FileId) -> &'a Path {
         self.facts.path(id)
@@ -880,6 +965,18 @@ impl<'a> Types<'a> {
     fn want_imports_of(&self, file: FileId) {
         self.wanted_imports.borrow_mut().insert(file);
         self.unfinished.set(self.unfinished.get() + 1);
+    }
+
+    /// Whether the definitions of `name` were read, which are asked for if not.
+    fn has_definitions(&self, name: &str) -> bool {
+        let has = self.table.has_whole(name);
+        if !has {
+            self.wanted_definitions
+                .borrow_mut()
+                .insert(name.to_string());
+            self.unfinished.set(self.unfinished.get() + 1);
+        }
+        has
     }
 
     /// Note that the project's places were asked for and not read yet.
@@ -1384,11 +1481,7 @@ impl<'a> Types<'a> {
             matches!(fact.kind, FactKind::Type | FactKind::Alias)
                 && self.sees(fact, file, owner, module)
         };
-        self.nearest(wanted, file, module, is_type)
-            .or_else(|| {
-                let module = self.gives_default(module, file)?;
-                self.nearest(DEFAULT, file, Some(module), is_type)
-            })
+        self.nearest_or_default(wanted, file, module, is_type)
             .map(|fact| (fact, wanted))
             .ok_or(if module.is_some() {
                 Missing::Lost
@@ -1435,12 +1528,51 @@ impl<'a> Types<'a> {
             .max_by_key(|fact| shared_parts(self.facts.path(file), self.facts.path(fact.file)))
     }
 
-    /// The module `module` that `file` imports a name from, when what that is
-    /// may be what the module gives without a name (JavaScript's `export
-    /// default`), whatever the import calls it.
-    fn gives_default<'m>(&self, module: Option<&'m str>, file: FileId) -> Option<&'m str> {
-        module.filter(|module| {
-            language_family(self.language(file)) == "javascript" && module.starts_with('.')
+    /// [`Self::nearest`], or what a JavaScript `module` gives without a name
+    /// ([`Self::default_of`]) when its own file says nothing of `name`, before
+    /// what any other file does.
+    fn nearest_or_default(
+        &self,
+        name: &str,
+        file: FileId,
+        module: Option<&str>,
+        fits: impl Fn(&Fact) -> bool,
+    ) -> Option<&'a Fact> {
+        let found = self.nearest(name, file, module, &fits);
+        let is_its = |fact: &Fact| {
+            module.is_none_or(
+                |module| match ModuleFiles::of(module, self.facts.path(file)) {
+                    ModuleFiles::File(is) => is_the_module_file(self.facts.path(fact.file), &is),
+                    _ => true,
+                },
+            )
+        };
+        if found.is_some_and(is_its) {
+            return found;
+        }
+        self.default_of(module, file, fits).or(found)
+    }
+
+    /// What the JavaScript module `module`, which `file` imports a name from,
+    /// gives without a name (`export default`, `module.exports =`) and `fits`,
+    /// whatever the import calls it. That is said in the module's own file, or
+    /// in the file of a folder that is called like it (`Button/Button.js`), whose
+    /// `index` passes it on.
+    fn default_of(
+        &self,
+        module: Option<&str>,
+        file: FileId,
+        fits: impl Fn(&Fact) -> bool,
+    ) -> Option<&'a Fact> {
+        let module = module.filter(|_| language_family(self.language(file)) == "javascript")?;
+        let ModuleFiles::File(is) = ModuleFiles::of(module, self.facts.path(file)) else {
+            return None;
+        };
+        self.nearest(DEFAULT, file, Some(module), |fact| {
+            let of = self.facts.path(fact.file);
+            let is_its = is_the_module_file(of, &is)
+                || (of.parent() == Some(&is) && of.file_stem() == is.file_name());
+            is_its && fits(fact)
         })
     }
 
@@ -1576,8 +1708,11 @@ impl<'a> Types<'a> {
                 _ => path.clone(),
             };
             let holding = self.holding(module, file);
+            // `const Cart = require('./cart')` declares a `Cart` here too.
+            let is_here = |fact: &Fact| family == "javascript" && fact.file == file;
             let held: Vec<(u8, &Fact)> = candidates
                 .into_iter()
+                .filter(|fact| !is_here(fact))
                 .filter_map(|fact| Some((holding.of(self.facts.path(fact.file))?, fact)))
                 .collect();
             let surest = held.iter().map(|(holds, _)| *holds).min()?;
@@ -1675,12 +1810,7 @@ impl<'a> Types<'a> {
         };
         let outside = module.is_some_and(|module| self.is_outside(module, wanted, place.file));
         let found = (!outside)
-            .then(|| {
-                self.nearest(wanted, place.file, module, fits).or_else(|| {
-                    let module = self.gives_default(module, place.file)?;
-                    self.nearest(DEFAULT, place.file, Some(module), fits)
-                })
-            })
+            .then(|| self.nearest_or_default(wanted, place.file, module, fits))
             .flatten()
             .filter(|fact| {
                 // A variable is another file's only in its package, or through

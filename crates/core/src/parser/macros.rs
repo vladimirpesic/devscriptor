@@ -65,7 +65,7 @@ pub(super) fn blanked(content: &str) -> Option<Blanked<'_>> {
         } else {
             at + 1
         };
-        if stands_apart(&tokens, previous, at, end, &types)
+        if stands_apart(&tokens, previous, at, end, &types, block)
             || (block == Block::Declarations && is_statement(&tokens, previous, at, end))
         {
             let last = &tokens[end - 1];
@@ -115,8 +115,13 @@ fn block_of(header: &[&str]) -> Block {
     let declares = header
         .iter()
         .any(|token| matches!(*token, "class" | "struct" | "union" | "namespace" | "\"C\""));
-    // `struct Cart open(int id) {` is a function.
-    if declares && !header.iter().any(|token| matches!(*token, "(" | "=")) {
+    // `struct Cart open(int id) {` is a function, and an `enum class` holds
+    // names.
+    if declares
+        && !header
+            .iter()
+            .any(|token| matches!(*token, "(" | "=" | "enum"))
+    {
         Block::Declarations
     } else {
         Block::Code
@@ -198,13 +203,15 @@ fn declared_types<'a>(tokens: &[Token<'a>]) -> HashSet<&'a str> {
 }
 
 /// Whether the macro at `at..end` (or, in the kernel's way, the lower-case
-/// `__init`) is no part of the declaration around it, after `previous`.
+/// `__init`) is no part of the declaration around it, after `previous`, in a
+/// `block`.
 fn stands_apart(
     tokens: &[Token],
     previous: Option<usize>,
     at: usize,
     end: usize,
     types: &HashSet<&str>,
+    block: Block,
 ) -> bool {
     let before = previous.map_or("", |previous| tokens[previous].text);
     let after = text(tokens, end);
@@ -252,7 +259,9 @@ fn stands_apart(
                 | "<<"
         )
     {
-        return has_arguments || after != "}";
+        // The last of an enum's names is one of it; `UV_PRIVATE_FIELDS`, last in
+        // a struct, stands for more of its members.
+        return has_arguments || after != "}" || before == ";" || block == Block::Declarations;
     }
     !matches!(before, "." | "->" | "::") && declares(tokens, end, types)
 }
@@ -506,6 +515,10 @@ mod tests {
             ),
             ("int read(char __user *buf);", "int read(char *buf);"),
             ("BOOL CALLBACK Proc(int a) {}", "CALLBACK Proc(int a) {}"),
+            (
+                "struct req {\n  REQ_FIELDS\n  int a;\n  PRIVATE_FIELDS\n};\nstruct b {\n  REQ_FIELDS\n};",
+                "struct req { int a; }; struct b { };",
+            ),
         ] {
             assert_eq!(left(source), expected, "{source}");
         }
@@ -522,6 +535,7 @@ mod tests {
     fn a_macro_that_is_a_type_a_value_or_a_call_stays() {
         for source in [
             "DWORD count = 0;",
+            "enum class Color {\n  RED\n};",
             "HANDLE open(DWORD mode);",
             "HANDLE Store::open(int mode) { return 0; }",
             "FILE *file;",

@@ -377,6 +377,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::parser::symbol_table::Reach;
 
     /// A function of `language` declared with the `parameters`, on `line`.
     fn function(language: &str, parameters: &str, line: u32) -> SymbolEntry {
@@ -391,7 +392,7 @@ mod tests {
             owner: Some("Till".to_string()),
             arity: None,
             parameters: Some(parameters.to_string()),
-            is_explicit: false,
+            reach: Reach::Any,
         }
     }
 

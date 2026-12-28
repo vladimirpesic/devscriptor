@@ -82,7 +82,7 @@
 355-360: class SealedClass
 357-359: function SealedClass.constructor ()
 363-372: function log (target: any, propertyKey: string, descriptor: PropertyDescriptor)
-366-371: function value (...args: any[])
+366-371: function descriptor.value (...args: any[])
 374-379: class Logger
 376-378: function Logger.logMessage (message: string) -> void
 397-416: namespace Geometry

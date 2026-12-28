@@ -145,7 +145,7 @@ there fails the test, and so does a listed one that is no more.
 language's own compiler or type checker stands behind. It reports the share of linked
 calls that are right (of those to one definition, and of those marked ambiguous) and the
 share of the project's calls that are linked, and the same two shares of the types that
-definitions use, extend and implement. `scripts/measure-projects.sh` runs it on nine
+definitions use, extend and implement. `scripts/measure-projects.sh` runs it on eleven
 projects at pinned commits, with pinned indexers, and fails where a share is below the
 minimum it sets for that project:
 
@@ -159,7 +159,7 @@ A minimum is a floor, a little below what the project measures: raise it when a 
 makes a language better, so that the next one cannot lose it again.
 
 Neither check covers everything. The programs have the constructs someone thought of,
-and the projects are of nine languages, one each. Where a type cannot be read from the
+and the projects are of eleven languages, one each. Where a type cannot be read from the
 source (an untyped parameter, a value from a library that is not indexed), links are made
 by name and marked ambiguous, and the ambiguous share is much lower than the certain one
 ([A receiver's type is read, not inferred](decisions.md#a-receivers-type-is-read-not-inferred)).

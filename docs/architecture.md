@@ -353,7 +353,10 @@ by step.
   on, as written (its qualifier), narrows the steps (`CallScope`):
   - **an imported name** (`json.dumps(…)`, `fmt.Println(…)`): only the module's
     definitions, else none. Only an import that binds a name takes a call:
-    `#include "cart.h"` and Ruby's `require "cart"` bind none.
+    `#include "cart.h"` and Ruby's `require "cart"` bind none. The import's name is the
+    module's for it: JavaScript's `export { load as get }`, `export default Cart` and
+    `module.exports = Cart` are followed to `load` and `Cart`, whatever the import calls
+    them. A name that is imported from outside the project is none of the project's.
   - **a path** (`Order::new()`, `std::abs(x)`): only a member of the type it names,
     or a function of the module it names.
   - **a value** (`cart.total()`): first the members of the type it is named after,
@@ -371,6 +374,15 @@ by step.
     member name another so (Java, C#, VB.NET, Kotlin, Scala, Swift, Dart, C++, CUDA,
     Ruby, Solidity): first the caller's own type's members, then what is of no type.
   - **a Rust macro's `!`**: only a macro.
+
+  Where a definition can be seen from (`symbol_table::Reach`) narrows them too. A C
+  function declared `static` and a macro in a file that is no header are their file's
+  alone. A function written in another is seen from its own file, and elsewhere only as a
+  member of what that one gives. An explicit interface member (C#'s
+  `void ICollection.Clear()`) and what a macro defines under another name
+  (`TEST_IMPL(open) { … }`) are called by no name, nor is `#define unlink _unlink`. A call of a function of C's library
+  (`read`, `close`) is the project's own only in the file that defines it or where its
+  header is included.
 - **Per-file pass** (Phase 2, `relationship_extraction`): a name resolves to the
   definitions of that name in the same file. Its edges are stored only when
   references do not resolve across files (cross-file analysis off).
@@ -446,7 +458,10 @@ for it.
 
 **In the file**: `type_facts` holds what its names give wherever they are used — each
 type with the names of its parameters, its supertypes, its fields and methods with the
-chain they give, functions, file-level variables, aliases, extensions.
+chain they give, functions, file-level variables, aliases, extensions. In JavaScript what
+functions are put in is a type with them for its members, as a class is: the object
+of `const rates = { first() {} }` and of `res.send = function () {}`, the constructor
+`View` of `View.prototype.lookup = function () {}`.
 
 **In Phase 3** (`graph::typing`): the chain is followed from file to file, by the
 facts of the names it goes through. A name is what the caller's file, its imports or

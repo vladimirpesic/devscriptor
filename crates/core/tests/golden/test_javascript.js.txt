@@ -21,8 +21,8 @@
 95-97: function Employee.getDetails ()
 99-101: function Employee.getAnnualSalary ()
 105-113: constant Logger
-106-108: function log (message)
-110-112: function error (message)
+106-108: function Logger.log (message)
+110-112: function Logger.error (message)
 115-124: class LoggerPerson inherits Person
 116-118: function LoggerPerson.constructor (name, age, email)
 120-123: function LoggerPerson.greet ()

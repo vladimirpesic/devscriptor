@@ -90,5 +90,5 @@ jobs:
       # Every project of the script whose toolchain the runner has: all but the
       # Dart one. Each fails below the share it has to keep.
       - name: Compare with the compilers' indexes
-        run: scripts/measure-projects.sh "$RUNNER_TEMP/accuracy" gin flask hono ripgrep json fmt jekyll gson
+        run: scripts/measure-projects.sh "$RUNNER_TEMP/accuracy" gin flask hono ripgrep json fmt jekyll gson libuv express
         timeout-minutes: 45

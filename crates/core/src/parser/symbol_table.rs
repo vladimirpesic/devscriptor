@@ -9,13 +9,13 @@
 use crate::database::embeddings::split_identifier_tokens;
 use crate::entities::{Entity, EntityId, is_type_definition};
 use crate::parser::arity::Arity;
-use crate::parser::cross_file::{ExternalSymbol, SymbolResolution};
+use crate::parser::cross_file::{ExternalSymbol, SymbolResolution, is_global};
 use crate::parser::import_extraction::{ImportInfo, go_package_name};
 use crate::parser::overloads::has_overloads;
 use crate::parser::standard_methods::is_standard_method;
 use crate::parser::typing::Chain;
 use crate::utils::paths::shared_parts;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How many of several equally good definitions of a name a reference is
@@ -51,15 +51,113 @@ pub struct SymbolEntry {
     /// The parameters a function declares, as written, where its language
     /// tells functions of one name apart by them.
     pub parameters: Option<String>,
-    /// Whether it is a member only of the interface it names, not of the type
-    /// it is written in: C#'s `void ICollection.Clear()`.
-    pub is_explicit: bool,
+    /// From where its name is that of it.
+    pub reach: Reach,
 }
 
-/// Whether a function of `language` that names the interface it `implements` a
-/// member of is that interface's alone: VB.NET's has a name of its own.
-pub(crate) fn is_explicit(implements: Option<&str>, language: &str) -> bool {
-    implements.is_some() && matches!(language, "c_sharp" | "fsharp")
+/// From where the name of a definition is that of it, as far as what is written
+/// at the definition tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    /// From wherever its language lets code see it.
+    #[default]
+    Any,
+    /// From its own file: a C function declared `static`, and a macro, in a
+    /// file that is no header.
+    File,
+    /// From its own file, being written in a function; from another only as a
+    /// member of what that function gives: `createApp().listen()`.
+    Function,
+    /// From nowhere, so that no call is of it: a member only of the interface
+    /// it names (C#'s `void ICollection.Clear()`), what a macro defines under
+    /// another name (C's `TEST_IMPL(dlerror) { … }`), and a macro that gives a
+    /// function of C's library the name another system has for it (`#define
+    /// unlink _unlink`).
+    Nowhere,
+}
+
+/// What of a definition's text decides its [`Reach`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Written<'a> {
+    pub(crate) modifiers: Option<&'a str>,
+    pub(crate) parameters: Option<&'a str>,
+    pub(crate) return_type: Option<&'a str>,
+    /// The interface it names as the one it implements a member of.
+    pub(crate) implements: Option<&'a str>,
+    /// The type it is a member of.
+    pub(crate) owner: Option<&'a str>,
+    /// The function it is written in.
+    pub(crate) function: Option<&'a str>,
+    /// A macro's, as written.
+    pub(crate) definition: Option<&'a str>,
+}
+
+impl Reach {
+    /// That of the definition `name` of `kind` in `file`, which is in
+    /// `language`.
+    pub(crate) fn of(
+        kind: &str,
+        name: &str,
+        language: &str,
+        file: &Path,
+        written: Written<'_>,
+    ) -> Self {
+        let is_function = kind == "function";
+        match language {
+            // VB.NET's has a name of its own.
+            "c_sharp" | "fsharp" if is_function && written.implements.is_some() => Self::Nowhere,
+            "c" | "cpp" | "cuda" | "objective_c" => {
+                let is_macros = |name: &str| {
+                    name.contains(|c: char| c.is_ascii_uppercase())
+                        && !name.contains(|c: char| c.is_ascii_lowercase())
+                };
+                let is_static = || {
+                    written
+                        .modifiers
+                        .is_some_and(|text| text.split([',', ' ']).any(|word| word == "static"))
+                };
+                // `#define unlink _unlink`, where another system calls it so.
+                let renames = is_global(name, "c")
+                    && written.definition.is_some_and(|text| {
+                        text.split_once(name).is_some_and(|(_, to)| {
+                            let to = to.split("//").next().unwrap_or(to);
+                            let to = to.split("/*").next().unwrap_or(to).trim();
+                            to.starts_with('_') && to.trim_start_matches('_') == name
+                        })
+                    });
+                let is_made = is_function
+                    && written.parameters.is_none()
+                    && written.return_type.is_some_and(is_macros);
+                if renames || is_made {
+                    Self::Nowhere
+                } else if (kind == "macro" || is_function && written.owner.is_none() && is_static())
+                    && is_c_source(file)
+                {
+                    Self::File
+                } else {
+                    Self::Any
+                }
+            }
+            // A function that these define in another is there for all once
+            // that one was called.
+            "php" | "ruby" | "bash" => Self::Any,
+            _ if is_function && written.function.is_some() => Self::Function,
+            _ => Self::Any,
+        }
+    }
+}
+
+/// Whether `file` is one that a C compiler is given, which others do not
+/// include.
+fn is_c_source(file: &Path) -> bool {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "c" | "cc" | "cpp" | "cxx" | "c++" | "cu" | "m" | "mm"
+            )
+        })
 }
 
 /// Leaves of equally good definitions those that take what a call gives; when
@@ -120,10 +218,28 @@ impl SymbolEntry {
                 }
                 _ => None,
             },
-            is_explicit: match entity {
-                Entity::Function(f) => is_explicit(f.implements.as_deref(), &f.language),
-                _ => false,
-            },
+            reach: Reach::of(
+                entity.entity_type(),
+                entity.name(),
+                entity.language(),
+                Path::new(entity.file_path()),
+                match entity {
+                    Entity::Function(f) => Written {
+                        modifiers: f.modifiers.as_deref(),
+                        parameters: f.parameters.as_deref(),
+                        return_type: f.return_type.as_deref(),
+                        implements: f.implements.as_deref(),
+                        owner: f.parent_class.as_deref(),
+                        function: f.parent_function.as_deref(),
+                        definition: None,
+                    },
+                    Entity::Macro(m) => Written {
+                        definition: Some(&m.body),
+                        ..Written::default()
+                    },
+                    _ => Written::default(),
+                },
+            ),
             parameters: match entity {
                 Entity::Function(f) if has_overloads(&f.language) => {
                     Some(f.parameters.clone().unwrap_or_else(|| "()".to_string()))
@@ -574,6 +690,8 @@ pub struct SymbolTable {
     by_file: HashMap<PathBuf, Vec<usize>>,
     /// EntityId → index into `entries` (for fast ID-based lookup).
     by_id: HashMap<EntityId, usize>,
+    /// The names all of whose definitions were added.
+    whole: HashSet<String>,
     /// Import mappings per file.
     imports: HashMap<PathBuf, Vec<ImportInfo>>,
     /// External symbols (standard library, built-ins).
@@ -614,6 +732,19 @@ impl SymbolTable {
             .push(idx);
         self.by_id.insert(entry.id, idx);
         self.entries.push(entry);
+    }
+
+    /// Add `entries`, all the definitions of `names`.
+    pub(crate) fn add_whole(&mut self, names: Vec<String>, entries: Vec<SymbolEntry>) {
+        for entry in entries {
+            self.add_entry(entry);
+        }
+        self.whole.extend(names);
+    }
+
+    /// Whether every definition of `name` was added.
+    pub(crate) fn has_whole(&self, name: &str) -> bool {
+        self.whole.contains(name)
     }
 
     /// Add import information for a file.
@@ -686,11 +817,15 @@ impl SymbolTable {
         cap: usize,
     ) -> (Vec<&'a SymbolEntry>, usize) {
         let dir = current_file.parent().unwrap_or(current_file);
+        // What is written in a function of another file goes by no name here.
+        let is_hidden =
+            |entry: &SymbolEntry| entry.reach == Reach::Function && entry.file_path != current_file;
         let rank = |entry: &SymbolEntry| {
             (
                 // A member of the type a qualified call names first.
                 match (scope, entry.owner.as_deref()) {
                     (CallScope::Own(_), None) => 1,
+                    _ if is_hidden(entry) => u8::MAX,
                     (_, owner) => scope.owner_rank(owner).unwrap_or(u8::MAX),
                 },
                 matches!(reference, Reference::Type) && !is_type_definition(&entry.entity_type),
@@ -701,6 +836,14 @@ impl SymbolTable {
         let entries = indices
             .iter()
             .filter_map(|&idx| self.entries.get(idx))
+            .filter(|entry| {
+                entry.file_path == current_file
+                    || match entry.reach {
+                        Reach::File => self.includes(current_file, &entry.file_path),
+                        Reach::Function => matches!(scope, CallScope::Receiver { .. }),
+                        Reach::Any | Reach::Nowhere => true,
+                    }
+            })
             .filter(|entry| match reference {
                 Reference::Value => is_value_definition(&entry.entity_type, &entry.language),
                 // F#'s `Cart()` makes a `Cart` of the module `Cart`.
@@ -711,7 +854,7 @@ impl SymbolTable {
                 }
                 // Java and PHP call no value; a member read is given nothing.
                 Reference::Call(given) | Reference::Member(given) | Reference::Free(given)
-                    if entry.is_explicit
+                    if entry.reach == Reach::Nowhere
                         || given.count.is_some()
                             && entry.entity_type == "constant"
                             && matches!(entry.language.as_str(), "java" | "php") =>
@@ -1079,6 +1222,28 @@ impl SymbolTable {
         ))
     }
 
+    /// Whether `file`, in C or a language like it, includes `other`, by its name.
+    fn includes(&self, file: &Path, other: &Path) -> bool {
+        self.imports_of(file)
+            .iter()
+            .any(|import| Path::new(&import.source_module).file_name() == other.file_name())
+    }
+
+    /// Whether `file`, in C or a language like it, includes the header of a file
+    /// that defines `name`, or that file: `poller.h` of `poller.c`.
+    pub(crate) fn includes_header_of(&self, file: &Path, name: &str) -> bool {
+        self.by_name.get(name).is_some_and(|indices| {
+            indices
+                .iter()
+                .filter_map(|&idx| self.entries.get(idx))
+                .any(|entry| {
+                    self.imports_of(file).iter().any(|import| {
+                        Path::new(&import.source_module).file_stem() == entry.file_path.file_stem()
+                    })
+                })
+        })
+    }
+
     /// Whether `file` defines anything called `name`, as far as read.
     pub(crate) fn defines(&self, name: &str, file: &Path) -> bool {
         self.by_name.get(name).is_some_and(|indices| {
@@ -1086,6 +1251,20 @@ impl SymbolTable {
                 .iter()
                 .filter_map(|&idx| self.entries.get(idx))
                 .any(|entry| entry.file_path == file)
+        })
+    }
+
+    /// Whether `file`, in `language`, defines what a bare `name` in it may be of:
+    /// a member only where the code of a type names its members so.
+    pub(crate) fn sees(&self, name: &str, file: &Path, language: &str) -> bool {
+        self.by_name.get(name).is_some_and(|indices| {
+            indices
+                .iter()
+                .filter_map(|&idx| self.entries.get(idx))
+                .any(|entry| {
+                    entry.file_path == file
+                        && (entry.owner.is_none() || calls_own_members(language))
+                })
         })
     }
 
@@ -1181,8 +1360,14 @@ impl SymbolTable {
     }
 
     /// The definitions of `name` in `file` that are members of no type, at most
-    /// `fanout`.
-    pub(crate) fn resolve_free(&self, name: &str, file: &Path, fanout: usize) -> SymbolResolution {
+    /// `fanout`: only values if `is_value`.
+    pub(crate) fn resolve_free(
+        &self,
+        name: &str,
+        file: &Path,
+        is_value: bool,
+        fanout: usize,
+    ) -> SymbolResolution {
         let free: Vec<usize> = self
             .by_name
             .get(name)
@@ -1201,7 +1386,11 @@ impl SymbolTable {
             &free,
             file,
             None,
-            Reference::Type,
+            if is_value {
+                Reference::Value
+            } else {
+                Reference::Type
+            },
             CallScope::Any,
             fanout.max(1),
         ))
@@ -1956,7 +2145,7 @@ fn module_stem(module: &str) -> &str {
 /// Whether `candidate` is the file `module` names: the same path, or the same
 /// without the extension the import left off, or the `index` or `__init__` of
 /// the directory it names.
-fn is_the_module_file(candidate: &Path, module: &Path) -> bool {
+pub(crate) fn is_the_module_file(candidate: &Path, module: &Path) -> bool {
     let Some(stem) = candidate.file_stem() else {
         return false;
     };

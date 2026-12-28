@@ -543,8 +543,9 @@ pub(super) fn extract_dart_name(node: Node, content: &str) -> Option<String> {
 /// interface, trait or enum around it, past the body that holds its members
 /// (`class_body`, `declaration_list`, …); the type a Rust `impl` is for; a Go
 /// method's receiver type; the class a C++ method defined outside it names
-/// (`Cart::total`). A function inside another function, or at the top of a
-/// module, is a member of no type.
+/// (`Cart::total`); the object or the constructor that a JavaScript function is
+/// put in ([`js_object_name`]). A function inside another function, or at the top
+/// of a module, is a member of no type.
 pub(super) fn member_owner_name(
     node: Node,
     content: &str,
@@ -569,6 +570,7 @@ pub(super) fn member_owner_name(
             return Some(base_type_name(ty, content)).filter(|name| !name.is_empty());
         }
         "cpp" | "cuda" => qualified_definition_scope(node, content),
+        "javascript" | "typescript" | "tsx" => js_object_name(node, content),
         // `fun Cart.total()` is called as the `Cart`'s own.
         "kotlin" if node.kind() == "function_declaration" => {
             let name = node.child_by_field_name("name");
@@ -604,6 +606,87 @@ pub(super) fn member_owner_name(
         ancestor = candidate.parent();
     }
     None
+}
+
+/// The name of what a JavaScript function `node` is put in: `View` for
+/// `View.prototype.lookup = function () {}`, `View.create = …` and a
+/// `this.lookup = …` in the constructor `View`; `res` for `res.send = …` and `const
+/// res = { send() {} }`. None for what a module exports (`exports.send = …`,
+/// `module.exports = { send() {} }`), which is named through the module, and for an
+/// object that has no name.
+pub(crate) fn js_object_name(node: Node, content: &str) -> Option<String> {
+    let text = |part: Node| node_text(part, content).to_string();
+    // What the expression `left` names, as the one that members are put in.
+    let object = |left: Node| -> Option<String> {
+        match left.kind() {
+            "identifier" => Some(text(left)).filter(|name| name != "exports"),
+            "member_expression" => {
+                let property = left.child_by_field_name("property").map(text)?;
+                match property.as_str() {
+                    "exports" => None,
+                    "prototype" => {
+                        let of = left.child_by_field_name("object")?;
+                        (of.kind() == "identifier").then(|| text(of))
+                    }
+                    _ => Some(property),
+                }
+            }
+            "this" => {
+                let mut around = node.parent();
+                while let Some(candidate) = around {
+                    if matches!(
+                        candidate.kind(),
+                        "function_declaration" | "function_expression"
+                    ) {
+                        return candidate
+                            .child_by_field_name("name")
+                            .map(text)
+                            .filter(|name| name.starts_with(char::is_uppercase));
+                    }
+                    around = candidate.parent();
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+    let parent = node.parent()?;
+    let literal = match (node.kind(), parent.kind()) {
+        (_, "assignment_expression") if is_js_function_expression(node.kind()) => {
+            let left = parent.child_by_field_name("left")?;
+            return object(left.child_by_field_name("object")?);
+        }
+        ("method_definition", "object") => parent,
+        (_, "pair") if is_js_function_expression(node.kind()) => parent.parent()?,
+        _ => return None,
+    };
+    // `{ … } as const`, `Object.freeze({ … })`.
+    let mut value = literal;
+    let mut around = value.parent()?;
+    while matches!(
+        around.kind(),
+        "as_expression" | "satisfies_expression" | "parenthesized_expression"
+    ) || around.kind() == "arguments"
+        && around
+            .parent()
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|called| node_text(called, content) == "Object.freeze")
+    {
+        value = if around.kind() == "arguments" {
+            around.parent()?
+        } else {
+            around
+        };
+        around = value.parent()?;
+    }
+    match around.kind() {
+        "variable_declarator" => around
+            .child_by_field_name("name")
+            .filter(|name| name.kind() == "identifier")
+            .map(text),
+        "assignment_expression" => object(around.child_by_field_name("left")?),
+        _ => None,
+    }
 }
 
 /// Whether `node` declares a type, or a Ruby module, whose members the
