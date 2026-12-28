@@ -25,7 +25,7 @@ pub struct ExternalSymbol {
 }
 
 /// Result of symbol resolution
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SymbolResolution {
     /// Resolved to an entity
     Entity(EntityId),

@@ -40,11 +40,13 @@ pub mod import_extraction;
 pub mod language_config;
 pub mod language_loader;
 mod macros;
+pub(crate) mod overloads;
 pub mod prose;
 pub mod python_comments;
 pub mod relationship_extraction;
 pub mod standard_methods;
 pub mod symbol_table;
+mod typescript_members;
 pub mod typing;
 pub mod validation;
 mod vb_source;
@@ -558,7 +560,16 @@ impl TreeSitterParser {
                     "vb_net" => vb_source::blanked(content),
                     _ => None,
                 };
-                let tree = parse(without.as_deref().unwrap_or(content))?;
+                let mut tree = parse(without.as_deref().unwrap_or(content))?;
+                if matches!(language, "typescript" | "tsx")
+                    && tree.root_node().has_error()
+                    && let Some(ended) = typescript_members::ended(content)
+                {
+                    let read = parse(&ended)?;
+                    if unread_bytes(read.root_node()) < unread_bytes(tree.root_node()) {
+                        tree = read;
+                    }
+                }
                 (tree, Vec::new())
             }
             Some(without) => {
@@ -571,6 +582,14 @@ impl TreeSitterParser {
                 }
             }
         };
+
+        if tree.root_node().has_error() {
+            debug!(
+                "Read {} with {} bytes not understood",
+                path.display(),
+                unread_bytes(tree.root_node())
+            );
+        }
 
         // Extract entities
         let mut entities = entity_extraction::extract_entities(
@@ -686,10 +705,8 @@ impl TreeSitterParser {
         }
 
         refs.extend(macro_calls(&entities, &macros_called));
-        // The types each entity's signature names are references too; and a
-        // reference made by an entity cleaning or validation dropped has no
+        // A reference made by an entity cleaning or validation dropped has no
         // source to resolve from.
-        refs.extend(entities.iter().flat_map(symbol_table::type_refs));
         let kept: std::collections::HashSet<crate::entities::EntityId> =
             entities.iter().map(Entity::id).collect();
         refs.retain(|reference| kept.contains(&reference.source_id));
@@ -947,6 +964,7 @@ fn macro_calls(entities: &[Entity], called: &[(&str, u32)]) -> Vec<crate::entiti
         target_name: name.to_string(),
         receiver: None,
         arguments: None,
+        given: None,
         qualifier: None,
         line,
     };

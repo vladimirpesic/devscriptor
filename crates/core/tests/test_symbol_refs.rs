@@ -66,7 +66,8 @@ fn rust_references() {
     assert_eq!(
         found,
         expected(&[
-            ("struct Wallet", "implements", "Pay", None),
+            // On line 7 of the file.
+            ("struct Wallet", "implements", "Pay", Some("at 7")),
             // The type of its field `balance`.
             ("struct Wallet", "uses", "Money", None),
             // Resolved in the file, and not.
@@ -162,10 +163,10 @@ fn python_references() {
         found,
         expected(&[
             // The module imports these names.
-            ("module report", "uses", "geometry", None),
-            ("module report", "uses", "Shape", None),
-            ("module report", "uses", "scale", None),
-            ("module report", "uses", "math", None),
+            ("module report", "uses", "geometry", Some("module geometry")),
+            ("module report", "uses", "Shape", Some("from geometry")),
+            ("module report", "uses", "scale", Some("from geometry")),
+            ("module report", "uses", "math", Some("module math")),
             ("class Square", "inherits", "Shape", None),
             ("function area", "calls", "scale", None),
             ("function area", "calls", "sqrt", Some("math")),
@@ -194,17 +195,18 @@ fn typescript_references() {
         found,
         expected(&[
             ("class Circle", "inherits", "Base", None),
-            ("class Circle", "implements", "Shape", None),
+            ("class Circle", "implements", "Shape", Some("at 3")),
             ("function area", "calls", "square", None),
             // A constant and a field it reads.
             ("function area", "references", "PI", Some("Math")),
+            ("function area", "uses", "Math", None),
             ("function area", "references", "r", Some("this")),
             ("function total", "calls", "format", None),
             ("function total", "calls", "map", Some("items")),
             // From the arrow function, which is not an entity of its own.
             ("function total", "calls", "area", Some("c")),
             ("function total", "uses", "Report", None),
-            ("function total", "uses", "Circle", None),
+            ("function total", "uses", "Circle", Some("at 7")),
         ])
     );
 }
@@ -231,6 +233,9 @@ fn java_references() {
             ("function run", "calls", "println", Some("System.out")),
             // The field the call is made on.
             ("function run", "references", "out", Some("System")),
+            // The types its code names.
+            ("function run", "uses", "Calc", None),
+            ("function run", "uses", "System", None),
         ])
     );
 }
@@ -247,6 +252,7 @@ fn go_references() {
     assert_eq!(
         found,
         expected(&[
+            ("function Total", "uses", "Cart", Some("at 5")),
             ("function Total", "calls", "sumItems", Some("c")),
             ("function Total", "calls", "Println", Some("fmt")),
             ("function Total", "calls", "Convert", None),
@@ -289,7 +295,8 @@ async fn every_forward_edge_of_a_scan_has_its_reference() {
                               AND (x.target_name = t.name \
                                    OR (t.language = 'dart' AND t.name LIKE '%.' || x.target_name)) \
                               AND (x.kind = r.relationship_type \
-                                   OR (r.relationship_type = 'implements' AND x.kind = 'inherits'))) \
+                                   OR (r.relationship_type = 'implements' AND x.kind = 'inherits') \
+                                   OR (r.relationship_type = 'uses' AND x.kind = 'references'))) \
              FROM relationships r \
              JOIN entities s ON s.id = r.source_id \
              JOIN entities t ON t.id = r.target_id",
@@ -1324,7 +1331,7 @@ fn the_names_code_uses_as_values_are_recorded_in_every_grammar() {
             "<?php\nconst MAX = 3;\n\nfunction f($o) {\n    $x = Limits::MAX + MAX;\n    g($x);\n    return $o->size;\n}\n",
             &[
                 ("MAX", Some("Limits::")),
-                ("MAX", None),
+                ("MAX", Some("under \\")),
                 ("size", Some("$o")),
             ],
             &["o", "x", "g"],
@@ -2060,4 +2067,99 @@ async fn a_call_on_a_value_is_no_call_of_a_free_function() {
     ])
     .await;
     assert_eq!(calls, called(&[("pack", "weigh", "a.kt")]));
+}
+
+/// PHP tells every name in full, whatever the file calls it: what a `use`
+/// takes from another namespace, a path, and what is of its own.
+#[test]
+fn a_php_name_is_recorded_with_its_namespace() {
+    let found = refs(
+        "php",
+        "src/till.php",
+        "<?php\nnamespace Shop;\n\nuse Stock\\Slip as Paper;\nuse function Stock\\weigh;\n\n\
+         class Till extends Desk implements \\Countable {\n    \
+         function take(Paper $paper, Row $row): void {\n        \
+         weigh($paper);\n        strlen('a');\n        \\pack($row);\n        \
+         $made = new self();\n        $made->close(Paper::MAX, LIMIT);\n        \
+         $row->size();\n    }\n}\n",
+    );
+    assert_eq!(
+        found,
+        expected(&[
+            ("class Till", "inherits", "Desk", Some("\\Shop")),
+            ("class Till", "implements", "Countable", Some("\\")),
+            ("function take", "uses", "Slip", Some("\\Stock")),
+            ("function take", "uses", "Row", Some("\\Shop")),
+            ("function take", "calls", "weigh", Some("under \\Stock")),
+            ("function take", "calls", "strlen", Some("under \\Shop")),
+            ("function take", "calls", "pack", Some("under \\")),
+            ("function take", "calls", "Till", Some("under \\Shop")),
+            ("function take", "calls", "close", Some("$made")),
+            ("function take", "references", "MAX", Some("Paper::")),
+            ("function take", "references", "LIMIT", Some("under \\Shop")),
+            ("function take", "calls", "size", Some("$row")),
+        ])
+    );
+}
+
+/// What is made through a path keeps it: `new Slip.Row()` makes no other
+/// `Row`.
+#[test]
+fn what_is_made_keeps_its_path() {
+    for (language, file, source, path) in [
+        (
+            "java",
+            "A.java",
+            "class A {\n    void f() {\n        new Slip.Row<String>(1);\n    }\n}\n",
+            "Slip",
+        ),
+        (
+            "c_sharp",
+            "A.cs",
+            "class A {\n    void F() {\n        new Stock.Slip.Row();\n    }\n}\n",
+            "Stock.Slip",
+        ),
+        (
+            "ruby",
+            "a.rb",
+            "class A\n  def f\n    Stock::Row.new\n  end\nend\n",
+            "Stock",
+        ),
+        (
+            "cpp",
+            "a.cpp",
+            "void f() {\n    auto row = new stock::Row(1);\n}\n",
+            "stock",
+        ),
+    ] {
+        let calls: Vec<_> = refs(language, file, source)
+            .into_iter()
+            .filter(|(_, kind, ..)| *kind == "calls")
+            .map(|(_, _, target, qualifier)| (target, qualifier))
+            .collect();
+        assert_eq!(
+            calls,
+            [("Row".to_string(), Some(format!("made {path}")))],
+            "{language}"
+        );
+    }
+}
+
+/// The types a Python annotation writes in quotes are types it names.
+#[test]
+fn a_quoted_annotation_names_types() {
+    let found = refs(
+        "python",
+        "app/cart.py",
+        "import shop\n\n\ndef take(rows: \"dict[str, shop.Row]\", cart: \"Cart | None\"):\n    pass\n",
+    );
+    for (name, path) in [("Row", Some("shop")), ("Cart", None)] {
+        let reference = (
+            "function take".to_string(),
+            "uses",
+            name.to_string(),
+            path.map(str::to_string),
+        );
+        assert!(found.contains(&reference), "{reference:?} in {found:?}");
+    }
 }

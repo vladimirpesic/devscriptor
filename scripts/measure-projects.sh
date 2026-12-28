@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measure Devscriptor's call graph on real projects against compiler-grade
+# Measure Devscriptor's links on real projects against compiler-grade
 # indexes of them (scripts/measure-accuracy.py), and fail where a share is below
 # its minimum.
 #
@@ -19,11 +19,12 @@
 #   fmt       C++          cmake, ninja, a C++ compiler
 #   jekyll    Ruby         -
 #   http      Dart         dart
+#   gson      Java         a JDK 21 (JAVA_HOME_21_X64, else JAVA_HOME)
 #
 # Linux x86_64 only: scip-clang and scip-ruby are downloaded as binaries.
 set -euo pipefail
 
-projects=(gin flask hono ripgrep json fmt jekyll http)
+projects=(gin flask hono ripgrep json fmt jekyll http gson)
 if [ $# -eq 0 ]; then
   sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"
   exit 2
@@ -86,7 +87,7 @@ gin() {
       GOBIN=$tools go install github.com/scip-code/scip-go/cmd/scip-go@v0.2.10
     (cd "$work/src/gin" && "$tools/scip-go" --output "$work/scip/gin.scip")
   fi >&2
-  measure gin gin certain_precision=0.97 recall=0.98
+  measure gin gin certain_precision=0.98 recall=0.99 type_precision=0.98 type_recall=0.97
 }
 
 flask() {
@@ -97,7 +98,7 @@ flask() {
       node "$tools/node_modules/@sourcegraph/scip-python/index.js" index . \
         --project-name flask --project-version 1 --output "$work/scip/flask.scip")
   fi >&2
-  measure flask flask certain_precision=0.96 recall=0.94
+  measure flask flask certain_precision=0.97 recall=0.95 type_precision=0.98 type_recall=0.90
 }
 
 hono() {
@@ -108,7 +109,7 @@ hono() {
       npm install --ignore-scripts --no-audit --no-fund &&
       node "$tools/node_modules/.bin/scip-typescript" index --output "$work/scip/hono.scip")
   fi >&2
-  measure hono hono certain_precision=0.97 recall=0.88
+  measure hono hono certain_precision=0.98 recall=0.89 type_precision=0.98 type_recall=0.96
 }
 
 ripgrep() {
@@ -117,7 +118,8 @@ ripgrep() {
     (cd "$work/src/ripgrep" &&
       CARGO_TARGET_DIR=$work/build-ripgrep rust-analyzer scip . --output "$work/scip/ripgrep.scip")
   fi >&2
-  measure ripgrep ripgrep certain_precision=0.97 recall=0.96
+  measure ripgrep ripgrep certain_precision=0.98 recall=0.97 \
+    type_precision=0.98 type_recall=0.95
 }
 
 json() {
@@ -131,7 +133,8 @@ json() {
       LibraryFrameworks=net8.0 "$tools/dotnet/scip-dotnet" index Newtonsoft.Json.csproj \
         --output "$work/scip/json.scip")
   fi >&2
-  measure json json/Src/Newtonsoft.Json certain_precision=0.93 recall=0.90
+  measure json json/Src/Newtonsoft.Json certain_precision=0.97 recall=0.97 \
+    type_precision=0.95 type_recall=0.98
 }
 
 fmt() {
@@ -145,7 +148,7 @@ fmt() {
       "$tools/scip-clang" --compdb-path="$work/build-fmt/compile_commands.json" \
         --index-output-path="$work/scip/fmt.scip")
   fi >&2
-  measure fmt fmt certain_precision=0.95 recall=0.93
+  measure fmt fmt certain_precision=0.96 recall=0.94 type_precision=0.95 type_recall=0.53
 }
 
 jekyll() {
@@ -157,7 +160,7 @@ jekyll() {
     (cd "$work/src/jekyll" &&
       "$tools/scip-ruby" --index-file "$work/scip/jekyll.scip" --gem-metadata jekyll@1 lib)
   fi >&2
-  measure jekyll jekyll certain_precision=0.95 recall=0.97
+  measure jekyll jekyll certain_precision=0.97 recall=0.98 type_precision=0.98 type_recall=0.96
 }
 
 http() {
@@ -169,7 +172,39 @@ http() {
       dart pub global activate scip_dart 1.8.1 &&
       dart pub global run scip_dart . -o "$work/scip/http.scip")
   fi >&2
-  measure http http/pkgs/http certain_precision=0.96 recall=0.96
+  measure http http/pkgs/http certain_precision=0.97 recall=0.97 \
+    type_precision=0.98 type_recall=0.91
+}
+
+gson() {
+  clone gson google/gson 686fad782d969d8f15c7581a5435a208b810caa7
+  if ! indexed gson; then
+    local jdk=${JAVA_HOME_21_X64:-${JAVA_HOME:?names no JDK 21}}/bin source=$work/src/gson/gson/src/main
+    local built=$work/build-gson
+    export COURSIER_CACHE=$tools/coursier-cache
+    download coursier \
+      https://github.com/coursier/coursier/releases/download/v2.1.24/coursier \
+      7aa975f12469726d6bb87852107afe0b8d6f3c82b12a49ef43cc6647c4e057ca
+    fetch() { "$jdk/java" -jar "$tools/coursier" fetch --classpath "$@"; }
+    local plugin annotations exports=()
+    plugin=$(fetch com.sourcegraph:semanticdb-javac:0.12.3)
+    annotations=$(fetch com.google.errorprone:error_prone_annotations:2.41.0)
+    # What the compiler plugin that writes the index reads of the compiler.
+    for package in api code comp file model tree util; do
+      exports+=("-J--add-exports=jdk.compiler/com.sun.tools.javac.$package=ALL-UNNAMED")
+    done
+    rm -rf "$built"
+    mkdir -p "$built"
+    find "$source/java" -name '*.java' ! -name module-info.java > "$built/sources"
+    "$jdk/javac" "${exports[@]}" -nowarn -proc:none -cp "$annotations:$plugin" -d "$built/classes" \
+      "-Xplugin:semanticdb -sourceroot:$source -targetroot:$built/semanticdb" \
+      "@$built/sources" "$source/java-templates/com/google/gson/internal/GsonBuildConfig.java"
+    "$jdk/java" -cp "$(fetch com.sourcegraph:scip-java_2.13:0.12.3)" \
+      com.sourcegraph.scip_java.ScipJava index-semanticdb --cwd "$source" \
+      --output "$work/scip/gson.scip" "$built/semanticdb"
+  fi >&2
+  measure gson gson/gson/src/main certain_precision=0.98 recall=0.96 \
+    type_precision=0.98 type_recall=0.98
 }
 
 for wanted in "$@"; do

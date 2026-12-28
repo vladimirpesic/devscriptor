@@ -77,11 +77,12 @@ impl Arity {
             let optional = has_default(parameter)
                 || (language == "ruby" && (parameter.starts_with('&') || parameter.contains(": ")))
                 || (language == "vb_net" && parameter.starts_with("Optional "))
-                // TypeScript's `total?: number`.
-                || parameter
-                    .split([':', ' '])
-                    .next()
-                    .is_some_and(|name| name.ends_with('?'));
+                // TypeScript's `total?: number`; C#'s `int? total` is given.
+                || (matches!(language, "typescript" | "tsx")
+                    && parameter
+                        .split([':', ' '])
+                        .next()
+                        .is_some_and(|name| name.ends_with('?')));
             most = most.saturating_add(1);
             least = least.saturating_add(u8::from(!optional));
         }
@@ -149,12 +150,8 @@ fn has_default(parameter: &str) -> bool {
     })
 }
 
-/// How many arguments the call `node` of `language` gives; `None` when its
-/// syntax does not tell, or one stands for several (`*args`).
-pub(crate) fn arguments_of(node: Node, content: &str, language: &str) -> Option<u8> {
-    if !counts_arguments(language) {
-        return None;
-    }
+/// The arguments of the call `node`, in its parentheses.
+fn argument_list(node: Node) -> Option<Node> {
     let is_list = |node: &Node| {
         matches!(
             node.kind(),
@@ -167,8 +164,7 @@ pub(crate) fn arguments_of(node: Node, content: &str, language: &str) -> Option<
     };
     let mut cursor = node.walk();
     let children: Vec<Node> = node.named_children(&mut cursor).collect();
-    let list = node
-        .child_by_field_name("arguments")
+    node.child_by_field_name("arguments")
         .filter(is_list)
         .or_else(|| children.iter().copied().find(is_list))
         .or_else(|| {
@@ -180,32 +176,68 @@ pub(crate) fn arguments_of(node: Node, content: &str, language: &str) -> Option<
                     .contains("suffix")
                     .then(|| child.named_children(&mut cursor).find(is_list))?
             })
-        });
+        })
+}
+
+/// The nodes of the arguments the call `node` gives in its parentheses.
+pub(crate) fn argument_nodes(node: Node) -> Vec<Node> {
+    fn children<'t>(node: Node<'t>, kind: &str) -> Vec<Node<'t>> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter(|child| child.kind() == kind)
+            .collect()
+    }
+    if let Some(list) = argument_list(node) {
+        let mut cursor = list.walk();
+        return list
+            .named_children(&mut cursor)
+            .filter(|argument| !argument.kind().contains("comment"))
+            .collect();
+    }
+    // Solidity's are the call's own children; `f({order: cart, count: 1})`
+    // names each.
+    let given = children(node, "call_argument");
+    match given.as_slice() {
+        [only] => {
+            let named = children(*only, "call_struct_argument");
+            if named.is_empty() { given } else { named }
+        }
+        _ => given,
+    }
+}
+
+/// Whether the call `node` gives a function after its parentheses: Kotlin's
+/// and Swift's `each { … }`.
+pub(crate) fn is_trailing_function(node: Node, language: &str) -> bool {
     let is_lambda = |node: &Node| {
         matches!(
             node.kind(),
             "annotated_lambda" | "lambda_literal" | "block" | "do_block"
         )
     };
-    // Kotlin's and Swift's `each { … }` gives the function as an argument.
-    let trailing = matches!(language, "kotlin" | "swift")
-        && (children.iter().any(is_lambda)
-            || children.iter().any(|child| {
-                let mut cursor = child.walk();
-                child.kind() == "call_suffix"
+    let mut cursor = node.walk();
+    matches!(language, "kotlin" | "swift")
+        && node.named_children(&mut cursor).any(|child| {
+            let mut cursor = child.walk();
+            is_lambda(&child)
+                || child.kind() == "call_suffix"
                     && child.named_children(&mut cursor).any(|c| is_lambda(&c))
-            }));
-    let list = match list {
-        Some(list) => list,
-        None => return trailing.then_some(1),
-    };
+        })
+}
+
+/// How many arguments the call `node` of `language` gives; `None` when its
+/// syntax does not tell, or one stands for several (`*args`).
+pub(crate) fn arguments_of(node: Node, content: &str, language: &str) -> Option<u8> {
+    if !counts_arguments(language) {
+        return None;
+    }
+    let trailing = is_trailing_function(node, language);
+    if argument_list(node).is_none() && language != "solidity" {
+        return trailing.then_some(1);
+    }
     let mut count = u8::from(trailing);
-    let mut cursor = list.walk();
-    for argument in list.named_children(&mut cursor) {
+    for argument in argument_nodes(node) {
         let kind = argument.kind();
-        if kind.contains("comment") {
-            continue;
-        }
         let text = content.get(argument.start_byte()..argument.end_byte())?;
         if text.starts_with(['*', '.']) || text.ends_with("...") || kind.contains("splat") {
             // `*args`, `...items`, `items...`; Rust's `*cart` is one.
@@ -245,6 +277,8 @@ mod tests {
             ("(this Cart cart, decimal rate)", "c_sharp", 1, 2),
             ("(string format, params object[] args)", "c_sharp", 1, MANY),
             ("(string text = null)", "c_sharp", 0, 1),
+            ("(string? text, int? count = 1)", "c_sharp", 1, 2),
+            ("(String? text, [int? count])", "dart", 1, 2),
             ("(val items: List<Order>, limit: Int = 3)", "kotlin", 1, 2),
             (
                 "(String name, {required int size, bool open = true})",

@@ -125,7 +125,7 @@ Two checks say how much of what the index holds is right, and how much it misses
 
 **Labeled programs.** `crates/core/tests/accuracy/<language>/` holds the same shop
 written by hand for each of the 27 parsers, with what every line declares, calls,
-extends and reads in a comment on it:
+extends, uses and reads in a comment on it:
 
 ```python
     def sweep(self, box: Bin):  # [[function Shelf.sweep]]
@@ -135,15 +135,17 @@ extends and reads in a comment on it:
 Two classes have methods of the same names, so a call is linked rightly only when the
 type of its receiver is known: from a parameter, a field, a loop, a closure, a returned
 value, a type test. A line without a comment says that nothing of the project is used
-there. `cargo test -p devscriptor-core --test accuracy` compares every entity and edge
-with the labels, both ways. What is wrong is listed in `accuracy/gaps.txt`: an error not
-listed there fails the test, and so does a listed one that is no more.
+there; the types a definition uses are compared only in a file that labels some.
+`cargo test -p devscriptor-core --test accuracy` compares every entity and edge with the
+labels, both ways. What is wrong is listed in `accuracy/gaps.txt`: an error not listed
+there fails the test, and so does a listed one that is no more.
 
-**Real projects.** `scripts/measure-accuracy.py` compares the calls of an index with a
+**Real projects.** `scripts/measure-accuracy.py` compares the links of an index with a
 [SCIP](https://github.com/scip-code/scip) index of the same project, which the
-language's own compiler or type checker stands behind. It reports the share of links
-that are right (of those to one definition, and of those marked ambiguous) and the share
-of the project's calls that are linked. `scripts/measure-projects.sh` runs it on eight
+language's own compiler or type checker stands behind. It reports the share of linked
+calls that are right (of those to one definition, and of those marked ambiguous) and the
+share of the project's calls that are linked, and the same two shares of the types that
+definitions use, extend and implement. `scripts/measure-projects.sh` runs it on nine
 projects at pinned commits, with pinned indexers, and fails where a share is below the
 minimum it sets for that project:
 
@@ -157,7 +159,7 @@ A minimum is a floor, a little below what the project measures: raise it when a 
 makes a language better, so that the next one cannot lose it again.
 
 Neither check covers everything. The programs have the constructs someone thought of,
-and the projects are of eight languages, one each. Where a type cannot be read from the
+and the projects are of nine languages, one each. Where a type cannot be read from the
 source (an untyped parameter, a value from a library that is not indexed), links are made
 by name and marked ambiguous, and the ambiguous share is much lower than the certain one
 ([A receiver's type is read, not inferred](decisions.md#a-receivers-type-is-read-not-inferred)).

@@ -26,3 +26,6 @@ lsp-servers/
 
 # Local agent settings
 .claude/
+
+# Python bytecode of scripts/
+__pycache__/

@@ -294,6 +294,10 @@ pub struct RelationshipInfo {
     /// example a call to overloads), not a certain link. Absent when false.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub ambiguous: bool,
+    /// The lines on which an edge that is certain on `lines` is one of several
+    /// equally good resolutions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_lines: Vec<u32>,
 }
 
 /// Relationships response

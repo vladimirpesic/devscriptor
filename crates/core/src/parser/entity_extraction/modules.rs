@@ -12,12 +12,7 @@ pub(super) fn extract_module(
 ) -> Result<Option<Entity>> {
     let name = match extract_node_name(node, content, language) {
         Some(name) if !name.is_empty() => Some(name),
-        _ => {
-            // For module nodes without name, use file name
-            std::path::Path::new(file_path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-        }
+        _ => name_of_file(file_path),
     };
 
     let name = match name {
@@ -29,8 +24,21 @@ pub(super) fn extract_module(
     )))
 }
 
+/// The name of the module the file at `file_path` is: its stem, or, of a
+/// Python package's `__init__.py`, the package's.
+fn name_of_file(file_path: &str) -> Option<String> {
+    let path = std::path::Path::new(file_path);
+    let stem = path.file_stem()?;
+    let name = if stem == "__init__" {
+        path.parent().and_then(std::path::Path::file_name)
+    } else {
+        None
+    };
+    Some(name.unwrap_or(stem).to_string_lossy().to_string())
+}
+
 /// The module a file's code outside every entity is: named after the file
-/// (its stem) and spanning `root`, as the module a Python file's root is.
+/// ([`name_of_file`]) and spanning `root`, as the module a Python file's root is.
 /// `None` for a path without a stem.
 pub(crate) fn file_module(
     root: Node,
@@ -39,10 +47,7 @@ pub(crate) fn file_module(
     file_path: &str,
     now: OffsetDateTime,
 ) -> Option<Entity> {
-    let name = std::path::Path::new(file_path)
-        .file_stem()?
-        .to_string_lossy()
-        .to_string();
+    let name = name_of_file(file_path)?;
     Some(module_entity(root, name, content, language, file_path, now))
 }
 
@@ -137,12 +142,23 @@ pub(super) fn extract_type_alias(
     let body = extract_body_text(node, content);
     let location = get_source_location(node, content);
 
-    // Try to extract the aliased type
+    // What it stands for; of a trait's or a protocol's own, what bounds it.
+    let is_open = matches!(
+        node.kind(),
+        "associated_type" | "associatedtype_declaration"
+    );
+    let bounds = || {
+        let bounds = node
+            .child_by_field_name("bounds")
+            .or_else(|| node.child_by_field_name("must_inherit"))
+            .map_or("", |bounds| node_text(bounds, content));
+        bounds.trim_start_matches(':').trim().to_string()
+    };
     let aliased_type = node
         .child_by_field_name("type")
         .or_else(|| node.child_by_field_name("value"))
         .map(|t| node_text(t, content).to_string())
-        .unwrap_or_else(|| body.clone());
+        .unwrap_or_else(|| if is_open { bounds() } else { body.clone() });
 
     let type_alias = TypeAlias {
         id: Uuid::new_v4(),

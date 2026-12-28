@@ -6,7 +6,8 @@ use crate::entities::{Entity, EntityId, FileInfo, Relationship, RelationshipType
 use crate::error::Result;
 use crate::parser::ImportInfo;
 use crate::parser::arity::Arity;
-use crate::parser::symbol_table::SymbolEntry;
+use crate::parser::overloads::has_overloads;
+use crate::parser::symbol_table::{SymbolEntry, is_explicit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -483,8 +484,8 @@ pub async fn batch_insert_parsed_files(
                 tx.prepare_cached("DELETE FROM file_imports WHERE file_path = ?1")?;
             let mut ref_stmt = tx.prepare_cached(
                 "INSERT INTO symbol_refs (source_id, file_path, kind, target_name, qualifier, receiver, \
-                                          arguments, language, line) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                          arguments, given, language, line) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             let mut import_stmt = tx.prepare_cached(
                 "INSERT INTO file_imports (file_path, module, imported_name, alias, line) \
@@ -600,6 +601,7 @@ pub async fn batch_insert_parsed_files(
                         reference.qualifier,
                         reference.receiver,
                         reference.arguments,
+                        reference.given,
                         file_info.language,
                         i64::from(reference.line),
                     ])?;
@@ -662,7 +664,7 @@ pub async fn get_symbol_refs_for_sources(
         for chunk in ids.chunks(900) {
             let sql = format!(
                 "SELECT source_id, kind, target_name, qualifier, line, file_path, language, receiver, \
-                        arguments FROM symbol_refs WHERE source_id IN ({}) ORDER BY id",
+                        arguments, given FROM symbol_refs WHERE source_id IN ({}) ORDER BY id",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -679,6 +681,7 @@ pub async fn get_symbol_refs_for_sources(
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<u8>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?;
             for row in rows {
@@ -688,6 +691,7 @@ pub async fn get_symbol_refs_for_sources(
                     language,
                     receiver,
                     arguments,
+                    given,
                 ) = row?;
                 let (Ok(source_id), Ok(kind)) = (
                     uuid::Uuid::parse_str(&source_id),
@@ -703,6 +707,7 @@ pub async fn get_symbol_refs_for_sources(
                         qualifier,
                         receiver,
                         arguments,
+                        given,
                         line: u32::try_from(line).unwrap_or(0),
                     },
                     file_path,
@@ -1072,7 +1077,9 @@ pub async fn get_symbol_entries_named(
                 "SELECT id, name, file_path, language, type, start_line, \
                         json_extract(data, '$.parent_class'), \
                         CASE type WHEN 'function' THEN \
-                            ifnull(json_extract(data, '$.parameters'), '()') END \
+                            ifnull(json_extract(data, '$.parameters'), '()') END, \
+                        CASE type WHEN 'function' THEN \
+                            json_extract(data, '$.implements') END \
                  FROM entities WHERE name IN ({}) AND file_path >= ? AND file_path < ?",
                 placeholders(chunk.len())
             );
@@ -1088,15 +1095,19 @@ pub async fn get_symbol_entries_named(
                     row.get::<_, u32>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             })?;
             for row in rows {
-                let (id, name, file_path, language, entity_type, start_line, owner, takes) = row?;
+                let (id, name, file_path, language, entity_type, start_line, owner, takes, of) =
+                    row?;
                 let Ok(id) = uuid::Uuid::parse_str(&id) else {
                     continue;
                 };
                 entries.push(SymbolEntry {
-                    arity: takes.and_then(|list| Arity::of(&list, &language)),
+                    arity: takes.as_deref().and_then(|list| Arity::of(list, &language)),
+                    parameters: takes.filter(|_| has_overloads(&language)),
+                    is_explicit: is_explicit(of.as_deref(), &language),
                     id,
                     name,
                     file_path: PathBuf::from(file_path),
@@ -1104,13 +1115,74 @@ pub async fn get_symbol_entries_named(
                     language,
                     entity_type,
                     owner,
+                    within: None,
                 });
             }
         }
+        tell_types_apart(&conn, &mut entries)?;
         Ok(entries)
     })
     .await
     .map_err(|e| crate::error::Error::task_join("read symbol entries", e))?
+}
+
+/// Note which type each of the types among `entries` is written in that share
+/// their name with another of their file: a file may define an `Item` in `Cart`
+/// and one in `Order`.
+fn tell_types_apart(conn: &rusqlite::Connection, entries: &mut [SymbolEntry]) -> Result<()> {
+    type Extent = ((u32, u32), (u32, u32), uuid::Uuid, String);
+    let mut places: HashMap<(&Path, &str), usize> = HashMap::new();
+    for entry in entries.iter() {
+        if crate::entities::is_type_definition(&entry.entity_type) {
+            *places.entry((&entry.file_path, &entry.name)).or_default() += 1;
+        }
+    }
+    let shared: HashSet<(PathBuf, String)> = places
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|((file, name), _)| (file.to_path_buf(), name.to_string()))
+        .collect();
+    let files: HashSet<&Path> = shared.iter().map(|(file, _)| file.as_path()).collect();
+    let mut types: HashMap<PathBuf, Vec<Extent>> = HashMap::new();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, name, start_line, start_column, end_line, end_column FROM entities \
+         WHERE file_path = ? AND type IN ('{}')",
+        crate::entities::TYPE_DEFINITIONS.join("', '")
+    ))?;
+    for file in files {
+        let rows = stmt.query_map([file.to_string_lossy()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                (row.get(2)?, row.get(3)?),
+                (row.get(4)?, row.get(5)?),
+            ))
+        })?;
+        let of_file = types.entry(file.to_path_buf()).or_default();
+        for row in rows {
+            let (id, name, start, end) = row?;
+            if let Ok(id) = uuid::Uuid::parse_str(&id) {
+                of_file.push((start, end, id, name));
+            }
+        }
+    }
+    for entry in entries.iter_mut() {
+        let Some(of_file) = types.get(&entry.file_path) else {
+            continue;
+        };
+        if !shared.contains(&(entry.file_path.clone(), entry.name.clone())) {
+            continue;
+        }
+        let Some((start, end, ..)) = of_file.iter().find(|(_, _, id, _)| *id == entry.id) else {
+            continue;
+        };
+        entry.within = of_file
+            .iter()
+            .filter(|(from, to, id, _)| *id != entry.id && from <= start && end <= to)
+            .max_by_key(|(from, to, ..)| (*from, std::cmp::Reverse(*to)))
+            .map(|(.., name)| name.clone());
+    }
+    Ok(())
 }
 
 /// See [`super::Database::get_member_owners`].
@@ -1124,9 +1196,13 @@ pub async fn get_member_owners(
         let conn = pool.get()?;
         let mut owners = Vec::new();
         for chunk in ids.chunks(900) {
+            // The code of a type that is none of its members' is the type's.
             let sql = format!(
-                "SELECT id, json_extract(data, '$.parent_class') FROM entities \
-                 WHERE id IN ({}) AND json_extract(data, '$.parent_class') IS NOT NULL",
+                "SELECT id, owner FROM (SELECT id, CASE \
+                   WHEN type IN ('{}') OR (type = 'module' AND language = 'ruby') THEN name \
+                   ELSE json_extract(data, '$.parent_class') END AS owner \
+                 FROM entities WHERE id IN ({})) WHERE owner IS NOT NULL",
+                crate::entities::TYPE_DEFINITIONS.join("', '"),
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;

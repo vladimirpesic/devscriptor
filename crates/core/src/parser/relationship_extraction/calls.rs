@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::parser::arity::arguments_of;
+use crate::parser::overloads::{Argument, arguments_given, has_overloads};
 use crate::parser::rust_macros::is_macro_call;
-use crate::parser::typing::Chain;
+use crate::parser::typing::{Chain, Step};
 
 /// Record the call a call expression makes from its containing entity, and
 /// link it to each definition of the called name in this file (see
@@ -52,7 +53,11 @@ pub(super) fn extract_call_relationships<'a>(
             .and_then(|qualifier| qualifier.strip_suffix("::"))
     {
         called_name = last_segment(class).to_string();
-        qualifier = None;
+        qualifier = class
+            .rsplit_once("::")
+            .map(|(path, _)| path.trim())
+            .filter(|path| !path.is_empty())
+            .map(|path| Taken::Made(path).to_string());
     }
     if called_name.is_empty() {
         return;
@@ -64,16 +69,44 @@ pub(super) fn extract_call_relationships<'a>(
     {
         return;
     }
+    let is_path = matches!(language, "cpp" | "cuda") && node.kind() == "new_expression";
+    if (qualifier.is_none() || is_path)
+        && names.namespaces.is_none()
+        && let Some(path) = path_of_made(node, content)
+    {
+        qualifier = Some(Taken::Made(path).to_string());
+    }
+    // PHP's `$make()` calls what the variable holds, never a function `make`.
+    let mut calls_a_value = false;
+    if qualifier.is_none() && names.namespaces.is_some() {
+        match names.placed_call(node, &called_name, source_id, content) {
+            Some((name, namespace)) => {
+                called_name = name;
+                qualifier = Some(namespace);
+            }
+            None => calls_a_value = true,
+        }
+    }
     let receiver = match qualifier.as_deref() {
-        Some(MACRO) => None,
+        // `log::debug!(…)` is `log`'s.
+        Some(MACRO) => node
+            .child_by_field_name("macro")
+            .and_then(|path| {
+                node_text(path, content)
+                    .trim_start_matches(':')
+                    .split_once("::")
+            })
+            .map(|(krate, _)| krate.trim())
+            .filter(|krate| !matches!(*krate, "crate" | "self" | "super" | "$crate"))
+            .map(|krate| Chain(vec![Step::Path(krate.to_string())])),
+        Some(placed) if Taken::read(placed).is_some() => None,
         Some(_) => names.receiver(
             names.bindings.receiver(node),
             source_id,
             node,
             names.bindings.object(node),
         ),
-        None => names
-            .calls_a_value(&called_name, node)
+        None => (calls_a_value || names.calls_a_value(&called_name, node))
             .then(|| Chain::typed("fn()"))
             .flatten(),
     };
@@ -86,6 +119,13 @@ pub(super) fn extract_call_relationships<'a>(
         } else {
             arguments_of(node, content, language)
         },
+        given: (has_overloads(language) && !is_macro)
+            .then(|| {
+                let given =
+                    arguments_given(node, content, language, |value| names.bindings.chain(value));
+                Argument::encode(&given)
+            })
+            .flatten(),
     };
     record_call(node, source_id, call, names, out);
 }
@@ -264,6 +304,7 @@ pub(super) fn extract_token_tree_calls<'a>(
             qualifier,
             receiver,
             arguments: None,
+            given: None,
         };
         record_call(*token, source_id, call, names, out);
     }
@@ -295,6 +336,7 @@ pub(super) struct Call {
     qualifier: Option<String>,
     receiver: Option<Chain>,
     arguments: Option<u8>,
+    given: Option<String>,
 }
 
 impl Call {
@@ -305,6 +347,7 @@ impl Call {
             qualifier: None,
             receiver: None,
             arguments: Some(0),
+            given: None,
         }
     }
 }
@@ -323,6 +366,7 @@ pub(super) fn record_call(
         qualifier,
         receiver,
         arguments,
+        given,
     } = call;
     // A qualified call is of a member of the type its qualifier names, and
     // one through a path of nothing else.
@@ -333,19 +377,33 @@ pub(super) fn record_call(
         names.language,
     )
     .on(receiver.as_ref());
-    let (targets, candidates) = if qualifier.is_none() && receiver.is_some() {
+    let of_function = (qualifier.is_none() && receiver.is_none())
+        .then(|| names.value_named(&called_name, node.start_byte()))
+        .flatten();
+    let placed = names.placed(
+        &called_name,
+        qualifier.as_deref(),
+        node.start_byte(),
+        source_id,
+    );
+    let (targets, candidates) = if let Some(seen) = of_function.as_ref().or(placed.as_ref()) {
+        let (targets, candidates) = names.capped(seen);
+        (targets.to_vec(), candidates)
+    } else if qualifier.is_none() && receiver.is_some() {
         // What a value of the function's own holds.
         (Vec::new(), 0)
     } else {
         names.member_candidates(&called_name, scope)
     };
+    let qualifier = of_function.map(|seen| at_lines(&seen)).or(qualifier);
     out.refs.push(SymbolRef {
         source_id,
         kind: RelationshipType::Calls,
         target_name: called_name.clone(),
         qualifier,
-        receiver: receiver.map(|chain| chain.encode()),
+        receiver: receiver.map(|chain| names.encoded(chain, start_line(node))),
         arguments,
+        given,
         line: start_line(node),
     });
 
@@ -400,6 +458,27 @@ fn type_made_by(as_clause: Node, content: &str) -> String {
     let made = words.next().unwrap_or_default();
     let name = made.split('(').next().unwrap_or_default();
     last_segment(name).to_string()
+}
+
+/// The path before the name of the type that `node`, a `new` of its language's,
+/// makes: `Cart` of Java's `new Cart.Item()`.
+fn path_of_made<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+    if !matches!(
+        node.kind(),
+        "object_creation_expression" | "instance_expression" | "new_expression"
+    ) {
+        return None;
+    }
+    let made = node.child_by_field_name("type").or_else(|| {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .find(|child| child.kind().contains("type"))
+    })?;
+    let made = node_text(made, content);
+    let name = made.split(['<', '(', '[', '{']).next().unwrap_or(made);
+    let (path, _) = name.trim().rsplit_once(['.', ':'])?;
+    let path = path.trim_end_matches(':').trim_start_matches(':').trim();
+    (!path.is_empty() && !path.contains(char::is_whitespace)).then_some(path)
 }
 
 /// The type C#'s `new()` makes one of: the one its declaration writes, or the
@@ -482,6 +561,14 @@ fn graphql_selected_type(node: Node, content: &str) -> Option<String> {
 /// (Java `method_invocation`, PHP member calls: `name`; Ruby `call`:
 /// `method`) is read there; otherwise the callee expression is.
 pub(super) fn extract_called_function_name(node: Node, content: &str) -> String {
+    // C++'s `new (place) Cart(1)`; `new char[8]` calls nothing.
+    if let ("new_expression", Some(made)) = (node.kind(), node.child_by_field_name("type")) {
+        return if made.kind() == "primitive_type" {
+            String::new()
+        } else {
+            callee_name(made, content)
+        };
+    }
     ["name", "method", "function", "constructor", "macro"]
         .iter()
         .find_map(|field| node.child_by_field_name(field))
@@ -544,34 +631,6 @@ pub(super) fn callee_name(node: Node, content: &str) -> String {
         })
         .unwrap_or_default()
         .to_string()
-}
-
-/// Extract identifier name from a node
-pub(super) fn extract_identifier_name(node: Node, content: &str) -> String {
-    let node_type = node.kind();
-
-    // Direct identifier
-    if node_type == "identifier" || node_type == "IDENTIFIER" {
-        return node_text(node, content).to_string();
-    }
-
-    // Try child with name field
-    if let Some(name_node) = node.child_by_field_name("name") {
-        return node_text(name_node, content).to_string();
-    }
-
-    // For member expressions (e.g., obj.method), get the method name
-    if node_type == "member_expression" || node_type == "attribute" {
-        if let Some(prop_node) = node.child_by_field_name("property") {
-            return extract_identifier_name(prop_node, content);
-        }
-        if let Some(attr_node) = node.child_by_field_name("attribute") {
-            return node_text(attr_node, content).to_string();
-        }
-    }
-
-    // Default: return the node text
-    node_text(node, content).to_string()
 }
 
 /// Extract node text with bounds checking

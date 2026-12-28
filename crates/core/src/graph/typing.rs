@@ -18,8 +18,13 @@ use std::sync::Arc;
 use super::places::Places;
 use crate::analysis::test_code::is_test_path;
 use crate::parser::ImportInfo;
-use crate::parser::symbol_table::{ModuleFiles, SymbolTable, language_family, same_type_name};
-use crate::parser::typing::written::{self, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written};
+use crate::parser::cross_file::is_common_builtin;
+use crate::parser::symbol_table::{
+    ModuleFiles, SymbolTable, UNNAMED, language_family, same_type_name,
+};
+use crate::parser::typing::written::{
+    self, ANYTHING, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written,
+};
 use crate::parser::typing::{ANY_TYPE, Chain, FactKind, Step, TypeFact, UNTOLD};
 
 /// How many types, values and aliases one receiver is followed through.
@@ -38,12 +43,18 @@ const MAX_DEPTH: usize = 4;
 /// supertypes with it.
 const MAX_WORK: usize = 4096;
 
+/// PHP's namespace of what is in none.
+const ROOT: &str = "\\";
+
 /// The name of what a JavaScript module gives without one: `export default`.
 const DEFAULT: &str = "default";
 
 /// How [`Types::holds`] ranks a file that a module neither is nor passes on,
 /// as far as its name and path tell.
 pub(crate) const ELSEWHERE: u8 = 7;
+
+/// How [`Types::holds`] ranks a file whose definitions a module may pass on.
+pub(super) const PASSED_ON: u8 = 5;
 
 /// How many supertypes of a type are looked through for a member.
 const MAX_SUPERTYPES: usize = 48;
@@ -183,7 +194,7 @@ impl Type {
     }
 
     /// The type `name`, which no file of the project defines.
-    fn outside(name: &str, args: Vec<Value>) -> Self {
+    pub(super) fn outside(name: &str, args: Vec<Value>) -> Self {
         Self {
             name: name.to_string(),
             args,
@@ -204,7 +215,7 @@ enum Missing {
 
 /// What a chain comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Value {
+pub(super) enum Value {
     /// Nothing the project's files tell.
     Unknown,
     /// Something of a type outside the project, whose members are outside too.
@@ -231,6 +242,9 @@ pub(super) enum Receiver {
     /// A value of the first of these types; the others are those it extends or
     /// implements, the nearest first.
     Of(Arc<Vec<Type>>),
+    /// The type a name is of: the one `.0` that the file `.1` defines, in the
+    /// type `.2`, if it is written in one.
+    Itself(Arc<str>, FileId, Option<Arc<str>>),
 }
 
 /// Where a name is written: in which file, in a member of which type, and what
@@ -244,6 +258,8 @@ struct Place<'a> {
 
 /// Follows chains through [`Facts`], noting the names it lacks.
 pub(super) struct Types<'a> {
+    /// Whether what a type extends is being asked for to tell what it sees.
+    climbs: Cell<bool>,
     facts: &'a Facts,
     table: &'a SymbolTable,
     /// The names nothing was read of yet.
@@ -258,6 +274,144 @@ pub(super) struct Types<'a> {
     depth: Cell<usize>,
     /// The steps made for one receiver ([`MAX_WORK`]).
     work: Cell<usize>,
+}
+
+/// The plain value that the member `name` of any type outside the project
+/// gives, as every library names it: a length, a test, a number's own value.
+fn plain_given(name: &str) -> Option<Value> {
+    let ty = match name {
+        "size" | "length" | "Length" | "Count" | "indexOf" | "IndexOf" | "lastIndexOf"
+        | "LastIndexOf" | "intValue" | "compareTo" | "CompareTo" | "ordinal" => "Int",
+        "longValue" => "Long",
+        "shortValue" => "Short",
+        "byteValue" => "Byte",
+        "floatValue" => "Float",
+        "doubleValue" => "Double",
+        "isEmpty" | "IsEmpty" | "startsWith" | "StartsWith" | "endsWith" | "EndsWith"
+        | "hasNext" | "containsKey" | "ContainsKey" | "equalsIgnoreCase" | "booleanValue" => {
+            "Boolean"
+        }
+        "substring" | "Substring" | "toLowerCase" | "toUpperCase" | "ToLower" | "ToUpper" => {
+            "String"
+        }
+        _ => return None,
+    };
+    Some(Value::Of(Type::outside(ty, Vec::new())))
+}
+
+/// Whether `ty`, a type of .NET's, has the method `name` itself, which an
+/// extension of that name never replaces: a project may have one for the
+/// versions of .NET without it.
+fn has_itself(ty: &Type, name: &str) -> bool {
+    /// What every collection has that can be changed.
+    const COLLECTION: &[&str] = &[
+        "Add",
+        "Clear",
+        "Contains",
+        "ContainsKey",
+        "CopyTo",
+        "IndexOf",
+        "Insert",
+        "Remove",
+        "RemoveAt",
+        "TryGetValue",
+    ];
+    if ty.home.is_some() {
+        return false;
+    }
+    let own: &[&str] = match ty.name.as_str() {
+        "String" => &[
+            "CompareTo",
+            "Contains",
+            "EndsWith",
+            "IndexOf",
+            "LastIndexOf",
+            "PadLeft",
+            "PadRight",
+            "Replace",
+            "Split",
+            "StartsWith",
+            "Substring",
+            "ToCharArray",
+            "ToLower",
+            "ToLowerInvariant",
+            "ToUpper",
+            "ToUpperInvariant",
+            "Trim",
+            "TrimEnd",
+            "TrimStart",
+        ],
+        "Type" => &[
+            "GetConstructor",
+            "GetConstructors",
+            "GetElementType",
+            "GetField",
+            "GetFields",
+            "GetGenericArguments",
+            "GetGenericTypeDefinition",
+            "GetInterface",
+            "GetInterfaces",
+            "GetMember",
+            "GetMembers",
+            "GetMethod",
+            "GetMethods",
+            "GetProperties",
+            "GetProperty",
+            "IsAssignableFrom",
+            "IsDefined",
+            "IsInstanceOfType",
+            "IsSubclassOf",
+            "MakeGenericType",
+        ],
+        "List" => &[
+            "Add",
+            "AddRange",
+            "BinarySearch",
+            "Clear",
+            "Contains",
+            "ConvertAll",
+            "CopyTo",
+            "Exists",
+            "Find",
+            "FindAll",
+            "FindIndex",
+            "ForEach",
+            "GetRange",
+            "IndexOf",
+            "Insert",
+            "InsertRange",
+            "Remove",
+            "RemoveAll",
+            "RemoveAt",
+            "RemoveRange",
+            "Reverse",
+            "Sort",
+            "ToArray",
+            "TrueForAll",
+        ],
+        "ICollection" | "IList" | "IDictionary" | "Dictionary" | "ISet" | "HashSet"
+        | "Collection" | "SortedList" | "SortedDictionary" | "SortedSet" => COLLECTION,
+        _ => &[],
+    };
+    own.contains(&name)
+}
+
+/// The type that the method `name`, which values of every type in `language`
+/// have, gives.
+pub(super) fn universal(name: &str, language: &str) -> Option<&'static str> {
+    Some(match (language_family(language), name) {
+        ("jvm", "getClass") => "Class",
+        ("jvm", "toString") | ("javascript", "toString") | ("dart", "toString") => "String",
+        ("jvm", "hashCode") => "Int",
+        ("jvm", "equals") => "Boolean",
+        ("dotnet", "GetType") => "Type",
+        ("dotnet", "ToString") => "String",
+        ("dotnet", "GetHashCode") => "Int32",
+        ("dotnet", "Equals") => "Boolean",
+        ("rust", "to_string") => "String",
+        ("ruby", "to_s" | "inspect") => "String",
+        _ => return None,
+    })
 }
 
 /// How a name is written, which tells what it may be of.
@@ -294,6 +448,7 @@ impl<'a> Types<'a> {
             asked: RefCell::default(),
             depth: Cell::default(),
             work: Cell::default(),
+            climbs: Cell::default(),
         }
     }
 
@@ -346,6 +501,128 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// The type that code in `file`, in a member of `owner`, calls `name`
+    /// after `path`: one, of what defines it alone; outside when the project
+    /// does not define it.
+    pub(super) fn definition(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        file: FileId,
+        owner: Option<&str>,
+    ) -> Receiver {
+        let found = match path.map(last_name) {
+            // Rust's `Self::Error`, PHP's `static`.
+            Some("Self" | "self" | "static") => owner
+                .and_then(|owner| {
+                    let home = self.type_named(owner, None, file, Some(owner))?.file;
+                    self.nested(name, owner, home)
+                })
+                .map(|fact| (fact, name))
+                .ok_or(Missing::Outside),
+            _ => self.find_type(name, path, file, owner),
+        };
+        match found {
+            // What `export { Hono as HonoBase }` says is no definition.
+            Ok((fact, name))
+                if fact.kind == FactKind::Alias
+                    && !self.table.defines(name, self.facts.path(fact.file)) =>
+            {
+                match self.said_by(fact, &mut SUPERTYPE_STEPS.clone()) {
+                    Value::Of(Type {
+                        name,
+                        home: Some(home),
+                        ..
+                    }) => Receiver::Itself(name.into(), home, None),
+                    _ => Receiver::Unknown,
+                }
+            }
+            Ok((fact, name)) => Receiver::Itself(
+                name.into(),
+                fact.file,
+                fact.owner.as_deref().map(Into::into),
+            ),
+            Err(Missing::Lost) => Receiver::Unknown,
+            Err(Missing::Outside) => Receiver::Outside,
+        }
+    }
+
+    /// The type `name` in one of the types `of`, by the file that defines it
+    /// and the type it is in.
+    pub(super) fn type_in<'t>(&self, of: &'t [Type], name: &str) -> Option<(FileId, &'t str)> {
+        let said = self.said(name);
+        of.iter().find_map(|ty| {
+            let home = ty.home?;
+            said.iter()
+                .find(|fact| {
+                    fact.kind == FactKind::Type
+                        && fact.file == home
+                        && fact.owner.as_deref() == Some(ty.name.as_str())
+                })
+                .map(|_| (home, ty.name.as_str()))
+        })
+    }
+
+    /// What `file` calls `name` in the namespace `namespace`: a type, or a
+    /// function or constant, which PHP looks for in the root when that has
+    /// none; outside when the project does not define it.
+    pub(super) fn placed(&self, name: &str, namespace: &str, file: FileId) -> Receiver {
+        let of = |namespace: &str, of_root: bool| {
+            self.nearest_in(namespace, name, file, |fact| match fact.kind {
+                FactKind::Type | FactKind::Alias => !of_root,
+                FactKind::Function | FactKind::Value => true,
+                _ => false,
+            })
+        };
+        let is_built_in = || is_common_builtin(name, self.language(file));
+        of(namespace, false)
+            .or_else(|| of(ROOT, true).filter(|_| !is_built_in()))
+            .map_or(Receiver::Outside, |fact| {
+                Receiver::Itself(name.into(), fact.file, None)
+            })
+    }
+
+    /// The nearest to `file` of what is said of `name` in `namespace` that
+    /// `fits`.
+    fn nearest_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        file: FileId,
+        fits: impl Fn(&Fact) -> bool,
+    ) -> Option<&'a Fact> {
+        let from = self.facts.path(file);
+        let language = self.language(file);
+        self.said(name)
+            .iter()
+            .filter(|fact| {
+                fact.owner.as_deref() == Some(namespace)
+                    && self.language(fact.file) == language
+                    && fits(fact)
+            })
+            .min_by_key(|fact| {
+                let of = self.facts.path(fact.file);
+                (
+                    fact.file != file,
+                    std::cmp::Reverse(shared_parts(from, of)),
+                    of,
+                )
+            })
+    }
+
+    /// The module `module` that `file` imports `name` from; outside when it is
+    /// none of the project's.
+    pub(super) fn module(&self, module: &str, name: &str, file: FileId) -> Receiver {
+        if self.facts.places.is_none() {
+            self.wanted_places.set(true);
+        }
+        if self.is_outside(module, name, file) {
+            Receiver::Outside
+        } else {
+            Receiver::Module(module.into(), file)
+        }
+    }
+
     /// The stored path of the file `id`.
     pub(super) fn path(&self, id: FileId) -> &'a Path {
         self.facts.path(id)
@@ -365,6 +642,9 @@ impl<'a> Types<'a> {
     /// of one of `types`: C#'s extension methods.
     pub(super) fn extensions(&self, name: &str, types: &[Type]) -> Vec<(String, FileId)> {
         let mut found = Vec::new();
+        if types.iter().any(|ty| has_itself(ty, name)) {
+            return found;
+        }
         self.work.set(0);
         for fact in self.said(name) {
             if fact.kind != FactKind::Extension {
@@ -413,6 +693,18 @@ impl<'a> Types<'a> {
         };
         if homes.len() < 2 || home == file {
             return true;
+        }
+        // The `Item` of `Order` is not that of `Cart`, wherever each is.
+        let places = |of: &Path| -> Vec<Option<&str>> {
+            self.said(&ty.name)
+                .iter()
+                .filter(|fact| fact.kind == FactKind::Type && self.facts.path(fact.file) == of)
+                .map(|fact| fact.owner.as_deref())
+                .collect()
+        };
+        let (mine, theirs) = (places(home), places(file));
+        if !theirs.is_empty() && !theirs.iter().any(|place| mine.contains(place)) {
+            return false;
         }
         let same_folder = home.parent() == file.parent();
         // Of several types of one name, whose the members in `file` are.
@@ -463,7 +755,9 @@ impl<'a> Types<'a> {
         let Some(owner) = place.owner else {
             return Value::Unknown;
         };
-        let defined = self.type_named(owner, None, place.file);
+        let defined = self
+            .type_named(owner, None, place.file, place.owner)
+            .or_else(|| self.nearest(owner, place.file, None, |fact| fact.kind == FactKind::Type));
         // Rust's `impl<M: Matcher> Matcher for &M`.
         if defined.is_none() && is_parameter(owner, self.language(place.file)) {
             return self.bound_of(owner, owner);
@@ -534,6 +828,16 @@ impl<'a> Types<'a> {
                         .map_or(Value::Unknown, |ty| self.typed(&ty, place, steps));
                 }
                 lost = value == Value::Unknown;
+                continue;
+            }
+            // Java's `found.getClass()`, whatever `found` is.
+            if let Step::Method(name) = step
+                && let Some(ty) = universal(name, self.language(place.file))
+                && !matches!(&value, Value::Of(ty) | Value::Itself(ty) if ty.home.is_some())
+                && self.said(name).is_empty()
+            {
+                value = Value::Of(Type::outside(ty, Vec::new()));
+                lost = false;
                 continue;
             }
             if lost {
@@ -612,6 +916,9 @@ impl<'a> Types<'a> {
         if written.name == SELF {
             return self.own(place);
         }
+        if written.name == ANYTHING {
+            return Value::Outside;
+        }
         if written.path.is_none()
             && let Some((_, value)) = place
                 .parameters
@@ -622,6 +929,7 @@ impl<'a> Types<'a> {
         }
         // One the type around, or the type it is qualified with, calls so.
         let qualified = match (&written.path, place.owner) {
+            (Some(namespace), _) if namespace.starts_with(ROOT) => None,
             (None, Some(owner)) if owner != written.name => self.alias_in(&written.name, owner),
             (Some(path), _) if last_name(path).starts_with(char::is_uppercase) => {
                 let of = Written {
@@ -664,7 +972,12 @@ impl<'a> Types<'a> {
         let defined = if built_in {
             Err(Missing::Outside)
         } else {
-            self.find_type(&written.name, written.path.as_deref(), place.file)
+            self.find_type(
+                &written.name,
+                written.path.as_deref(),
+                place.file,
+                place.owner,
+            )
         };
         match defined {
             Ok((fact, _)) if fact.kind == FactKind::Alias => {
@@ -700,9 +1013,132 @@ impl<'a> Types<'a> {
         self.table.binding_import(path, Some(language), name)
     }
 
-    /// The definition of the type `name`, as `path` qualifies it, in `file`.
-    fn type_named(&self, name: &str, path: Option<&str>, file: FileId) -> Option<&'a Fact> {
-        self.find_type(name, path, file).ok().map(|(fact, _)| fact)
+    /// The definition of the type `name`, as `path` qualifies it, in the code
+    /// of the type `owner` in `file`.
+    fn type_named(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        file: FileId,
+        owner: Option<&str>,
+    ) -> Option<&'a Fact> {
+        self.find_type(name, path, file, owner)
+            .ok()
+            .map(|(fact, _)| fact)
+    }
+
+    /// Whether code of the type `owner` in `file` may call `fact`, a type, by
+    /// its name alone, which an import binds to one of `module`: not one of a
+    /// function, nor one in another type unless that is around it, is one it
+    /// extends, or is what an import opens.
+    fn sees(&self, fact: &Fact, file: FileId, owner: Option<&str>, module: Option<&str>) -> bool {
+        let Some(of) = fact.owner.as_deref() else {
+            return true;
+        };
+        if of == UNNAMED {
+            return fact.file == file;
+        }
+        match module {
+            // `import shop.Cart.Item`.
+            Some(module) => last_name(module) == of,
+            // Rust's are named through the type alone.
+            None if self.language(file) == "rust" => false,
+            None => self.is_around(of, owner, file) || self.opens(file, Some(of)),
+        }
+    }
+
+    /// Whether an import of `file` brings in every name of the module or type
+    /// `of`; of any, when that is `None`.
+    fn opens(&self, file: FileId, of: Option<&str>) -> bool {
+        if !self.facts.imports_read.contains(&file) {
+            self.wanted_imports.borrow_mut().insert(file);
+            return false;
+        }
+        self.table
+            .imports_of(self.facts.path(file))
+            .iter()
+            .any(|import| {
+                import.is_wildcard && of.is_none_or(|of| last_name(&import.source_module) == of)
+            })
+    }
+
+    /// Whether the type `of` is `owner`, or one around it in `file`, or one
+    /// that these extend.
+    fn is_around(&self, of: &str, owner: Option<&str>, file: FileId) -> bool {
+        /// Deeper than types are written in each other.
+        const MAX_AROUND: usize = 8;
+        let mut around = owner;
+        let mut seen = Vec::new();
+        while let Some(name) = around.filter(|_| seen.len() < MAX_AROUND) {
+            if name == of {
+                return true;
+            }
+            seen.push(name);
+            around = self
+                .said(name)
+                .iter()
+                .filter(|fact| fact.kind == FactKind::Type)
+                .min_by_key(|fact| fact.file != file)
+                .and_then(|fact| fact.owner.as_deref())
+                .filter(|around| !seen.contains(around));
+        }
+        // What a type extends is named from around it alone.
+        if self.climbs.replace(true) {
+            return false;
+        }
+        let extends = seen.iter().any(|name| {
+            self.lineage(&Type::at(name, Vec::new(), file))
+                .iter()
+                .any(|ty| ty.name == of)
+        });
+        self.climbs.set(false);
+        extends
+    }
+
+    /// The type `name` in the type `outer`, which `home` defines, or in the
+    /// nearest that it extends.
+    fn nested(&self, name: &str, outer: &str, home: FileId) -> Option<&'a Fact> {
+        let said = self.said(name);
+        self.lineage(&Type::at(outer, Vec::new(), home))
+            .iter()
+            .find_map(|ty| {
+                said.iter()
+                    .filter(|fact| {
+                        matches!(fact.kind, FactKind::Type | FactKind::Alias)
+                            && fact.owner.as_deref() == Some(ty.name.as_str())
+                            && self.may_extend(
+                                ty,
+                                self.facts.path(fact.file),
+                                self.language(fact.file),
+                            )
+                    })
+                    .min_by_key(|fact| Some(fact.file) != ty.home)
+            })
+    }
+
+    /// The type that `path`, in the code of the type `owner` in `file`, ends
+    /// in, if it does in one of the project's: `Cart` of `shop.Cart`.
+    fn type_of_path(
+        &self,
+        path: &str,
+        file: FileId,
+        owner: Option<&str>,
+    ) -> Option<(String, FileId)> {
+        let last = last_name(path);
+        let is_any_case = matches!(self.language(file), "cpp" | "cuda");
+        if !(is_any_case || last.starts_with(char::is_uppercase)) || last == "Self" {
+            return None;
+        }
+        let rest = path[..path.len() - last.len()].trim_end_matches(['.', ':', '\\']);
+        let rest = Some(rest).filter(|rest| !rest.is_empty());
+        let (fact, name) = self.find_type(last, rest, file, owner).ok()?;
+        if fact.kind == FactKind::Type {
+            return Some((name.to_string(), fact.file));
+        }
+        match self.deeper(|steps| self.said_by(fact, steps))? {
+            Value::Of(ty) => Some((ty.name, ty.home?)),
+            _ => None,
+        }
     }
 
     /// As [`Self::type_named`], with the name it is defined under, which an
@@ -712,10 +1148,43 @@ impl<'a> Types<'a> {
         name: &'n str,
         path: Option<&str>,
         file: FileId,
+        owner: Option<&str>,
     ) -> Result<(&'a Fact, &'n str), Missing>
     where
         'a: 'n,
     {
+        // PHP's `\Shop\Cart`, and the type the code around is of.
+        if self.language(file) == "php" {
+            let is_type = |fact: &Fact| matches!(fact.kind, FactKind::Type | FactKind::Alias);
+            let found = match path {
+                Some(namespace) => self.nearest_in(namespace, name, file, is_type),
+                None => self
+                    .said(name)
+                    .iter()
+                    .find(|fact| fact.file == file && is_type(fact)),
+            };
+            return found.map(|fact| (fact, name)).ok_or(Missing::Outside);
+        }
+        // `Cart.Item`, of a `Cart` of the project's.
+        if let Some((outer, home)) = path.and_then(|path| self.type_of_path(path, file, owner)) {
+            if let Some(fact) = self.nested(name, &outer, home) {
+                return Ok((fact, name));
+            }
+            // C#'s `Shop.Orders.Cart` may be of a namespace that a type of
+            // the project's is called like.
+            let is_namespace = self.said(name).iter().any(|fact| {
+                fact.owner.is_none()
+                    && matches!(fact.kind, FactKind::Type | FactKind::Alias)
+                    && self
+                        .facts
+                        .path(fact.file)
+                        .parent()
+                        .is_some_and(|folder| folder.iter().any(|part| part == outer.as_str()))
+            });
+            if !is_namespace {
+                return Err(Missing::Outside);
+            }
+        }
         let head = path.map_or(name, |path| {
             path.split(['.', ':', '\\'])
                 .find(|segment| !segment.is_empty())
@@ -728,6 +1197,23 @@ impl<'a> Types<'a> {
             _ => name,
         };
         let language = self.language(file);
+        if let Some(path) = path
+            && let Some(fact) = self.in_namespace(wanted, path, file)
+        {
+            return Ok((fact, wanted));
+        }
+        // Of `use crate::cart;`, `cart::Cart` is in `crate::cart`.
+        if let (Some(import), Some(path)) = (import, path)
+            && matches!(language, "rust" | "python")
+            && let Some(module) = submodule(
+                &import.source_module,
+                &path.replacen(head, imported_name(import), 1),
+                language,
+            )
+            && let Some(fact) = self.in_module_itself(wanted, &module, file)
+        {
+            return Ok((fact, wanted));
+        }
         let module = match (import, path) {
             (Some(import), _) => Some(import.source_module.as_str()),
             // `crate::cart::Cart`, `grep_regex::RegexMatcher`.
@@ -743,7 +1229,8 @@ impl<'a> Types<'a> {
             return Err(Missing::Outside);
         }
         let is_type = |fact: &Fact| {
-            fact.owner.is_none() && matches!(fact.kind, FactKind::Type | FactKind::Alias)
+            matches!(fact.kind, FactKind::Type | FactKind::Alias)
+                && self.sees(fact, file, owner, module)
         };
         self.nearest(wanted, file, module, is_type)
             .or_else(|| {
@@ -756,6 +1243,44 @@ impl<'a> Types<'a> {
             } else {
                 Missing::Outside
             })
+    }
+
+    /// The type `name` in a C++ namespace that `path` ends with, nearest to
+    /// `file`, of those that files open.
+    fn in_namespace(&self, name: &str, path: &str, file: FileId) -> Option<&'a Fact> {
+        if !matches!(self.language(file), "cpp" | "cuda") {
+            return None;
+        }
+        let opened: HashSet<FileId> = self
+            .said(last_name(path))
+            .iter()
+            .filter(|fact| fact.kind == FactKind::Module)
+            .map(|fact| fact.file)
+            .collect();
+        if opened.is_empty() {
+            return None;
+        }
+        self.nearest(name, file, None, |fact| {
+            matches!(fact.kind, FactKind::Type | FactKind::Alias)
+                && fact.owner.is_none()
+                && opened.contains(&fact.file)
+        })
+    }
+
+    /// The type `name` that the file which is the module `module`, as `file`
+    /// calls it, defines.
+    fn in_module_itself(&self, name: &str, module: &str, file: FileId) -> Option<&'a Fact> {
+        let files = ModuleFiles::of(module, self.facts.path(file));
+        self.said(name)
+            .iter()
+            .filter(|fact| {
+                matches!(fact.kind, FactKind::Type | FactKind::Alias)
+                    && fact.owner.is_none()
+                    && language_family(self.language(fact.file))
+                        == language_family(self.language(file))
+                    && files.is(module, self.facts.path(fact.file))
+            })
+            .max_by_key(|fact| shared_parts(self.facts.path(file), self.facts.path(fact.file)))
     }
 
     /// The module `module` that `file` imports a name from, when what that is
@@ -805,7 +1330,7 @@ impl<'a> Types<'a> {
         } else if passes_on(module, of) {
             // One a module passes on: `from shop import Cart`, which
             // `shop/__init__.py` takes from `shop/cart.py`.
-            5
+            PASSED_ON
         } else {
             ELSEWHERE
         })
@@ -834,10 +1359,6 @@ impl<'a> Types<'a> {
             // A package says little of where its files are, but a class of a
             // library's is seldom called as one of the project's.
             "jvm" | "dotnet" => self.said(name).is_empty(),
-            "php" => {
-                let last = module.rsplit('\\').find(|part| !part.is_empty());
-                !last.is_some_and(is_place) && !is_place(name)
-            }
             "rust" => {
                 let head = module.split("::").find(|part| !part.is_empty());
                 let Some(head) = head.filter(|head| !matches!(*head, "crate" | "super" | "self"))
@@ -937,16 +1458,7 @@ impl<'a> Types<'a> {
                 .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| rank(x, &from).cmp(&rank(y, &from))))
                 .map(|(_, fact)| fact);
         }
-        let has_wildcard = || {
-            if !self.facts.imports_read.contains(&file) {
-                self.wanted_imports.borrow_mut().insert(file);
-                return false;
-            }
-            self.table
-                .imports_of(path)
-                .iter()
-                .any(|import| import.is_wildcard)
-        };
+        let has_wildcard = || self.opens(file, None);
         let same_folder = |fact: &&&Fact| self.facts.path(fact.file).parent() == path.parent();
         let sees = |fact: &&&Fact| {
             if fact.file == file {
@@ -980,6 +1492,15 @@ impl<'a> Types<'a> {
             return Value::Unknown;
         }
         let language = self.language(place.file);
+        // PHP's `\Shop\Cart`, `\Shop\load`.
+        if let Some((namespace, last)) = name.rsplit_once(ROOT) {
+            let namespace = if namespace.is_empty() {
+                ROOT
+            } else {
+                namespace
+            };
+            return self.named_in(namespace, last, called, place, steps);
+        }
         // A member of the type around, named without it.
         if as_a != Naming::Path
             && let Some(owner) = place.owner
@@ -1015,14 +1536,11 @@ impl<'a> Types<'a> {
             Some(import) => (Some(import.source_module.as_str()), imported_name(import)),
             None => (None, name),
         };
-        let fits = |fact: &Fact| {
-            fact.owner.is_none()
-                && match fact.kind {
-                    FactKind::Type | FactKind::Alias => true,
-                    FactKind::Value => as_a == Naming::Value,
-                    FactKind::Function => called,
-                    _ => false,
-                }
+        let fits = |fact: &Fact| match fact.kind {
+            FactKind::Type | FactKind::Alias => self.sees(fact, place.file, place.owner, module),
+            FactKind::Value => fact.owner.is_none() && as_a == Naming::Value,
+            FactKind::Function => fact.owner.is_none() && called,
+            _ => false,
         };
         let outside = module.is_some_and(|module| self.is_outside(module, wanted, place.file));
         let found = (!outside)
@@ -1108,6 +1626,38 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// What `name`, in PHP's namespace `namespace`, stands for: a type, or a
+    /// function when `called`.
+    fn named_in(
+        &self,
+        namespace: &str,
+        name: &str,
+        called: bool,
+        place: &Place<'_>,
+        steps: &mut usize,
+    ) -> Value {
+        if called {
+            let function = |namespace: &str| {
+                self.nearest_in(namespace, name, place.file, |fact| {
+                    fact.kind == FactKind::Function
+                })
+            };
+            return function(namespace)
+                .or_else(|| function(ROOT))
+                .map_or(Value::Unknown, |fact| {
+                    called_value(self.said_by(fact, steps))
+                });
+        }
+        match self.find_type(name, Some(namespace), place.file, place.owner) {
+            Ok((fact, _)) if fact.kind == FactKind::Alias => match self.said_by(fact, steps) {
+                Value::Of(ty) => Value::Itself(ty),
+                _ => Value::Unknown,
+            },
+            Ok((fact, _)) => Value::Itself(Type::at(name, Vec::new(), fact.file)),
+            Err(_) => Value::Itself(Type::outside(name, Vec::new())),
+        }
+    }
+
     fn said_by(&self, fact: &'a Fact, steps: &mut usize) -> Value {
         Chain::decode(&fact.gives).map_or(Value::Unknown, |chain| {
             self.follow(&chain, &self.place_of(fact), steps)
@@ -1176,7 +1726,7 @@ impl<'a> Types<'a> {
             Value::Module(module, file) => {
                 return self.of_module(&module, file, name, called, steps);
             }
-            Value::Outside => return Value::Outside,
+            Value::Outside => return plain_given(name).unwrap_or(Value::Outside),
             Value::Unknown => return Value::Unknown,
         };
         // A type of its own: `S::Error`, `Cart::value_type`.
@@ -1232,8 +1782,9 @@ impl<'a> Types<'a> {
             // A type or a module in this one: `Outer.Inner`, `Shop::Cart`.
             if is_type
                 && name.starts_with(char::is_uppercase)
-                && let Some(fact) =
-                    self.nearest(name, home, None, |fact| fact.kind == FactKind::Type)
+                && let Some(fact) = self
+                    .nested(name, &ty.name, home)
+                    .filter(|fact| fact.kind == FactKind::Type)
             {
                 let inner = Type::at(name, self.parameters_of(name, fact.file), fact.file);
                 return if called {
@@ -1298,15 +1849,33 @@ impl<'a> Types<'a> {
     /// What the member `name` of `ty`, a type no file here defines, gives: what
     /// is known of the containers, promises and optionals every language has.
     fn of_outside(ty: &Type, name: &str) -> Value {
-        let array = |of: Value| Value::Of(Type::outside(ARRAY, vec![of]));
-        // Nothing of the project's in it: nor in anything it gives.
-        if !holds_project_types(ty) {
-            return if ty.args.is_empty() && matches!(ty.name.as_str(), ARRAY | MAP) {
-                Value::Unknown
-            } else {
-                Value::Outside
-            };
+        // C#'s `limit.Value`, of an `int? limit`; `Convert.ToInt32(text)`.
+        if ty.args.is_empty() && matches!(name, "Value" | "GetValueOrDefault") {
+            return Value::Of(ty.clone());
         }
+        if ty.name == "Convert"
+            && let Some(to) = name.strip_prefix("To")
+        {
+            return Value::Of(Type::outside(to, Vec::new()));
+        }
+        if let Some(plain) = plain_given(name) {
+            return plain;
+        }
+        match Self::held_by(ty, name) {
+            // Nothing of the project's in it: nor in anything it gives.
+            Value::Unknown
+                if !holds_project_types(ty)
+                    && !(ty.args.is_empty() && matches!(ty.name.as_str(), ARRAY | MAP)) =>
+            {
+                Value::Outside
+            }
+            given => given,
+        }
+    }
+
+    /// What of `ty` the member `name` of such a container gives.
+    fn held_by(ty: &Type, name: &str) -> Value {
+        let array = |of: Value| Value::Of(Type::outside(ARRAY, vec![of]));
         let is_map = is_map(ty);
         let (first, last) = (ty.args.first(), ty.args.last());
         let held = if is_map { last } else { first };
@@ -1316,6 +1885,9 @@ impl<'a> Types<'a> {
             .flat_map(char::to_lowercase)
             .collect();
         match normal.as_str() {
+            // Java's `Map.Entry`, C#'s `KeyValuePair`.
+            "key" | "getkey" if ty.args.len() == 2 => first.cloned().unwrap_or(Value::Unknown),
+            "value" | "getvalue" if ty.args.len() == 2 => last.cloned().unwrap_or(Value::Unknown),
             "keys" | "keyset" => first.cloned().map_or(Value::Unknown, array),
             "values" | "valuecollection" => held.cloned().map_or(Value::Unknown, array),
             "entries" | "items" | "entryset" | "enumerate" | "iter" | "intoiter" | "itermut"
@@ -1736,7 +2308,7 @@ fn shared_parts(a: &Path, b: &Path) -> usize {
 
 /// The module `name` in `module`, as `language` writes it; `None` where a name
 /// taken from a module is no module.
-fn submodule(module: &str, name: &str, language: &str) -> Option<String> {
+pub(super) fn submodule(module: &str, name: &str, language: &str) -> Option<String> {
     let separator = match language {
         "rust" => "::",
         "php" => "\\",

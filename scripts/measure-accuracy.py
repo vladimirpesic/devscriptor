@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Measure an index's calls against a compiler-grade indexer's.
+"""Measure an index's links against a compiler-grade indexer's.
 
 A SCIP index (https://github.com/scip-code/scip), as rust-analyzer, scip-go,
 scip-python and others write one, says what every name in a project refers to.
 This compares each `calls` edge of a Devscriptor index with it, a call line at a
-time:
+time, and each `uses`, `inherits` and `implements` edge to a type:
 
     measure-accuracy.py PROJECT INDEX.scip INDEX.db [--min KEY=VALUE ...]
 
@@ -16,12 +16,17 @@ It prints one JSON object:
                          one of several candidates
     recall               of the calls the compiler resolves to a function of the
                          project, the share linked to it
+    type_precision       of the types linked to one definition, the share that the
+                         compiler finds named in what is linked to them
+    type_recall          of the project's types that the compiler finds named in
+                         signatures, the share linked
 
 with the counts behind them, and the called names behind most of the wrong
 certain links. A function that calls itself is left out of the calls, as the
-index links no definition to itself. A link whose line the SCIP index says nothing of (a value of no
-type in Python or JavaScript), or names something it could not find (an import of
-a package that is not installed), is counted as `undecided` and in no share.
+index links no definition to itself. A link whose line the SCIP index says nothing
+of (a value of no type in Python or JavaScript), or names something it could not
+find (an import of a package that is not installed), is counted as `undecided` and
+in no share.
 
 `--min` makes the command fail when a share is below a minimum
 (`--min certain_precision=0.9`).
@@ -41,6 +46,8 @@ DEFINES = 0x1 | 0x40
 # How far below the line its expression starts on a call's name may be: each
 # step of a chained call is on a line of its own.
 CHAIN_LINES = 60
+# The most lines a signature is read over.
+SIGNATURE_LINES = 12
 
 
 def varint(data, at):
@@ -196,7 +203,7 @@ class Project:
         """Whether what starts on the line `first` of `path` and is called `name`
         is the constructor of the type `symbol`, which some indexers name where
         code makes one (`new Cart()`)."""
-        return symbol.endswith(f"/{name}#") and any(
+        return bool(re.search(rf"[/#]{re.escape(name)}#$", symbol)) and any(
             file == path and line <= first for file, line in self.defined.get(symbol, ())
         )
 
@@ -216,6 +223,25 @@ class Project:
         return self.makes(symbol, name, path, first) or any(
             self.defines(overload, path, first, last) for overload in self.overloads(symbol)
         )
+
+    def is_type_of(self, symbol, name, kind, path, first, last):
+        """Whether `symbol`, a type's or a module's, is what spans the lines
+        `first` to `last` of `path` and is called `name`."""
+        if kind == "module" and re.search(rf"[` ./]{re.escape(name)}`?/(__init__:)?$", symbol):
+            return True
+        return self.is_of(symbol, name, path, first, last) or any(
+            file == path and first <= line <= min(last, first + 3)
+            for file, line in self.defined.get(symbol, ())
+        )
+
+    def signature_end(self, path, first, last):
+        """The last line of the signature of what spans the lines `first` to
+        `last`: the one its body, or what it is given, starts on."""
+        lines = self.lines(path)
+        for line in range(first, min(last, first + SIGNATURE_LINES)):
+            if re.search(r"[{;]|:\s*$|=>|\)\s*$|=\s*$", lines[line - 1]):
+                return line
+        return min(last, first + SIGNATURE_LINES)
 
     def unknown(self, symbol):
         """Whether the indexer names `symbol` without having found it."""
@@ -247,15 +273,17 @@ def edges(database, root):
     )
     for source, name, target, first, last, metadata in rows:
         metadata = json.loads(metadata or "{}")
-        yield (
-            os.path.relpath(source, root),
-            metadata.get("lines", []),
-            metadata.get("called_name", name),
-            os.path.relpath(target, root),
-            first,
-            last,
-            metadata.get("ambiguous") is True,
-        )
+        is_ambiguous = metadata.get("ambiguous") is True
+        for lines, ambiguous in (("lines", is_ambiguous), ("ambiguous_lines", True)):
+            yield (
+                os.path.relpath(source, root),
+                metadata.get(lines, []),
+                metadata.get("called_name", name),
+                os.path.relpath(target, root),
+                first,
+                last,
+                ambiguous,
+            )
 
 
 def functions(database, root):
@@ -268,6 +296,87 @@ def functions(database, root):
     ):
         found[os.path.relpath(path, root)].append((name, first, last))
     return found
+
+
+def measure_types(project, database):
+    """The shares of links to types: see the module's text."""
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    named = collections.defaultdict(list)
+    for (path, line), names in project.named.items():
+        named[path].append((line, names))
+    for lines in named.values():
+        lines.sort()
+
+    right = wrong = undecided = 0
+    linked = set()
+    for source, path, first, last, name, target, start, end, kind, metadata in connection.execute(
+        "SELECT s.id, s.file_path, s.start_line, s.end_line, t.name, t.file_path, t.start_line,"
+        " t.end_line, t.type, r.metadata FROM relationships r"
+        " JOIN entities s ON s.id = r.source_id JOIN entities t ON t.id = r.target_id"
+        " WHERE r.relationship_type IN ('uses', 'inherits', 'implements')"
+    ):
+        path, target = (os.path.relpath(file, project.root) for file in (path, target))
+        if path not in project.documents:
+            continue
+        symbols = [
+            symbol
+            for line, names in named[path]
+            if first <= line <= last
+            for written, symbol in names
+            if written.split(".")[-1] == name
+        ]
+        if any(project.is_type_of(symbol, name, kind, target, start, end) for symbol in symbols):
+            linked.add((source, target, start))
+            right += json.loads(metadata or "{}").get("ambiguous") is not True
+        elif all(project.unknown(symbol) for symbol in symbols):
+            undecided += 1
+        elif json.loads(metadata or "{}").get("ambiguous") is not True:
+            wrong += 1
+
+    entities = collections.defaultdict(list)
+    for entity, path, first, last in connection.execute(
+        "SELECT id, file_path, start_line, end_line FROM entities"
+        " WHERE type NOT IN ('module', 'namespace', 'constant')"
+    ):
+        entities[os.path.relpath(path, project.root)].append((first, last, entity))
+    wanted = found = 0
+    for path, lines in named.items():
+        for first, last, entity in entities.get(path, ()):
+            until = project.signature_end(path, first, last)
+            within = [
+                (start, end) for start, end, _ in entities[path] if first < start and end <= last
+            ]
+            for line, names in lines:
+                if not first <= line <= until or any(a <= line <= b for a, b in within):
+                    continue
+                for written, symbol in names:
+                    places = project.defined.get(symbol, ())
+                    # A macro's name refers to the types it expands to as well.
+                    called = re.search(r"([^/#.`$ ]+)`?#$", symbol)
+                    if not places or not called or called[1] != written.split(".")[-1]:
+                        continue
+                    if any(file == path and first <= at <= last for file, at in places):
+                        continue
+                    wanted += 1
+                    # A definition starts above its name where attributes or
+                    # modifiers lead to it, and below it in a `type (` group.
+                    found += any(
+                        (entity, file, start) in linked
+                        for file, at in places
+                        for start in range(at - SIGNATURE_LINES, at + 4)
+                    )
+    return {
+        "type_precision": share(right, right + wrong),
+        "type_recall": share(found, wanted),
+        "types_right": right,
+        "types_wrong": wrong,
+        "types_undecided": undecided,
+        "types_in_signatures": wanted,
+    }
+
+
+def share(part, whole):
+    return round(part / whole, 3) if whole else None
 
 
 def measure(project, database):
@@ -309,9 +418,6 @@ def measure(project, database):
                 if not ambiguous:
                     names[name] += 1
 
-    def share(part, whole):
-        return round(part / whole, 3) if whole else None
-
     return {
         "certain_precision": share(right[False], right[False] + wrong[False]),
         "ambiguous_precision": share(right[True], right[True] + wrong[True]),
@@ -323,6 +429,7 @@ def measure(project, database):
         "undecided": undecided,
         "calls": len(calls),
         "wrong_names": dict(names.most_common(12)),
+        **measure_types(project, database),
     }
 
 

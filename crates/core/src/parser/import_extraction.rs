@@ -963,11 +963,12 @@ fn parse_csharp_import(node: Node, content: &str) -> Vec<ImportInfo> {
 }
 
 /// Parse PHP imports: `use App\Http\Pagination;` and `use App\{A, B as C};`
-/// (each name of the group, under its prefix), each bound to its alias or
-/// its last name, as Kotlin's are; and the file an `include` or `require`
-/// names. A trait's `use` in a class is one of its supertypes. The grammar keeps the names of a namespace
-/// `use` in `namespace_use_clause`s, not among the declaration's own children,
-/// and a `require`'s file in its child, not an `argument` field.
+/// (each name of the group, under its prefix), each bound to its alias or its
+/// last name, as Kotlin's are; and the file an `include` or `require` names. A
+/// trait's `use` in a class is one of its supertypes. The grammar keeps the
+/// names of a namespace `use` in `namespace_use_clause`s, not among the
+/// declaration's own children, and a `require`'s file in its child, not an
+/// `argument` field.
 fn parse_php_import(node: Node, content: &str) -> Vec<ImportInfo> {
     let text = |part: Node| {
         part.utf8_text(content.as_bytes())

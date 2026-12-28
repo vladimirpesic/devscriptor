@@ -15,11 +15,15 @@
 //!   member as `Type.name`.
 //! - `calls <name>`, `reads <name>` — code on the line calls the function or
 //!   type, or reads the constant.
+//! - `uses <name>` — code on the line names the type. In a file with one such
+//!   comment every line that names a type has one; elsewhere, where a program
+//!   is about its calls, the types it names are left out.
 //! - `extends <name>`, `implements <name>`, `references <name>` (a SQL foreign
 //!   key) — of the entity the line declares, or of `<name>` in
 //!   `implements <name> from <name>`.
 //!
-//! `name@file` tells the definitions of a name in two files apart. A comment
+//! `name@file` tells the definitions of a name in two files apart, and
+//! `name#2` is the second function of its name in its file. A comment
 //! inside a chained call would be on no line an edge is recorded on: a call's
 //! line is the one its expression starts on.
 //!
@@ -79,13 +83,20 @@ const LANGUAGES: [&str; 27] = [
 const GAPS: &str = "gaps.txt";
 
 /// What the comments call a relationship, and the index.
-const EDGES: [(&str, &str); 5] = [
+const EDGES: [(&str, &str); 6] = [
     ("calls", "calls"),
     ("reads", "references"),
     ("extends", "inherits"),
     ("implements", "implements"),
+    ("uses", "uses"),
+    // A table's, which is no line's.
     ("references", "uses"),
 ];
+
+/// Whether an edge the comments call `kind` is one of the line it is made on.
+fn is_of_line(kind: &str) -> bool {
+    matches!(kind, "calls" | "reads" | "uses")
+}
 
 /// Where something is: the file, relative to the program's directory, and the
 /// line.
@@ -179,7 +190,7 @@ fn labelled(dir: &Path) -> Meaning {
                     Some((target, source)) => (target, Some(source.to_string())),
                     None => (name, declared.clone()),
                 };
-                let used = matches!(kind, "calls" | "reads");
+                let used = is_of_line(kind);
                 assert!(used || source.is_some(), "{file}:{number}: of what?");
                 meaning.edges.insert(
                     Edge {
@@ -256,14 +267,29 @@ fn read(db: &Path, dir: &Path) -> Meaning {
         .prepare(
             "SELECT s.file_path, json_extract(s.data, '$.parent_class'), s.name, \
              r.relationship_type, json_extract(t.data, '$.parent_class'), t.name, t.file_path, \
-             r.metadata FROM relationships r JOIN entities s ON s.id = r.source_id \
-             JOIN entities t ON t.id = r.target_id",
+             r.metadata, \
+             (SELECT count(*) FROM entities o WHERE o.file_path = t.file_path \
+              AND o.name = t.name AND o.type = t.type AND o.start_line <= t.start_line \
+              AND json_extract(o.data, '$.parent_class') IS json_extract(t.data, '$.parent_class')), \
+             (SELECT count(*) FROM entities o WHERE o.file_path = t.file_path \
+              AND o.name = t.name AND o.type = t.type \
+              AND json_extract(o.data, '$.parent_class') IS json_extract(t.data, '$.parent_class')) > 1 \
+             FROM relationships r JOIN entities s ON s.id = r.source_id \
+             JOIN entities t ON t.id = r.target_id \
+             WHERE t.type NOT IN ('module', 'namespace')",
         )
         .expect("the edges");
     let mut rows = edges.query([]).expect("the edges");
     while let Some(row) = rows.next().expect("an edge") {
         let kind: String = row.get(3).expect("its kind");
-        let Some((said, _)) = EDGES.iter().find(|(_, held)| *held == kind) else {
+        let file = relative(row.get(0).expect("its file"));
+        // A type a signature or a field names is a use of its line; the table
+        // a foreign key names is the table's.
+        let is_schema = file.ends_with(".sql");
+        let Some((said, _)) = EDGES
+            .iter()
+            .find(|(said, held)| *held == kind && (*said != "uses" || !is_schema))
+        else {
             continue;
         };
         let metadata: serde_json::Value = row
@@ -272,23 +298,33 @@ fn read(db: &Path, dir: &Path) -> Meaning {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         let ambiguous = metadata["ambiguous"] == true;
-        let file = relative(row.get(0).expect("its file"));
-        let target = named(row.get(4).expect("an owner"), row.get(5).expect("a name"));
-        let target_file = relative(row.get(6).expect("its target's file"));
-        let used = matches!(*said, "calls" | "reads");
-        let lines: Vec<u32> = metadata["lines"]
-            .as_array()
-            .map(|lines| {
-                let number = |line: &serde_json::Value| u32::try_from(line.as_u64()?).ok();
-                lines.iter().filter_map(number).collect()
-            })
-            .unwrap_or_default();
-        // A type a signature or a field names is a use no comment labels; the
-        // table a foreign key names is one that is.
-        if *said == "references" && !file.ends_with(".sql") {
-            continue;
+        let mut target = named(row.get(4).expect("an owner"), row.get(5).expect("a name"));
+        let (place, several): (u32, bool) = (
+            row.get(8).expect("its place among those of its name"),
+            row.get(9).expect("whether there are others"),
+        );
+        if several {
+            target.push_str(&format!("#{place}"));
         }
-        for line in if used { lines } else { vec![0] } {
+        let target_file = relative(row.get(6).expect("its target's file"));
+        let used = is_of_line(said);
+        let lines = |field: &str, ambiguous: bool| -> Vec<(u32, bool)> {
+            let number = |line: &serde_json::Value| u32::try_from(line.as_u64()?).ok();
+            let lines = metadata[field].as_array();
+            lines
+                .into_iter()
+                .flatten()
+                .filter_map(number)
+                .map(|line| (line, ambiguous))
+                .collect()
+        };
+        let mut lines_of_uses = lines("lines", ambiguous);
+        lines_of_uses.extend(lines("ambiguous_lines", true));
+        for (line, ambiguous) in if used {
+            lines_of_uses
+        } else {
+            vec![(0, ambiguous)]
+        } {
             let source = named(row.get(1).expect("an owner"), row.get(2).expect("a name"));
             meaning.edges.insert(
                 Edge {
@@ -305,8 +341,8 @@ fn read(db: &Path, dir: &Path) -> Meaning {
 }
 
 /// Whether the target `held`, with its file (`Cart.checkout@src/cart.rs`), is
-/// the one a comment names (`Cart.checkout`, `label@cart`). A constructor named
-/// after its type is the type (`Cart.Cart`).
+/// the one a comment names (`Cart.checkout`, `label@cart`, `Cart.add#2`). A
+/// constructor named after its type is the type (`Cart.Cart`).
 fn is_target(held: &str, said: &str) -> bool {
     let (held, held_in) = held.split_once('@').expect("a held target has its file");
     let (said, said_in) = match said.split_once('@') {
@@ -314,6 +350,11 @@ fn is_target(held: &str, said: &str) -> bool {
         None => (said, None),
     };
     let stem = Path::new(held_in).file_stem().unwrap_or_default();
+    // Which one of its name matters where the comment tells.
+    let held = match held.split_once('#') {
+        Some((name, _)) if !said.contains('#') => name,
+        _ => held,
+    };
     (held == said || held == format!("{said}.{said}"))
         && said_in.is_none_or(|file| stem.eq_ignore_ascii_case(file))
 }
@@ -406,7 +447,13 @@ async fn all_errors() -> (BTreeSet<String>, BTreeMap<&'static str, (usize, usize
     for language in LANGUAGES {
         scans.spawn(async move {
             let dir = programs().join(language);
-            let (said, held) = (labelled(&dir), indexed(&dir).await);
+            let (said, mut held) = (labelled(&dir), indexed(&dir).await);
+            // The types a file names, where its comments say which.
+            held.edges.retain(|edge, _| {
+                edge.kind != "uses"
+                    || (said.edges.keys())
+                        .any(|label| label.kind == "uses" && label.place.0 == edge.place.0)
+            });
             let labels = said.entities.len() + said.edges.len();
             (language, labels, errors(language, &said, &held))
         });

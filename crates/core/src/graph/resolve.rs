@@ -9,6 +9,7 @@
 //! again replaces exactly the edges derived from them, whatever else changed in
 //! the index since they were made.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,16 +18,23 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::database::{Database, StoredRef};
-use crate::entities::{EntityId, Relationship, RelationshipType, SymbolRef};
+use crate::entities::{EntityId, Relationship, RelationshipType, SymbolRef, is_type_definition};
 use crate::error::Result;
+use crate::graph::overloads::{self, Asked};
 use crate::graph::places::Places;
-use crate::graph::typing::{Facts, FileId, Receiver, Types, is_parameter, path_key};
+use crate::graph::typing::{
+    Facts, FileId, PASSED_ON, Receiver, Types, is_parameter, path_key, submodule, universal,
+};
 use crate::parser::SymbolEntry;
 use crate::parser::cross_file::{
     SymbolResolution, is_common_builtin, is_global, is_standard_macro,
 };
+use crate::parser::overloads::Argument;
 use crate::parser::relationship_extraction::generate_reverse_relationships;
-use crate::parser::symbol_table::{CallScope, MACRO, SymbolTable, calls_own_members, last_segment};
+use crate::parser::symbol_table::{
+    self, CallScope, MACRO, SymbolTable, Taken, calls_own_members, is_value_definition,
+    last_segment, same_type_name,
+};
 use crate::parser::typing::{ANY_TYPE, Chain};
 
 /// How many sources [`rebuild_edges_for_sources`] derives per transaction.
@@ -82,35 +90,44 @@ fn resolve_reference(
     table: &SymbolTable,
     source: &RefSource<'_>,
     reference: &SymbolRef,
+    given: symbol_table::Given<'_>,
     member: Option<SymbolResolution>,
     cross_file_calls: bool,
     fanout: usize,
 ) -> Vec<Relationship> {
     let name = reference.target_name.as_str();
-    let (resolution, metadata) = match (reference.kind, member) {
-        (RelationshipType::Calls, Some(member)) => {
-            (member, serde_json::json!({ "called_name": name }))
+    let resolution = member.unwrap_or_else(|| {
+        resolve_named(table, source, reference, given, cross_file_calls, fanout)
+    });
+    let metadata = |kind| match kind {
+        RelationshipType::Calls => {
+            serde_json::json!({ "called_name": name, "lines": [reference.line] })
         }
-        (RelationshipType::References, Some(member)) => {
-            (member, serde_json::json!({ "used_name": name }))
+        RelationshipType::References => {
+            serde_json::json!({ "used_name": name, "lines": [reference.line] })
         }
-        (kind, _) => resolve_named(table, source, reference, kind, cross_file_calls, fanout),
+        RelationshipType::Inherits | RelationshipType::Implements => {
+            serde_json::json!({ "child": source.name, "parent": name, "lines": [reference.line] })
+        }
+        _ => serde_json::json!({ "type_reference": name, "lines": [reference.line] }),
     };
-    let mut metadata = metadata;
-    metadata["lines"] = serde_json::json!([reference.line]);
     let now = OffsetDateTime::now_utc();
     resolution
         .entity_ids()
         .iter()
         .filter(|&&target_id| target_id != source.id)
         .map(|&target_id| {
+            let kind = |id| table.get_by_id(id).map_or("", |e| e.entity_type.as_str());
             let relationship_type = match reference.kind {
                 RelationshipType::Inherits => {
-                    let kind = |id| table.get_by_id(id).map(|e| e.entity_type.as_str());
                     crate::parser::relationship_extraction::extended_kind(
-                        source.kind.or_else(|| kind(source.id)).unwrap_or_default(),
-                        kind(target_id).unwrap_or_default(),
+                        source.kind.unwrap_or_else(|| kind(source.id)),
+                        kind(target_id),
                     )
+                }
+                // A type passed on, caught or compared with is one used.
+                RelationshipType::References if is_type_definition(kind(target_id)) => {
+                    RelationshipType::Uses
                 }
                 kind => kind,
             };
@@ -119,7 +136,7 @@ fn resolve_reference(
                 source_id: source.id,
                 target_id,
                 relationship_type,
-                metadata: Some(metadata.clone()),
+                metadata: Some(metadata(relationship_type)),
                 created_at: now,
             };
             relationship.mark_ambiguous(resolution.candidates());
@@ -129,18 +146,26 @@ fn resolve_reference(
 }
 
 /// The definitions `reference` may be of by its name, what it is written on
-/// and what its file imports, and the metadata of an edge to one.
+/// and what its file imports.
 fn resolve_named(
     table: &SymbolTable,
     source: &RefSource<'_>,
     reference: &SymbolRef,
-    kind: RelationshipType,
+    given: symbol_table::Given<'_>,
     cross_file_calls: bool,
     fanout: usize,
-) -> (SymbolResolution, serde_json::Value) {
+) -> SymbolResolution {
     let name = reference.target_name.as_str();
     let file = source.file_path;
-    match kind {
+    if let Some(Taken::At(lines)) = reference.qualifier.as_deref().and_then(Taken::read) {
+        let given = matches!(
+            reference.kind,
+            RelationshipType::Calls | RelationshipType::References
+        )
+        .then_some(given);
+        return table.resolve_at(name, lines, file, given, fanout);
+    }
+    match reference.kind {
         RelationshipType::Calls => {
             // A name a built-in of the caller's language has (`print`, `fmt`) is
             // the built-in, unless the file imports a definition of it. Go's
@@ -154,47 +179,32 @@ fn resolve_named(
             // A qualified call is of a member of the type its qualifier names,
             // and one through a path of nothing else.
             let scope = scope_of(source, reference);
-            let resolution = if !cross_file_calls || builtin {
-                table.resolve_local(
-                    name,
-                    scope,
-                    file,
-                    source.language,
-                    reference.arguments,
-                    fanout,
-                )
+            // What every type has is another's when the value is but named
+            // alike: `reader.Value.ToString()` is not `JValue`'s.
+            let is_of_any = universal(name, source.language).is_some()
+                && scope.named().is_some_and(|value| {
+                    !table.owners_of(name).any(|ty| same_type_name(ty, value))
+                });
+            if is_of_any {
+                SymbolResolution::Unresolved
+            } else if !cross_file_calls || builtin {
+                table.resolve_local(name, scope, file, source.language, given, fanout)
             } else {
-                table.resolve_call_in(
-                    name,
-                    scope,
-                    file,
-                    source.language,
-                    reference.arguments,
-                    fanout,
-                )
-            };
-            (resolution, serde_json::json!({ "called_name": name }))
+                table.resolve_call_in(name, scope, file, source.language, given, fanout)
+            }
         }
-        RelationshipType::Uses => (
-            table.resolve_type_in(name, file, source.language, fanout),
-            serde_json::json!({ "type_reference": name }),
-        ),
-        RelationshipType::Inherits | RelationshipType::Implements => (
-            table.resolve_type_in(name, file, source.language, fanout),
-            serde_json::json!({ "child": source.name, "parent": name }),
-        ),
+        RelationshipType::Uses | RelationshipType::Inherits | RelationshipType::Implements => {
+            table.resolve_type_in(name, file, source.language, fanout)
+        }
         // A name used as a value — a constant or property read
         // (`ReeferLimits.MAX_CELSIUS`), a function passed
         // (`HandleFunc("/x", handleCheckout)`): only a constant or a function
         // is one, a member of the type its qualifier names first.
         RelationshipType::References => {
             let scope = scope_of(source, reference);
-            (
-                table.resolve_value_in(name, scope, file, source.language, fanout),
-                serde_json::json!({ "used_name": name }),
-            )
+            table.resolve_value_in(name, scope, file, source.language, fanout)
         }
-        _ => (SymbolResolution::Unresolved, serde_json::Value::Null),
+        _ => SymbolResolution::Unresolved,
     }
 }
 
@@ -215,11 +225,13 @@ fn scope_of<'a>(source: &RefSource<'a>, reference: &'a SymbolRef) -> CallScope<'
 /// and only its name can tell. A type known to have no such member, nor any
 /// it extends, leaves the reference unresolved: it is of code outside the
 /// index, or of what no definition writes.
+#[allow(clippy::too_many_arguments)]
 fn resolve_member(
     table: &SymbolTable,
     types: &Types<'_>,
     source: &RefSource<'_>,
     reference: &SymbolRef,
+    given: symbol_table::Given<'_>,
     receiver: &Receiver,
     cross_file_calls: bool,
     fanout: usize,
@@ -234,10 +246,10 @@ fn resolve_member(
     }
     let fits = |entry: &SymbolEntry| {
         (cross_file_calls || entry.file_path == source.file_path)
-            && (!is_value || matches!(entry.entity_type.as_str(), "function" | "constant"))
+            && (!is_value || is_value_definition(&entry.entity_type, &entry.language))
     };
     let of = match receiver {
-        Receiver::Unknown => return None,
+        Receiver::Unknown | Receiver::Itself(..) => return None,
         Receiver::Module(module, file) => {
             return table.resolve_in_module(
                 name,
@@ -248,23 +260,15 @@ fn resolve_member(
                         .then(|| types.holds(module, *file, &entry.file_path))
                         .flatten()
                 },
-                reference.arguments,
+                given,
                 fanout,
             );
         }
         Receiver::Outside => &[][..],
         Receiver::Of(of) => of.as_slice(),
     };
-    let member_of = |owner: &str, near: &Path, fits: &dyn Fn(&SymbolEntry) -> bool| {
-        table.resolve_member(
-            name,
-            owner,
-            near,
-            source.language,
-            fits,
-            reference.arguments,
-            fanout,
-        )
+    let member_of = |owner: &str, near: &Path, given, fits: &dyn Fn(&SymbolEntry) -> bool| {
+        table.resolve_member(name, owner, near, source.language, fits, given, fanout)
     };
     // One that takes as many arguments as the call gives, in any of the types,
     // before one that does not: `SetToken(token, value)` is the base type's,
@@ -280,6 +284,12 @@ fn resolve_member(
         Some(_) => &[true, false],
     };
     for &strictly in passes {
+        // Of a project's own types, one whose member takes none of what is
+        // given is passed over for one it extends.
+        let given = symbol_table::Given {
+            strictly: strictly && passes.len() > 1 && of.len() > 1,
+            ..given
+        };
         let fits = |entry: &SymbolEntry| fits(entry) && (!strictly || takes(entry));
         // Dart's `Cart.empty()`, a constructor, is known by its whole name.
         if let [ty, ..] = of
@@ -291,7 +301,7 @@ fn resolve_member(
                 types.path(home),
                 source.language,
                 fits,
-                reference.arguments,
+                given,
                 fanout,
             )
         {
@@ -299,12 +309,17 @@ fn resolve_member(
         }
         for ty in of {
             let near = ty.home.map_or(source.file_path, |home| types.path(home));
-            let found = member_of(&ty.name, near, &|entry| {
+            let found = member_of(&ty.name, near, given, &|entry| {
                 fits(entry) && types.may_extend(ty, &entry.file_path, &entry.language)
             });
             if found.is_some() {
                 return found;
             }
+        }
+        // Python's `Cart.Item()`, a type in a type.
+        if !is_own && let Some((fact, holder)) = types.type_in(of, name) {
+            let there = types.path(fact);
+            return table.resolve_type_of(name, there, Some(holder), fanout);
         }
         // A name of its own type's or of anything else.
         if is_own {
@@ -312,7 +327,7 @@ fn resolve_member(
         }
         for (owner, file) in types.extensions(name, of) {
             let file = types.path(file);
-            let found = member_of(&owner, file, &|entry| {
+            let found = member_of(&owner, file, given, &|entry| {
                 fits(entry) && entry.file_path == file
             });
             if found.is_some() {
@@ -324,12 +339,16 @@ fn resolve_member(
             .owners_of(name)
             .find(|owner| is_parameter(owner, source.language))
         {
-            return member_of(owner, source.file_path, &fits);
+            return member_of(owner, source.file_path, given, &fits);
         }
     }
     // A field, which no definition is recorded for: the name is its own type's
     // whatever else has it. Java calls no field.
     if is_own && (is_value || source.language != "java") && types.is_field(name, of) {
+        return Some(SymbolResolution::Unresolved);
+    }
+    // Every type's own, though none of the project's writes it: `getClass()`.
+    if is_own && !is_value && universal(name, source.language).is_some() {
         return Some(SymbolResolution::Unresolved);
     }
     // One of the types extends another of the project's that no file defines
@@ -453,15 +472,19 @@ async fn derive_edges(
             .into_iter()
             .map(|source| (source.id, (source.name, source.entity_type)))
             .collect();
-        // The types of the sources that make calls or uses, which their
-        // `self` and `this` name (`self.total()`, `self.MAX`), and whose
-        // members they may name without it.
+        // The types the sources are members of, or are, which their `self`
+        // and `this` name (`self.total()`, `self.MAX`), and whose members and
+        // types they may name without it.
         let qualifying: Vec<EntityId> = refs
             .iter()
             .filter(|stored| {
                 matches!(
                     stored.reference.kind,
-                    RelationshipType::Calls | RelationshipType::References
+                    RelationshipType::Calls
+                        | RelationshipType::References
+                        | RelationshipType::Uses
+                        | RelationshipType::Inherits
+                        | RelationshipType::Implements
                 )
             })
             .map(|stored| stored.reference.source_id)
@@ -542,6 +565,36 @@ async fn derive_edges(
         )
         .await?;
         db.add_type_dependents(dependents).await?;
+        // The types that what the references name stands for: `Hono` of an
+        // `export { Hono as HonoBase }`.
+        let names: Vec<String> = receivers
+            .values()
+            .filter_map(|receiver| match receiver {
+                Receiver::Itself(name, ..) if !names_read.contains(&**name) => {
+                    Some(name.to_string())
+                }
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for entry in db.get_symbol_entries_named(&names, resolution.root).await? {
+            timing.definitions_read += 1;
+            table.add_entry(entry);
+        }
+        names_read.extend(names);
+        let sources = Sources {
+            names: &names_of,
+            owners: &owners_of,
+            receivers: &receivers,
+            resolution,
+        };
+        // Of the calls that several definitions are equally good for, what
+        // each gives and those take.
+        let tied = sources.tied(&table, &Types::new(&facts, &table), &refs);
+        let (given, dependents) =
+            follow_given(db, &tied, &mut facts, &mut table, resolution.root).await?;
+        db.add_type_dependents(dependents).await?;
         let types = Types::new(&facts, &table);
         timing.receivers += started.elapsed();
 
@@ -570,38 +623,20 @@ async fn derive_edges(
             let started = Instant::now();
             let mut edges = Vec::new();
             for stored in &group_refs {
-                let header = names_of.get(&stored.reference.source_id);
-                let source = RefSource {
-                    id: stored.reference.source_id,
-                    name: header.map(|(name, _)| name.as_str()),
-                    kind: header.map(|(_, kind)| kind.as_str()),
-                    file_path: Path::new(&stored.file_path),
-                    language: &stored.language,
-                    owner: owners_of
-                        .get(&stored.reference.source_id)
-                        .map(String::as_str),
+                let source = sources.source_of(stored);
+                let narrow = |candidates: &mut Vec<&SymbolEntry>, strictly: bool| {
+                    if let Some(list) = stored.reference.given.as_deref() {
+                        overloads::narrow(
+                            candidates,
+                            list,
+                            &stored.language,
+                            strictly,
+                            |at| given.argument(stored, source.owner, at),
+                            |asked| given.known.get(asked).cloned(),
+                        );
+                    }
                 };
-                let member = receiver_key(stored, source.owner)
-                    .and_then(|key| receivers.get(&key))
-                    .and_then(|receiver| {
-                        resolve_member(
-                            &table,
-                            &types,
-                            &source,
-                            &stored.reference,
-                            receiver,
-                            resolution.cross_file_calls,
-                            resolution.fanout,
-                        )
-                    });
-                edges.extend(resolve_reference(
-                    &table,
-                    &source,
-                    &stored.reference,
-                    member,
-                    resolution.cross_file_calls,
-                    resolution.fanout,
-                ));
+                edges.extend(sources.edges_of(&table, &types, stored, &source, &narrow));
             }
             let mut edges = merge_lines(edges);
             let reverse = generate_reverse_relationships(&edges);
@@ -653,28 +688,395 @@ async fn derive_edges(
     Ok((inserted, cross_file))
 }
 
-/// What tells one receiver from another: the steps to it, the file they were
-/// recorded in, and the type of the member they were.
-type ReceiverKey<'r> = (Option<&'r str>, &'r str, Option<&'r str>);
+/// What is known of the sources of a chunk's references.
+struct Sources<'a> {
+    /// The names and kinds of those that name their supertypes.
+    names: &'a HashMap<EntityId, (String, String)>,
+    /// The types those that make calls or uses are members of.
+    owners: &'a HashMap<EntityId, String>,
+    /// What the calls and uses are made on.
+    receivers: &'a HashMap<Key<'a>, Receiver>,
+    resolution: Resolution<'a>,
+}
 
-/// The receiver of `stored`, made in a member of `owner`: what it is written
-/// on, or the member's own type where a name alone may be of its members.
-/// `None` when it has none, or its file does not tell what that is.
-fn receiver_key<'r>(stored: &'r StoredRef, owner: Option<&'r str>) -> Option<ReceiverKey<'r>> {
-    let reference = &stored.reference;
-    if !matches!(
-        reference.kind,
-        RelationshipType::Calls | RelationshipType::References
-    ) {
-        return None;
+impl<'a> Sources<'a> {
+    /// The entity `stored` is made in.
+    fn source_of(&self, stored: &'a StoredRef) -> RefSource<'a> {
+        let header = self.names.get(&stored.reference.source_id);
+        RefSource {
+            id: stored.reference.source_id,
+            name: header.map(|(name, _)| name.as_str()),
+            kind: header.map(|(_, kind)| kind.as_str()),
+            file_path: Path::new(&stored.file_path),
+            language: &stored.language,
+            owner: self
+                .owners
+                .get(&stored.reference.source_id)
+                .map(String::as_str),
+        }
     }
-    let own =
-        reference.qualifier.is_none() && owner.is_some() && calls_own_members(&stored.language);
-    (reference.receiver.is_some() || own).then_some((
-        reference.receiver.as_deref(),
-        stored.file_path.as_str(),
-        owner,
-    ))
+
+    /// The edges of `stored`, made in `source`, of whose equally good
+    /// definitions `narrow` leaves those that take what a call gives.
+    fn edges_of(
+        &self,
+        table: &SymbolTable,
+        types: &Types<'_>,
+        stored: &'a StoredRef,
+        source: &RefSource<'a>,
+        narrow: symbol_table::Narrow<'_>,
+    ) -> Vec<Relationship> {
+        let given = symbol_table::Given {
+            count: stored.reference.arguments,
+            narrow: stored.reference.given.is_some().then_some(narrow),
+            strictly: false,
+        };
+        let member = key_of(stored, source.owner)
+            .and_then(|key| Some((key, self.receivers.get(&key)?)))
+            .and_then(|(key, receiver)| match key {
+                Key::Value { .. } => resolve_member(
+                    table,
+                    types,
+                    source,
+                    &stored.reference,
+                    given,
+                    receiver,
+                    self.resolution.cross_file_calls,
+                    self.resolution.fanout,
+                ),
+                Key::Type { .. } if stored.reference.kind == RelationshipType::Calls => {
+                    resolve_made(table, types, source, receiver, given, self.resolution)
+                }
+                Key::Type { .. } => {
+                    resolve_definition(table, types, receiver, self.resolution.fanout)
+                }
+                Key::Placed { .. } => Some(resolve_placed(
+                    table,
+                    types,
+                    source,
+                    receiver,
+                    self.resolution,
+                )),
+                Key::Taken { name, .. } => Some(resolve_taken(
+                    table,
+                    types,
+                    source,
+                    &stored.reference,
+                    name,
+                    receiver,
+                    self.resolution.fanout,
+                )),
+            });
+        resolve_reference(
+            table,
+            source,
+            &stored.reference,
+            given,
+            member,
+            self.resolution.cross_file_calls,
+            self.resolution.fanout,
+        )
+    }
+
+    /// Those of `refs` that several definitions are equally good for, though
+    /// the file tells what they give, each with what is to be known of that
+    /// and of what the definitions take.
+    fn tied<'r>(
+        &self,
+        table: &SymbolTable,
+        types: &Types<'_>,
+        refs: &'r [StoredRef],
+    ) -> Vec<(&'r StoredRef, HashSet<Asked>)>
+    where
+        'r: 'a,
+    {
+        let mut tied = Vec::new();
+        for stored in refs {
+            let Some(given) = stored.reference.given.as_deref() else {
+                continue;
+            };
+            if !table.has_several(&stored.reference.target_name) {
+                continue;
+            }
+            let source = self.source_of(stored);
+            let asked: RefCell<HashSet<Asked>> = RefCell::default();
+            self.edges_of(table, types, stored, &source, &|candidates, _| {
+                let parameters = candidates
+                    .iter()
+                    .flat_map(|entry| overloads::asked_of(entry));
+                asked.borrow_mut().extend(parameters);
+            });
+            let mut asked = asked.into_inner();
+            if !asked.is_empty() {
+                let count = Argument::decode(given).len();
+                asked.extend((0..count).filter_map(|at| argument_asked(stored, source.owner, at)));
+                tied.push((stored, asked));
+            }
+        }
+        tied
+    }
+}
+
+/// What is followed through the project's files, by the `file` it is written
+/// in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key<'r> {
+    /// The value that `steps` lead to in a member of the type `owner`; without
+    /// steps, one of that type.
+    Value {
+        steps: Option<&'r str>,
+        file: &'r str,
+        owner: Option<&'r str>,
+    },
+    /// The type `name`, as `path` qualifies it, in the code of the type
+    /// `owner`.
+    Type {
+        name: &'r str,
+        path: Option<&'r str>,
+        file: &'r str,
+        owner: Option<&'r str>,
+    },
+    /// The `name` an import takes from `module`.
+    Taken {
+        name: &'r str,
+        module: &'r str,
+        file: &'r str,
+    },
+    /// The `name` that PHP finds in `namespace`.
+    Placed {
+        name: &'r str,
+        namespace: &'r str,
+        file: &'r str,
+    },
+}
+
+impl<'r> Key<'r> {
+    const fn file(self) -> &'r str {
+        match self {
+            Self::Value { file, .. }
+            | Self::Type { file, .. }
+            | Self::Taken { file, .. }
+            | Self::Placed { file, .. } => file,
+        }
+    }
+
+    /// The value that was `asked`.
+    fn asked((steps, file, owner): &'r Asked) -> Self {
+        Self::Value {
+            steps: Some(steps),
+            file,
+            owner: owner.as_deref(),
+        }
+    }
+
+    /// Ask for the names it starts with and goes through.
+    fn want_names(self, wanted: &mut HashSet<String>) {
+        let mut want = |text: &str| {
+            for name in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@')))
+            {
+                if !name.is_empty() && !wanted.contains(name) {
+                    wanted.insert(name.to_string());
+                }
+            }
+        };
+        match self {
+            Self::Value { steps, owner, .. } => {
+                want(steps.unwrap_or_default());
+                want(owner.unwrap_or_default());
+            }
+            Self::Type { name, path, .. } => {
+                want(name);
+                want(path.unwrap_or_default());
+            }
+            Self::Placed { name, .. } => want(name),
+            Self::Taken { .. } => {}
+        }
+    }
+
+    /// What it comes to, `file` being the place of its file.
+    fn follow(self, types: &Types<'_>, file: FileId) -> Receiver {
+        match self {
+            Self::Value { steps, owner, .. } => types.receiver(steps, file, owner),
+            Self::Type {
+                name, path, owner, ..
+            } => types.definition(name, path, file, owner),
+            Self::Taken { name, module, .. } => types.module(module, name, file),
+            Self::Placed {
+                name, namespace, ..
+            } => types.placed(name, namespace, file),
+        }
+    }
+}
+
+/// What decides which definitions `stored`, made in a member of `owner`, is
+/// of: of a call or a use, what it is written on, or the member's own type
+/// where a name alone may be of its members; of a type's name, the type.
+/// `None` when it is of nothing the file tells.
+fn key_of<'r>(stored: &'r StoredRef, owner: Option<&'r str>) -> Option<Key<'r>> {
+    let reference = &stored.reference;
+    let file = stored.file_path.as_str();
+    let name = reference.target_name.as_str();
+    if let Some(Taken::Under(namespace)) = reference.qualifier.as_deref().and_then(Taken::read) {
+        return Some(Key::Placed {
+            name,
+            namespace,
+            file,
+        });
+    }
+    match reference.kind {
+        RelationshipType::Calls
+            if let Some(Taken::Made(path)) =
+                reference.qualifier.as_deref().and_then(Taken::read) =>
+        {
+            Some(Key::Type {
+                name,
+                path: Some(path),
+                file,
+                owner,
+            })
+        }
+        RelationshipType::Calls | RelationshipType::References => {
+            let own = reference.qualifier.is_none()
+                && owner.is_some()
+                && calls_own_members(&stored.language);
+            (reference.receiver.is_some() || own).then_some(Key::Value {
+                steps: reference.receiver.as_deref(),
+                file,
+                owner,
+            })
+        }
+        // SQL's tables are known by their names alone.
+        RelationshipType::Uses | RelationshipType::Inherits | RelationshipType::Implements
+            if stored.language != "sql" =>
+        {
+            let qualifier = reference.qualifier.as_deref();
+            match qualifier.and_then(Taken::read) {
+                Some(Taken::At(_) | Taken::Under(_) | Taken::Made(_)) => None,
+                Some(Taken::From(module) | Taken::Module(module)) => {
+                    Some(Key::Taken { name, module, file })
+                }
+                None => Some(Key::Type {
+                    name,
+                    path: qualifier,
+                    file,
+                    owner,
+                }),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The definition of the type that `receiver` says a name is of; `None` when
+/// nothing tells which that is, and only the name can.
+fn resolve_definition(
+    table: &SymbolTable,
+    types: &Types<'_>,
+    receiver: &Receiver,
+    fanout: usize,
+) -> Option<SymbolResolution> {
+    match receiver {
+        Receiver::Itself(name, file, within) => {
+            table.resolve_type_of(name, types.path(*file), within.as_deref(), fanout)
+        }
+        Receiver::Outside => Some(SymbolResolution::Unresolved),
+        Receiver::Unknown | Receiver::Module(..) | Receiver::Of(_) => None,
+    }
+}
+
+/// What a call in `source` makes one of the type `receiver` with: a constructor
+/// that takes what is `given`, or the type; `None` when nothing tells which
+/// type that is.
+fn resolve_made(
+    table: &SymbolTable,
+    types: &Types<'_>,
+    source: &RefSource<'_>,
+    receiver: &Receiver,
+    given: symbol_table::Given<'_>,
+    resolution: Resolution<'_>,
+) -> Option<SymbolResolution> {
+    match receiver {
+        Receiver::Itself(name, file, within) => {
+            let file = types.path(*file);
+            if !resolution.cross_file_calls && file != source.file_path {
+                return Some(SymbolResolution::Unresolved);
+            }
+            table.resolve_made(name, file, within.as_deref(), given, resolution.fanout)
+        }
+        Receiver::Outside => Some(SymbolResolution::Unresolved),
+        Receiver::Unknown | Receiver::Module(..) | Receiver::Of(_) => None,
+    }
+}
+
+/// The definition in a namespace that `receiver` says a name is of, for a
+/// reference in `source`.
+fn resolve_placed(
+    table: &SymbolTable,
+    types: &Types<'_>,
+    source: &RefSource<'_>,
+    receiver: &Receiver,
+    resolution: Resolution<'_>,
+) -> SymbolResolution {
+    let Receiver::Itself(name, file, _) = receiver else {
+        return SymbolResolution::Unresolved;
+    };
+    let file = types.path(*file);
+    if !resolution.cross_file_calls && file != source.file_path {
+        return SymbolResolution::Unresolved;
+    }
+    table.resolve_free(name, file, resolution.fanout)
+}
+
+/// What `reference`, of an import in `source`, takes: the definitions of
+/// `name` in the module that `receiver` is, or a module itself.
+fn resolve_taken(
+    table: &SymbolTable,
+    types: &Types<'_>,
+    source: &RefSource<'_>,
+    reference: &SymbolRef,
+    name: &str,
+    receiver: &Receiver,
+    fanout: usize,
+) -> SymbolResolution {
+    let Receiver::Module(module, file) = receiver else {
+        return SymbolResolution::Unresolved;
+    };
+    let whole = reference
+        .qualifier
+        .as_deref()
+        .and_then(Taken::read)
+        .is_some_and(|taken| matches!(taken, Taken::Module(_)));
+    // What the module's own files define, or any it may pass on.
+    let found = |own: bool| {
+        let holds = |entry: &SymbolEntry| {
+            types
+                .holds(module, *file, &entry.file_path)
+                .filter(|&rank| !own || rank < PASSED_ON)
+        };
+        table.resolve_in_module(
+            name,
+            source.file_path,
+            source.language,
+            holds,
+            symbol_table::Given::default(),
+            fanout,
+        )
+    };
+    // Python's `from shop import cart` takes the module `shop.cart`.
+    let of_module = || {
+        let module = if whole {
+            module.to_string()
+        } else {
+            submodule(module, name, source.language)?
+        };
+        table.resolve_module(name, &module, source.file_path)
+    };
+    let resolution = if whole {
+        of_module()
+    } else {
+        found(true).or_else(of_module).or_else(|| found(false))
+    };
+    resolution.unwrap_or(SymbolResolution::Unresolved)
 }
 
 /// The whole name of the Dart constructor `stored` may be a call of:
@@ -704,13 +1106,10 @@ async fn follow_receivers<'r>(
     facts: &mut Facts,
     table: &mut SymbolTable,
     root: &Path,
-) -> Result<(
-    HashMap<ReceiverKey<'r>, Receiver>,
-    Vec<(String, Vec<String>)>,
-)> {
-    let mut receivers: HashMap<ReceiverKey, Receiver> = HashMap::new();
+) -> Result<(HashMap<Key<'r>, Receiver>, Vec<(String, Vec<String>)>)> {
+    let mut seen: HashSet<Key> = HashSet::new();
     let mut asked_by: HashMap<&str, HashSet<String>> = HashMap::new();
-    let mut pending: Vec<(ReceiverKey, FileId)> = Vec::new();
+    let mut pending: Vec<(Key, FileId)> = Vec::new();
     // The names each receiver starts with and steps through, read at once.
     let mut wanted: HashSet<String> = HashSet::from([ANY_TYPE.to_string()]);
     for stored in refs {
@@ -732,29 +1131,48 @@ async fn follow_receivers<'r>(
         let owner = owners_of
             .get(&stored.reference.source_id)
             .map(String::as_str);
-        let Some(key) = receiver_key(stored, owner) else {
+        let Some(key) = key_of(stored, owner) else {
             continue;
         };
-        // An extension method's, or a field's of the type around.
-        let is_asked_by_name = stored.language == "c_sharp" || stored.reference.qualifier.is_none();
+        // An extension method's, a field's of the type around, or a type's in
+        // another.
+        let name = stored.reference.target_name.as_str();
+        let is_asked_by_name = matches!(key, Key::Value { .. })
+            && (stored.language == "c_sharp"
+                || stored.reference.qualifier.is_none()
+                || (stored.language != "go" && name.starts_with(char::is_uppercase)));
         if is_asked_by_name && !wanted.contains(&stored.reference.target_name) {
             wanted.insert(stored.reference.target_name.clone());
         }
-        if receivers.insert(key, Receiver::Unknown).is_some() {
+        if !seen.insert(key) {
             continue;
         }
         pending.push((key, facts.file(&stored.file_path, &stored.language)));
-        for name in key
-            .0
-            .unwrap_or_default()
-            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '@')))
-            .chain(owner)
-        {
-            if !name.is_empty() && !wanted.contains(name) {
-                wanted.insert(name.to_string());
-            }
-        }
+        key.want_names(&mut wanted);
     }
+    let receivers = follow_keys(db, pending, wanted, facts, table, root, |key, asked| {
+        asked_by.entry(key.file()).or_default().extend(asked);
+    })
+    .await?;
+    let dependents = asked_by
+        .into_iter()
+        .map(|(file, names)| (file.to_string(), names.into_iter().collect()))
+        .collect();
+    Ok((receivers, dependents))
+}
+
+/// Follow each of `pending`, with what is said of `wanted` read first, and
+/// `note` the names each was followed by.
+async fn follow_keys<'k>(
+    db: &Database,
+    mut pending: Vec<(Key<'k>, FileId)>,
+    mut wanted: HashSet<String>,
+    facts: &mut Facts,
+    table: &mut SymbolTable,
+    root: &Path,
+    mut note: impl FnMut(Key<'k>, HashSet<String>),
+) -> Result<HashMap<Key<'k>, Receiver>> {
+    let mut receivers: HashMap<Key, Receiver> = HashMap::with_capacity(pending.len());
     for _ in 0..ROUNDS {
         let names: Vec<String> = wanted
             .drain()
@@ -770,7 +1188,7 @@ async fn follow_receivers<'r>(
         {
             let types = Types::new(facts, table);
             for (key, file) in pending {
-                let receiver = types.receiver(key.0, file, key.2);
+                let receiver = key.follow(&types, file);
                 let missing = types.take_wanted();
                 if !missing.names.is_empty() || !missing.imports.is_empty() || missing.places {
                     unfinished.push((key, file));
@@ -778,7 +1196,7 @@ async fn follow_receivers<'r>(
                 wanted.extend(missing.names);
                 imports_wanted.extend(missing.imports);
                 places_wanted |= missing.places;
-                asked_by.entry(key.1).or_default().extend(missing.asked);
+                note(key, missing.asked);
                 receivers.insert(key, receiver);
             }
         }
@@ -798,11 +1216,89 @@ async fn follow_receivers<'r>(
         }
         facts.add_imports_of(files.iter().map(String::as_str));
     }
-    let dependents = asked_by
+    Ok(receivers)
+}
+
+/// What the arguments of calls that several definitions are equally good for
+/// are, and what the parameters of those take.
+#[derive(Default)]
+struct Followed {
+    /// Each followed, by what was asked.
+    known: HashMap<Asked, Receiver>,
+}
+
+impl Followed {
+    /// What the argument at `at` of `stored`, made in a member of `owner`, is.
+    fn argument(&self, stored: &StoredRef, owner: Option<&str>, at: usize) -> Option<Receiver> {
+        let asked = argument_asked(stored, owner, at)?;
+        self.known.get(&asked).cloned()
+    }
+}
+
+/// What is asked of the argument at `at` that `stored` gives.
+fn argument_asked(stored: &StoredRef, owner: Option<&str>, at: usize) -> Option<Asked> {
+    let given = stored.reference.given.as_deref()?;
+    let (_, value) = *Argument::decode(given).get(at)?;
+    Some((
+        value?.to_string(),
+        stored.file_path.clone(),
+        owner.map(str::to_string),
+    ))
+}
+
+/// Follow what the calls among `asked`, each with what it asks, give and what
+/// the definitions they may be of take. Returns that, and for each file the
+/// names it was followed by.
+async fn follow_given(
+    db: &Database,
+    asked: &[(&StoredRef, HashSet<Asked>)],
+    facts: &mut Facts,
+    table: &mut SymbolTable,
+    root: &Path,
+) -> Result<(Followed, Vec<(String, Vec<String>)>)> {
+    let mut languages: HashMap<&Asked, &str> = HashMap::new();
+    for (stored, asks) in asked {
+        for ask in asks {
+            languages.entry(ask).or_insert(&stored.language);
+        }
+    }
+    let mut wanted = HashSet::new();
+    let mut pending = Vec::with_capacity(languages.len());
+    for (&ask, &language) in &languages {
+        let key = Key::asked(ask);
+        key.want_names(&mut wanted);
+        pending.push((key, facts.file(&ask.1, language)));
+    }
+    let mut asked_for: HashMap<Key, HashSet<String>> = HashMap::new();
+    let receivers = follow_keys(db, pending, wanted, facts, table, root, |key, names| {
+        asked_for.entry(key).or_default().extend(names);
+    })
+    .await?;
+    let mut by_file: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (stored, asks) in asked {
+        let names = by_file.entry(&stored.file_path).or_default();
+        for ask in asks {
+            names.extend(
+                asked_for
+                    .get(&Key::asked(ask))
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
+    }
+    let dependents = by_file
         .into_iter()
-        .map(|(file, names)| (file.to_string(), names.into_iter().collect()))
+        .map(|(file, names)| {
+            let names = names.into_iter().map(str::to_string).collect();
+            (file.to_string(), names)
+        })
         .collect();
-    Ok((receivers, dependents))
+    let known = languages
+        .into_keys()
+        .filter_map(|ask| Some((ask.clone(), receivers.get(&Key::asked(ask))?.clone())))
+        .collect();
+    Ok((Followed { known }, dependents))
 }
 
 /// The places of the project under `root`.
@@ -818,15 +1314,9 @@ async fn read_places(db: &Database, root: &Path) -> Result<Places> {
 /// all of them (`"lines"`, in order): the references a source makes to one
 /// definition yield one edge, which the database would otherwise keep with
 /// the first reference's line alone. The edge is ambiguous only when each of
-/// those references left the definition one of several.
+/// those references left the definition one of several; the lines of those
+/// that did are apart from the others' (`"ambiguous_lines"`).
 fn merge_lines(edges: Vec<Relationship>) -> Vec<Relationship> {
-    let lines = |edge: &Relationship| -> Vec<u64> {
-        edge.metadata
-            .as_ref()
-            .and_then(|metadata| metadata["lines"].as_array())
-            .map(|lines| lines.iter().filter_map(serde_json::Value::as_u64).collect())
-            .unwrap_or_default()
-    };
     let mut merged: Vec<Relationship> = Vec::with_capacity(edges.len());
     let mut at: HashMap<(EntityId, EntityId, RelationshipType), usize> = HashMap::new();
     for edge in edges {
@@ -837,16 +1327,31 @@ fn merge_lines(edges: Vec<Relationship>) -> Vec<Relationship> {
             continue;
         };
         let kept = &mut merged[index];
-        let mut all = lines(kept);
-        all.extend(lines(&edge));
-        all.sort_unstable();
-        all.dedup();
-        let certain = !edge.is_ambiguous();
+        let (mut certain, mut ambiguous) = (Vec::new(), kept.ambiguous_lines());
+        for edge in [&*kept, &edge] {
+            if edge.is_ambiguous() {
+                ambiguous.extend(edge.lines());
+            } else {
+                certain.extend(edge.lines());
+            }
+        }
+        let has_certain = !(kept.is_ambiguous() && edge.is_ambiguous());
+        for lines in [&mut certain, &mut ambiguous] {
+            lines.sort_unstable();
+            lines.dedup();
+        }
+        ambiguous.retain(|line| !certain.contains(line));
         if let Some(fields) = kept.metadata.as_mut().and_then(|m| m.as_object_mut()) {
-            fields.insert("lines".to_string(), serde_json::json!(all));
-            if certain {
+            if has_certain {
                 fields.remove("ambiguous");
                 fields.remove("candidates");
+                fields.insert("lines".to_string(), serde_json::json!(certain));
+                if !ambiguous.is_empty() {
+                    let ambiguous = serde_json::json!(ambiguous);
+                    fields.insert("ambiguous_lines".to_string(), ambiguous);
+                }
+            } else {
+                fields.insert("lines".to_string(), serde_json::json!(ambiguous));
             }
         }
     }
@@ -906,9 +1411,16 @@ mod tests {
         assert!(merged[0].is_ambiguous(), "every call was ambiguous");
         assert_eq!(lines(&merged[1]), serde_json::json!([9]));
 
-        let merged = merge_lines(vec![call(caller, add, 9, 2), call(caller, add, 4, 1)]);
+        let merged = merge_lines(vec![
+            call(caller, add, 9, 2),
+            call(caller, add, 4, 1),
+            call(caller, add, 7, 2),
+            call(caller, add, 4, 2),
+        ]);
         assert_eq!(merged.len(), 1);
         assert!(!merged[0].is_ambiguous(), "one call was certain");
+        assert_eq!(merged[0].lines(), [4]);
+        assert_eq!(merged[0].ambiguous_lines(), [7, 9]);
         assert!(
             merged[0]
                 .metadata

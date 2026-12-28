@@ -1098,6 +1098,13 @@ impl Relationship {
         lines_of(self.metadata.as_ref())
     }
 
+    /// The lines of the source's file on which this edge, which is certain on
+    /// [`Self::lines`], is one of several equally good resolutions.
+    #[must_use]
+    pub fn ambiguous_lines(&self) -> Vec<u32> {
+        listed_lines(self.metadata.as_ref(), "ambiguous_lines")
+    }
+
     /// Whether this edge is one of several equally good resolutions of a name
     /// (see [`Self::mark_ambiguous`]).
     #[must_use]
@@ -1122,8 +1129,12 @@ pub fn confidence_of(metadata: Option<&serde_json::Value>) -> f64 {
 /// [`Relationship::lines`] of an edge with the metadata `metadata`.
 #[must_use]
 pub fn lines_of(metadata: Option<&serde_json::Value>) -> Vec<u32> {
+    listed_lines(metadata, "lines")
+}
+
+fn listed_lines(metadata: Option<&serde_json::Value>, field: &str) -> Vec<u32> {
     metadata
-        .and_then(|metadata| metadata["lines"].as_array())
+        .and_then(|metadata| metadata[field].as_array())
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_u64)
@@ -1160,6 +1171,10 @@ pub struct SymbolRef {
     /// How many arguments a call gives, when its syntax tells
     /// ([`Arity`](crate::parser::arity::Arity)).
     pub arguments: Option<u8>,
+    /// What those are, as far as the file tells, where that may decide which
+    /// of a name's functions a call is of, as
+    /// [`crate::parser::overloads`] stores them.
+    pub given: Option<String>,
     /// The line the reference is on, counted from 1.
     pub line: u32,
 }

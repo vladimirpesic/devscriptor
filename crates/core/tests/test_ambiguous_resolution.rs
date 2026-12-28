@@ -22,18 +22,19 @@ const OVERLOADED: [&str; 6] = ["add", "sub", "mul", "div", "neg", "shift"];
 
 /// `src/Calc.java` declares an `int` and a `long` overload of every name in
 /// [`OVERLOADED`], the `int` one first, plus `twice`, which calls `add` in
-/// the same file. `src/Main.java` calls every overloaded name once.
+/// the same file. `src/Main.java` calls every overloaded name once. What they
+/// give is of no type the files tell, so either overload may take it.
 fn overloads() -> Vec<(&'static str, String)> {
     let mut calc = String::from("public class Calc {\n");
     for name in OVERLOADED {
         calc.push_str(&format!("public int {name}(int a) {{\nreturn a;\n}}\n"));
         calc.push_str(&format!("public long {name}(long a) {{\nreturn a;\n}}\n"));
     }
-    calc.push_str("public int twice(int a) {\nreturn add(a) + add(a);\n}\n}\n");
+    calc.push_str("public int twice(int a) {\nreturn add(Clock.now()) + add(Clock.now());\n}\n}\n");
 
     let mut main = String::from("public class Main {\npublic void run(Calc calc) {\n");
     for name in OVERLOADED {
-        main.push_str(&format!("calc.{name}(1);\n"));
+        main.push_str(&format!("calc.{name}(Clock.now());\n"));
     }
     main.push_str("}\n}\n");
 

@@ -34,6 +34,8 @@ const TRANSPARENT: &[&str] = &[
     "expression_list",
     "tuple_expression",
     "parenthesized_statements",
+    "literal",
+    "call_argument",
     "variable_reference",
 ];
 
@@ -87,6 +89,15 @@ const DART_OPERATIONS: &[&str] = &[
     "assignment_expression",
 ];
 
+/// Whether `&&` and `||` give one of their operands in `language`, not whether
+/// it is true.
+fn is_scripted(language: &str) -> bool {
+    matches!(
+        language,
+        "javascript" | "typescript" | "tsx" | "vue" | "svelte" | "ruby"
+    )
+}
+
 /// How deep an expression is read.
 const MAX_DEPTH: usize = 24;
 
@@ -127,6 +138,20 @@ impl<'t> Bindings<'t> {
             "instance_variable" => {
                 return Chain::own().then(Step::Member(self.text(node).to_string()));
             }
+            // Java's `Cart.this`, in a class written in one of `Cart`'s members.
+            "field_access"
+                if self.language == "java"
+                    && field("field").is_some_and(|name| name.kind() == "this") =>
+            {
+                return self.typed(field("object")?);
+            }
+            // Java's `Cart.class`, C#'s `typeof(Cart)`, Kotlin's `Cart::class`.
+            // PHP's `Util\Cart`.
+            "qualified_name" | "relative_name" if self.language == "php" => {
+                return Some(Chain(vec![Step::Name(self.text(node).to_string())]));
+            }
+            "class_literal" if self.language == "java" => return Chain::typed("Class"),
+            "typeof_expression" if self.language == "c_sharp" => return Chain::typed("Type"),
             "relative_scope" => {
                 return match self.text(node).trim() {
                     "parent" => Chain::own().then(Step::Super),
@@ -163,6 +188,21 @@ impl<'t> Bindings<'t> {
                     .content
                     .get(left.end_byte()..right.start_byte())?
                     .trim();
+                let is_truth = matches!(
+                    between,
+                    "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">="
+                ) || (matches!(between, "&&" | "||") && !is_scripted(self.language));
+                if is_truth {
+                    return Chain::typed("Boolean");
+                }
+                // `"total " + total` is a text.
+                if between == "+"
+                    && [left, right]
+                        .iter()
+                        .any(|side| side.kind().contains("string"))
+                {
+                    return Chain::typed("String");
+                }
                 return matches!(between, "??" | "||" | "or" | "?:" | "||=")
                     .then(|| inner(left).or_else(|| inner(right)))?;
             }
@@ -235,6 +275,9 @@ impl<'t> Bindings<'t> {
         {
             return Chain::typed(number_type(self.text(node), self.language));
         }
+        if kind.starts_with("char") && kind.ends_with("literal") {
+            return Chain::typed("char");
+        }
         if kind.starts_with("boolean") {
             return Chain::typed("Boolean");
         }
@@ -268,7 +311,14 @@ impl<'t> Bindings<'t> {
                 "unary_expression" | "prefix_expression" | "pointer_expression"
             ) && text.starts_with(['!', '-', '+', '~'])
             {
-                return Chain::typed("number");
+                let of = last_named_child(node)
+                    .filter(|_| !text.starts_with('!'))
+                    .and_then(inner);
+                return match of.as_ref().map(|chain| chain.0.as_slice()) {
+                    Some([Step::Typed(_)]) => of,
+                    _ if text.starts_with('!') => Chain::typed("Boolean"),
+                    _ => Chain::typed("number"),
+                };
             }
             let holds = if node.named_child_count() == 1 {
                 node.named_child(0)
@@ -739,6 +789,10 @@ impl<'t> Bindings<'t> {
         }
         if MAKERS.contains(&callee.kind()) {
             return inner(callee);
+        }
+        // Java calls no value: `cart()` is the method, whatever `cart` is.
+        if self.language == "java" {
+            return Chain::name(&name)?.then(Step::Call);
         }
         once(inner(callee)?.then(Step::Call)?, waits)
     }

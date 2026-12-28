@@ -10,7 +10,7 @@ use crate::parser::cross_file::is_common_builtin;
 use crate::parser::import_extraction::ImportInfo;
 use crate::parser::language_config::{get_language_config, matches_node_type};
 use crate::parser::symbol_table::{
-    CallScope, MACRO, calls_members_only, last_segment, names_module,
+    CallScope, MACRO, Taken, calls_members_only, language_family, last_segment, names_module,
 };
 use crate::parser::typing::Chain;
 use crate::parser::typing::TypeFact;
@@ -25,10 +25,13 @@ mod documented;
 mod expressions;
 mod hierarchy;
 mod imports;
+mod namespaces;
 mod nesting;
 mod qualifiers;
+mod scopes;
 #[cfg(test)]
 mod tests;
+mod type_uses;
 mod value_uses;
 
 use bindings::Bindings;
@@ -36,9 +39,12 @@ use calls::*;
 use hierarchy::*;
 pub(crate) use hierarchy::{Supertype, base_type_name, collect_supertypes, extended_kind};
 use imports::*;
+use namespaces::{NameOf, Namespaces};
 pub(crate) use nesting::generate_reverse_relationships;
 use nesting::*;
 use qualifiers::*;
+use scopes::{Definitions, Nest, Within};
+use type_uses::record_type_uses;
 use value_uses::*;
 
 /// What a file's parse tree yields besides its entities.
@@ -49,9 +55,8 @@ pub struct Extraction {
     /// the reverse of each.
     pub relationships: Vec<Relationship>,
     /// Every reference the file's entities make, resolved or not: calls,
-    /// supertypes, the tables a foreign key names, and imported names. The
-    /// types their signatures name come from the entities themselves
-    /// ([`super::symbol_table::type_refs`]).
+    /// supertypes, the types their code names, the tables a foreign key names,
+    /// the constants and functions they use as values, and imported names.
     pub refs: Vec<SymbolRef>,
     /// The module the file's code outside every entity is, when that code
     /// calls something other than its language's built-ins and no entity
@@ -110,6 +115,7 @@ pub fn extract_relationships(
         language,
         file_path,
         Bindings::read(tree, content, language),
+        Namespaces::read(tree, content, language),
     );
     let module = provisional_module(tree, content, entities, language, file_path);
     let mut line_index = Extents::new(entities.iter().chain(&module));
@@ -157,6 +163,7 @@ pub fn extract_relationships(
         &line_index,
         &mut out,
     );
+    record_type_uses(tree, content, language, &names, &line_index, &mut out);
     let mut id_map = build_id_map(entities);
     if let Some(module) = &module {
         id_map.insert(module.id(), module.name());
@@ -182,6 +189,9 @@ pub fn extract_relationships(
     out.module = module;
     out.facts
         .extend(names.bindings.facts(entities, &line_index));
+    if let Some(namespaces) = &names.namespaces {
+        namespaces.say(&mut out.facts, entities);
+    }
     out.facts.sort_unstable();
     out.facts.dedup();
 
@@ -220,6 +230,16 @@ fn provisional_module(
     )
 }
 
+/// What a reference to a type names.
+struct TypeNamed<'a> {
+    /// The type's name, which is not always what the file calls it.
+    name: String,
+    /// What the reference is qualified with ([`SymbolRef::qualifier`]).
+    qualifier: Option<String>,
+    /// The types of the file itself that it is of.
+    seen: Vec<&'a Entity>,
+}
+
 /// The file's entities by name, for resolving the names its code references.
 struct LocalNames<'a> {
     /// Each name's definitions, earliest first; extraction order between
@@ -227,6 +247,8 @@ struct LocalNames<'a> {
     by_name: std::collections::HashMap<&'a str, Vec<&'a Entity>>,
     /// The type definitions among them, in the same order.
     types_by_name: std::collections::HashMap<&'a str, Vec<&'a Entity>>,
+    /// Those a name is of, by where it is written.
+    definitions: Definitions<'a>,
     /// How many of several definitions a reference is linked to (at least 1).
     fanout: usize,
     /// Each entity by id: the source of a reference, whose type a `self` or
@@ -239,8 +261,12 @@ struct LocalNames<'a> {
     /// The names the file's imports bind (`json`, `np`, `os` of `os.path`):
     /// a call through one is of another file's module.
     bound: std::collections::HashSet<&'a str>,
+    /// The file's imports.
+    imports: &'a [ImportInfo],
     /// The names its code binds, and what each is given.
     bindings: Bindings<'a>,
+    /// What tells a PHP file's names in full; `None` in another language.
+    namespaces: Option<Namespaces>,
 }
 
 impl<'a> LocalNames<'a> {
@@ -251,6 +277,7 @@ impl<'a> LocalNames<'a> {
         language: &'a str,
         file: &'a str,
         bindings: Bindings<'a>,
+        namespaces: Option<Namespaces>,
     ) -> Self {
         let mut by_name: std::collections::HashMap<&str, Vec<&Entity>> =
             std::collections::HashMap::new();
@@ -272,6 +299,7 @@ impl<'a> LocalNames<'a> {
             })
             .collect();
         Self {
+            definitions: Definitions::of(&by_name, &bindings),
             by_name,
             types_by_name,
             fanout: fanout.max(1),
@@ -285,7 +313,73 @@ impl<'a> LocalNames<'a> {
                 .iter()
                 .filter_map(|import| import.bound_name(language))
                 .collect(),
+            imports,
             bindings,
+            namespaces,
+        }
+    }
+
+    /// What the call `node` of `name` on nothing, in the entity `source`, is
+    /// recorded to call, where the file's namespaces tell: its name, and the
+    /// namespace that is in.
+    fn placed_call(
+        &self,
+        node: Node,
+        name: &str,
+        source: Uuid,
+        content: &str,
+    ) -> Option<(String, String)> {
+        let namespaces = self.namespaces.as_ref()?;
+        let line = start_line(node);
+        let (of, path) = namespaces::called(node, content)?;
+        // `new self()`, `new static`.
+        let own = matches!(name, "self" | "static") && of == NameOf::Type;
+        let (namespace, name) = if own {
+            (
+                namespaces.at(line).to_string(),
+                self.owner_of(source)?.to_string(),
+            )
+        } else {
+            namespaces.named(name, path, of, line)
+        };
+        Some((name, Taken::Under(&namespace).to_string()))
+    }
+
+    /// The file's own definitions that `name`, written at the byte `at` in the
+    /// entity `source`, is of when `qualifier` places it: in a namespace
+    /// ([`Taken::Under`]), or among the types of a path ([`Taken::Made`]).
+    /// `None` when it does not.
+    fn placed(
+        &self,
+        name: &str,
+        qualifier: Option<&str>,
+        at: usize,
+        source: Uuid,
+    ) -> Option<Vec<&'a Entity>> {
+        let namespace = match qualifier.and_then(Taken::read)? {
+            Taken::Under(namespace) => namespace,
+            Taken::Made(path) => {
+                let owner = self.owner_of(source);
+                let bindings = &self.bindings;
+                return Some(self.definitions.seen(name, Some(path), at, owner, bindings));
+            }
+            Taken::At(_) | Taken::From(_) | Taken::Module(_) => return None,
+        };
+        let namespaces = self.namespaces.as_ref()?;
+        let defined = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+        let is_there = |entity: &&Entity| {
+            entity_owner(entity).is_none()
+                && entity.entity_type() != "namespace"
+                && namespaces.at(entity.location().start_line) == namespace
+        };
+        Some(defined.iter().copied().filter(is_there).collect())
+    }
+
+    /// `chain`, recorded on `line`, as it is stored.
+    fn encoded(&self, chain: Chain, line: u32) -> String {
+        match &self.namespaces {
+            Some(namespaces) => namespaces.chain(chain, line).encode(),
+            None => chain.encode(),
         }
     }
 
@@ -481,6 +575,74 @@ impl<'a> LocalNames<'a> {
         }
     }
 
+    /// What the reference to the type `name`, written at the byte `at` after
+    /// `path` in the entity `source`, names: the file's types it is of, those
+    /// seen from there, by their lines, else its path. `None` when it is of a
+    /// type parameter that nothing is known of.
+    fn type_named(
+        &self,
+        name: &str,
+        path: Option<String>,
+        at: usize,
+        source: Option<&Entity>,
+    ) -> Option<TypeNamed<'a>> {
+        // PHP's `use` may call it something else.
+        if let Some(namespaces) = &self.namespaces {
+            let line = self.bindings.line_at(at);
+            let (namespace, name) = namespaces.named(name, path.as_deref(), NameOf::Type, line);
+            let seen = self.types_by_name.get(name.as_str());
+            let seen = seen
+                .into_iter()
+                .flatten()
+                .filter(|entity| namespaces.at(entity.location().start_line) == namespace)
+                .copied()
+                .collect();
+            return Some(TypeNamed {
+                name,
+                qualifier: Some(namespace),
+                seen,
+            });
+        }
+        let named = |qualifier: Option<String>, seen: Vec<&'a Entity>| {
+            Some(TypeNamed {
+                name: name.to_string(),
+                qualifier,
+                seen,
+            })
+        };
+        let owner = source.and_then(entity_owner);
+        let seen = self
+            .definitions
+            .seen(name, path.as_deref(), at, owner, &self.bindings);
+        if !seen.is_empty() {
+            return named(Some(at_lines(&seen)), seen);
+        }
+        // Rust's `S::Error` of an `S: Sink` is `Sink`'s.
+        match path
+            .as_deref()
+            .map(|path| self.bindings.type_parameter(path, at))
+        {
+            Some(Some(Some(bound))) => {
+                let bound = bound.split('<').next().unwrap_or(bound).trim();
+                named(Some(bound.to_string()), Vec::new())
+            }
+            Some(Some(None)) => None,
+            _ => named(path, Vec::new()),
+        }
+    }
+
+    /// The file's definitions that `name`, called or used as a value at the
+    /// byte `at` on nothing, is of, when a function has one of its own of the
+    /// name: none where it is neither seen nor imported, and no file's names
+    /// reach another's by themselves. `None` when its name alone has to say.
+    fn value_named(&self, name: &str, at: usize) -> Option<Vec<&'a Entity>> {
+        let seen = self.definitions.seen_value(name, at, &self.bindings)?;
+        let is_whole = matches!(language_family(self.language), "javascript" | "python");
+        let is_imported =
+            || self.bound.contains(name) || self.imports.iter().any(|import| import.is_wildcard);
+        (!seen.is_empty() || (is_whole && !is_imported())).then_some(seen)
+    }
+
     /// The first fan-out of `definitions`, and how many there are.
     fn capped<'m>(&self, definitions: &'m [&'a Entity]) -> (&'m [&'a Entity], usize) {
         let linked = definitions.len().min(self.fanout);
@@ -505,6 +667,17 @@ impl<'a> LocalNames<'a> {
             .or_else(|| definitions.first())
             .copied()
     }
+}
+
+/// What a reference to `definitions` of its own file is qualified with: the
+/// lines they start on.
+fn at_lines(definitions: &[&Entity]) -> String {
+    let mut lines: Vec<String> = definitions
+        .iter()
+        .map(|entity| entity.location().start_line.to_string())
+        .collect();
+    lines.dedup();
+    Taken::At(&lines.join(",")).to_string()
 }
 
 /// The type `entity` is a member of: a method's class, a constant's
@@ -734,7 +907,7 @@ fn try_extract_relationship<'a>(
 
     // Check for import/use relationships
     if matches_node_type(node_type, &config.import_nodes) {
-        extract_import_relationship(node, content, language, names, line_index, out);
+        extract_import_relationship(node, names, line_index, out);
     }
 }
 

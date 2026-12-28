@@ -485,7 +485,8 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             module_nodes: vec!["mod_item"],
             namespace_nodes: vec![],
             struct_nodes: vec!["struct_item"],
-            type_alias_nodes: vec!["type_item"],
+            // A trait's `type Error;` is one its implementations say.
+            type_alias_nodes: vec!["type_item", "associated_type"],
             constant_nodes: vec!["const_item", "static_item"],
             // Definitions only: an invocation (`vec![…]`) is a call (`call_nodes`),
             // and a `macro_rule` is one arm of its definition.
@@ -555,7 +556,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["declaration", "init_declarator"],
             macro_nodes: vec!["preproc_def", "preproc_function_def", "preproc_call"],
             import_nodes: vec!["preproc_include"],
-            call_nodes: vec!["call_expression"],
+            call_nodes: vec!["call_expression", "new_expression"],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["field_declaration"],
@@ -655,7 +656,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             module_nodes: vec![],
             namespace_nodes: vec![],
             struct_nodes: vec![],
-            type_alias_nodes: vec!["typealias_declaration"],
+            type_alias_nodes: vec!["typealias_declaration", "associatedtype_declaration"],
             // A `let`, not a `var` (`is_immutable_binding`).
             constant_nodes: vec!["property_declaration"],
             macro_nodes: vec!["macro_declaration"],
@@ -982,11 +983,12 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
         // .NET languages
         "vb_net" => LanguageNodeConfig {
             function_nodes: vec!["method_declaration", "constructor_declaration"],
-            class_nodes: vec!["class_block"],
+            // A `Module` is a class whose members are all shared.
+            class_nodes: vec!["class_block", "module_block"],
             enum_nodes: vec!["enum_block"],
             interface_nodes: vec!["interface_block"],
             trait_nodes: vec![],
-            module_nodes: vec!["module_block"],
+            module_nodes: vec![],
             namespace_nodes: vec!["namespace_block"],
             struct_nodes: vec!["structure_block"],
             type_alias_nodes: vec!["delegate_declaration"],
@@ -1013,7 +1015,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["declaration", "init_declarator"],
             macro_nodes: vec!["preproc_def", "preproc_function_def"],
             import_nodes: vec!["preproc_include"],
-            call_nodes: vec!["call_expression"],
+            call_nodes: vec!["call_expression", "new_expression"],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["field_declaration"],

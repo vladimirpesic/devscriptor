@@ -243,7 +243,6 @@ async fn a_member_is_reached_through_the_type_it_implements() {
     assert_eq!(
         found,
         [
-            ("Ping".to_string(), 0.3),
             ("do_GET".to_string(), 0.3),
             ("radius".to_string(), 0.5),
             ("unused_inner".to_string(), 0.9),

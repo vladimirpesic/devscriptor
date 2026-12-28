@@ -439,7 +439,7 @@ async fn test_get_relationships_marks_ambiguous_edges() {
     .unwrap();
     std::fs::write(
         proj.join("Main.java"),
-        "public class Main {\npublic void run(Calc calc) {\ncalc.add(1);\n}\n}\n",
+        "public class Main {\npublic void run(Calc calc) {\ncalc.add(Clock.now());\n}\n}\n",
     )
     .unwrap();
     module

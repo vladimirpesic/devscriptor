@@ -62,6 +62,12 @@ pub(super) const CALLEE_WRAPPERS: &[(&str, Option<&str>)] = &[
     ("await_expression", None),
 ];
 
+/// Whether a node of `kind` is a member of something, or a path
+/// ([`MEMBER_ACCESSES`]).
+pub(super) fn is_member_access(kind: &str) -> bool {
+    MEMBER_ACCESSES.iter().any(|(access, _)| *access == kind)
+}
+
 /// What a call on a string literal is made on (`", ".join(parts)`), as
 /// recorded: its text says nothing of what it calls.
 const LITERAL: &str = "\"\"";

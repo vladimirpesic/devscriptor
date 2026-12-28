@@ -20,9 +20,12 @@ pub(crate) const TUPLE: &str = "()";
 /// The name of a function's type: `(Order) => void`, `func(int) error`.
 pub(crate) const FUNCTION: &str = "fn";
 
-/// The name of a type itself used as a value: Python's `type[Cart]`, Java's
-/// `Class<Cart>`.
+/// The name of a type itself used as a value: Python's `type[Cart]`. Java's
+/// `Class<Cart>` has none of `Cart`'s members, and is a type of its own.
 pub(crate) const CLASS_OF: &str = "class";
+
+/// The name of what a type holds that is told to hold anything: `List<?>`.
+pub(crate) const ANYTHING: &str = "?";
 
 /// The type its declaration is in, as Rust, Swift and Python name it.
 pub(crate) const SELF: &str = "Self";
@@ -380,10 +383,11 @@ fn read_at(text: &str, language: &str, depth: usize) -> Option<Written> {
     let at = head
         .rfind(['.', ':', '\\', '/'])
         .map_or(0, |separator| separator + 1);
-    let (path, name) = (
-        head[..at].trim_end_matches(['.', ':', '\\', '/']),
-        &head[at..],
-    );
+    let (path, name) = match head.split_at(at) {
+        // PHP's `\Cart` is of the root.
+        ("\\", name) => ("\\", name),
+        (path, name) => (path.trim_end_matches(['.', ':', '\\', '/']), name),
+    };
     let name = name.trim_start_matches('$');
     if name.is_empty()
         || !name
@@ -398,6 +402,10 @@ fn read_at(text: &str, language: &str, depth: usize) -> Option<Written> {
         .into_iter()
         .map(|arg| {
             let arg = arg.trim();
+            // Java's `List<?>` and Kotlin's `List<*>` hold anything.
+            if matches!(arg, "?" | "*") {
+                return Some(Written::named(ANYTHING, Vec::new()));
+            }
             // `Iterator<Item = Order>`, `? extends Order`, `out Order`.
             let arg = arg.split_once('=').map_or(arg, |(_, ty)| ty).trim();
             let arg = arg.strip_prefix('?').unwrap_or(arg).trim();
@@ -424,7 +432,7 @@ fn read_at(text: &str, language: &str, depth: usize) -> Option<Written> {
                 of(only)
             };
         }
-        "type" | "Type" | "Class" | "KClass" if args.len() == 1 => Written::named(CLASS_OF, args),
+        "type" | "Type" if args.len() == 1 => Written::named(CLASS_OF, args),
         // What gives a value of its own type: TypeScript's `this`, PHP's
         // `static`, Objective-C's `instancetype`.
         "Self" | "self" | "static" | "this" | "instancetype" => Written::named(SELF, Vec::new()),
@@ -469,6 +477,13 @@ pub(crate) fn number_type(text: &str, language: &str) -> &'static str {
         ("ruby", false) => "Float",
         ("dart", true) => "int",
         ("dart", false) => "double",
+        ("java", true) if text.ends_with(['l', 'L']) => "long",
+        ("java" | "cpp" | "cuda", true) => "int",
+        ("java" | "cpp" | "cuda", false) if text.ends_with(['f', 'F']) => "float",
+        ("java" | "cpp" | "cuda", false) => "double",
+        ("solidity", _) => "uint256",
+        ("vb_net", true) => "Int32",
+        ("vb_net", false) => "Double",
         _ => "number",
     }
 }
@@ -779,6 +794,7 @@ mod tests {
             ("solidity", "(Order memory)", "Order"),
             ("php", "?Cart", "Cart"),
             ("php", "\\Shop\\Cart", "\\Shop/Cart"),
+            ("php", "?\\Cart", "\\/Cart"),
             ("objc", "NSArray<Order *> *", "NSArray<Order>"),
             ("objc", "instancetype", "Self"),
             ("dart", "Future<List<Order>>", "Future<List<Order>>"),

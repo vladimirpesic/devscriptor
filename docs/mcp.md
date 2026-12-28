@@ -571,17 +571,19 @@ both endpoints (`source`/`target`) and their types, and where each is defined
 — the target of an edge (a called function, a parent type, a referenced table)
 is looked up by id, so you never get a bare UUID and need no follow-up
 `get_entity_details` to read it. A call, a use of a type, a supertype or a
-name used as a value (a function passed, a constant read) also gives `lines`: the lines of the source's file it
-is made on, every one of them when the source makes it more than once. Without
+name used as a value (a function passed, a constant read) also gives `lines`:
+the lines of the source's file it is made on, every one of them when the source
+makes it more than once. Without
 `relationship_type`, each edge is given once, as its source's: `calls` and not
 also the `called_by` row stored with it, `has_method` and not also `method_of`;
 asking for a kind (`called_by` included) gives the edges of that kind. An edge
 with `"ambiguous": true` is one of several equally good resolutions of a name,
-such as a call to overloaded methods: the call is linked to each of them (up to
-three, in a fixed order) rather than to one picked arbitrarily, so treat it as a
-possible target, not a certain one. The field is absent when the edge's target
-is the only definition that fits, or when one of the source's references to it
-is certain.
+such as a call of a method on a value whose type no file tells: the call is
+linked to each of them (up to three, in a fixed order) rather than to one picked
+arbitrarily, so treat it as a possible target, not a certain one. The field is
+absent when the edge's target is the only definition that fits, or when one of
+the source's references to it is certain; the lines of the others are then in
+`ambiguous_lines`, not in `lines`.
 
 ```json
 { "entity_type": "function", "name": "parse_file", "file_path": "src/parser.rs" }

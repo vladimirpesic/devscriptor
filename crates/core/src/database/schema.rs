@@ -168,6 +168,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             qualifier TEXT,          -- receiver, or path ending in `::`, when the parser has one
             receiver TEXT,           -- the steps to what that is, when the file tells
             arguments INTEGER,       -- how many a call gives, when its syntax tells
+            given TEXT,              -- what those are, where functions of one name differ in it
             language TEXT NOT NULL,
             line INTEGER NOT NULL
         );

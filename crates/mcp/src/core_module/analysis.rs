@@ -1,6 +1,6 @@
 //! Analysis tool implementations: dead code, complexity, entity details, relationships
 
-use devscriptor_core::entities::RelationshipType;
+use devscriptor_core::entities::{Relationship, RelationshipType};
 use devscriptor_core::utils::path_contains;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -266,15 +266,14 @@ impl CoreModule {
             return Ok((response, files));
         }
 
-        // First pass: gather the raw, de-duplicated edges as id triples, each
-        // with its ambiguity mark and the lines it is made on. Names are
+        // First pass: gather the raw, de-duplicated edges as id triples. Names are
         // resolved afterwards in one batched lookup so an edge's *target*
         // (which is almost never in this entity's own match set) comes back as
         // a name rather than a bare UUID. Unless a type is asked for, each fact
         // is given once: a reverse row (`called_by` of a `calls` edge) and
         // `method_of`, the twin of `has_method`, repeat an edge the answer
         // holds, as the edges of both ends are read.
-        let mut raw_edges: Vec<(String, String, String, bool, Vec<u32>)> = Vec::new();
+        let mut raw_edges: Vec<(String, String, String, Relationship)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
 
         for entity_id in entity_ids {
@@ -297,9 +296,7 @@ impl CoreModule {
                         if !seen.insert(key) {
                             continue;
                         }
-                        let lines = rel.lines();
-                        let ambiguous = rel.is_ambiguous();
-                        raw_edges.push((source_id, target_id, rel_type, ambiguous, lines));
+                        raw_edges.push((source_id, target_id, rel_type, rel));
                     }
                 }
                 Err(e) => {
@@ -319,7 +316,7 @@ impl CoreModule {
         // sources) in a single batched DB lookup.
         let unresolved: Vec<devscriptor_core::entities::EntityId> = raw_edges
             .iter()
-            .flat_map(|(s, t, _, _, _)| [s, t])
+            .flat_map(|(s, t, _, _)| [s, t])
             .filter(|id| !id_to_name.contains_key(*id))
             .filter_map(|id| uuid::Uuid::parse_str(id).ok())
             .collect::<std::collections::HashSet<_>>()
@@ -349,7 +346,7 @@ impl CoreModule {
 
         let filtered: Vec<RelationshipInfo> = raw_edges
             .into_iter()
-            .map(|(source_id, target_id, rel_type, ambiguous, lines)| {
+            .map(|(source_id, target_id, rel_type, edge)| {
                 let source = id_to_name.get(&source_id);
                 let target = id_to_name.get(&target_id);
                 RelationshipInfo {
@@ -366,8 +363,9 @@ impl CoreModule {
                     source_line: source.map(|e| e.line),
                     target_file: target.map(|e| e.file.clone()),
                     target_line: target.map(|e| e.line),
-                    lines,
-                    ambiguous,
+                    lines: edge.lines(),
+                    ambiguous: edge.is_ambiguous(),
+                    ambiguous_lines: edge.ambiguous_lines(),
                 }
             })
             .collect();

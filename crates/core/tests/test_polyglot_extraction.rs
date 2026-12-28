@@ -853,7 +853,7 @@ fn a_class_names_its_supertypes_in_every_language() {
         (
             "php",
             "cart.php",
-            "<?php\ninterface Priced {}\nclass Base {}\nclass Cart extends \\Shop\\Base implements Priced {}\n",
+            "<?php\nnamespace Shop;\ninterface Priced {}\nclass Base {}\nclass Cart extends \\Shop\\Base implements Priced {}\n",
             &[
                 ("Cart", "inherits", "Base"),
                 ("Cart", "implements", "Priced"),
@@ -1018,7 +1018,7 @@ End Namespace
         ("Cart", "class"),
         ("Point", "struct"),
         ("Status", "enum"),
-        ("Helpers", "module"),
+        ("Helpers", "class"),
         ("Limit", "constant"),
     ] {
         assert!(
@@ -1048,7 +1048,7 @@ End Namespace
             ("New", Some("Cart")),
             ("Price", Some("Cart")),
             ("Total", Some("Cart")),
-            ("Log", None),
+            ("Log", Some("Helpers")),
         ]
     );
 
@@ -1883,8 +1883,8 @@ fn go_imports_give_each_package() {
 }
 
 /// A Python import uses each name it brings in and the module a `from`
-/// import takes them from: every name of `import os.path, numpy as np`, by the
-/// name it imports (`os`, `numpy`), the name an alias stands for (`sub` of
+/// import takes them from: every module of `import os.path, numpy as np`, by
+/// its last name (`path`, `numpy`), the name an alias stands for (`sub` of
 /// `sub as s`), and a relative module by its name (`pkg` of `.pkg`), never by
 /// its dots.
 #[test]
@@ -1903,7 +1903,10 @@ from m import *
         .map(|r| r.target_name.as_str())
         .collect();
     used.sort_unstable();
-    assert_eq!(used, ["helpers", "m", "numpy", "os", "other", "pkg", "sub"]);
+    assert_eq!(
+        used,
+        ["helpers", "m", "numpy", "other", "path", "pkg", "sub"]
+    );
 }
 
 /// A qualified call is of a member of the type its qualifier names: `self`

@@ -51,24 +51,26 @@ pub(super) fn extract_class_hierarchy_relationships(
         return;
     };
     for supertype in supertypes {
-        if is_linked_supertype(&class_name, &supertype.name) {
+        if is_linked_supertype(&supertype.name, names)
+            && let Some(named) = names.type_named(
+                &supertype.name,
+                supertype.path.clone(),
+                supertype.at,
+                Some(class),
+            )
+        {
+            link_supertypes(class, &supertype, &named.seen, names, out);
             out.refs.push(SymbolRef {
                 source_id: class.id(),
                 kind: supertype_kind(supertype.implemented),
-                target_name: supertype.name.clone(),
-                qualifier: None,
+                target_name: named.name,
+                qualifier: named.qualifier,
                 receiver: None,
                 arguments: None,
+                given: None,
                 line: start_line(node),
             });
         }
-        out.relationships.extend(build_hierarchy_rels(
-            (std::slice::from_ref(&class), 1),
-            &class_name,
-            &supertype.name,
-            supertype.implemented,
-            names,
-        ));
     }
 }
 
@@ -87,7 +89,11 @@ pub(super) fn extract_rust_impl_relationship<'a>(
     ) else {
         return;
     };
-    let trait_name = base_type_name(trait_node, content);
+    let mut named = Vec::new();
+    push_supertypes(trait_node, content, true, &mut named);
+    let Some(implemented) = named.into_iter().next() else {
+        return;
+    };
     let type_name = base_type_name(type_node, content);
     // `impl<T: Shape> Report for T` makes a `Report` of any type.
     let is_any = names
@@ -100,27 +106,30 @@ pub(super) fn extract_rust_impl_relationship<'a>(
     // The implementing type is defined in this file, or the impl names no
     // entity of it.
     let implementors = names.type_candidates(&type_name);
-    if is_linked_supertype(&type_name, &trait_name) {
-        out.refs
-            .extend(implementors.0.iter().map(|implementor| SymbolRef {
-                source_id: implementor.id(),
-                kind: RelationshipType::Implements,
-                target_name: trait_name.clone(),
-                qualifier: None,
-                receiver: None,
-                arguments: None,
-                line: start_line(node),
-            }));
+    if !is_linked_supertype(&implemented.name, names) {
+        return;
     }
     // Each implementor is a reference of its own, resolved on its own.
     for implementor in implementors.0 {
-        out.relationships.extend(build_hierarchy_rels(
-            (std::slice::from_ref(implementor), 1),
-            &type_name,
-            &trait_name,
-            true,
-            names,
-        ));
+        let Some(named) = names.type_named(
+            &implemented.name,
+            implemented.path.clone(),
+            implemented.at,
+            Some(implementor),
+        ) else {
+            continue;
+        };
+        link_supertypes(implementor, &implemented, &named.seen, names, out);
+        out.refs.push(SymbolRef {
+            source_id: implementor.id(),
+            kind: RelationshipType::Implements,
+            target_name: named.name,
+            qualifier: named.qualifier,
+            receiver: None,
+            arguments: None,
+            given: None,
+            line: start_line(node),
+        });
     }
 }
 
@@ -190,6 +199,7 @@ pub(super) fn extract_sql_fk_relationships(
                                     qualifier: None,
                                     receiver: None,
                                     arguments: None,
+                                    given: None,
                                     line: start_line(part),
                                 });
                             }
@@ -252,17 +262,16 @@ pub(super) fn build_uses_rels(
         .collect()
 }
 
-/// Whether a type `child_name` naming `parent_name` as a supertype is linked
-/// to it: not for an empty name, nor for the universal roots every class
-/// would otherwise point at (`object`, `Object`, `Exception`, `Any`,
-/// `AnyObject`).
-pub(super) fn is_linked_supertype(child_name: &str, parent_name: &str) -> bool {
-    !parent_name.is_empty()
-        && !child_name.is_empty()
-        && !matches!(
-            parent_name,
-            "object" | "Object" | "Exception" | "Any" | "AnyObject"
-        )
+/// Whether a type that names `parent` as a supertype is linked to it: not to
+/// the universal roots of a language's own (`object`, `Exception`, `Any`),
+/// unless the file defines or imports one of the name.
+fn is_linked_supertype(parent: &str, names: &LocalNames) -> bool {
+    let is_root = matches!(
+        parent,
+        "object" | "Object" | "Exception" | "Any" | "AnyObject"
+    );
+    !parent.is_empty()
+        && (!is_root || names.by_name.contains_key(parent) || names.bound.contains(parent))
 }
 
 /// The kind of a supertype reference: `Implements` in an `implements` list,
@@ -288,49 +297,38 @@ pub(crate) fn extended_kind(child: &str, parent: &str) -> RelationshipType {
     }
 }
 
-/// Resolve a supertype `parent_name` named by the type `child_name` to
-/// relationships, choosing `Implements` when the parent is an
-/// interface/trait/protocol and `Inherits` otherwise: one per pair of the
-/// `children` (definitions of the child, with how many the file has) and the
-/// parent's definitions in this file (see [`LocalNames::type_candidates`]).
-/// None for unknown/self/`Object` parents.
-pub(super) fn build_hierarchy_rels(
-    children: (&[&Entity], usize),
-    child_name: &str,
-    parent_name: &str,
-    implemented: bool,
+/// Link `child` to those of the file's types its `supertype` is of: `Implements`
+/// to an interface, a trait or what it says to implement, else `Inherits`.
+fn link_supertypes(
+    child: &Entity,
+    supertype: &Supertype,
+    parents: &[&Entity],
     names: &LocalNames,
-) -> Vec<Relationship> {
-    if !is_linked_supertype(child_name, parent_name) {
-        return Vec::new();
-    }
-    let (children, child_candidates) = children;
-    let (parents, parent_candidates) = names.type_candidates(parent_name);
+    out: &mut Extraction,
+) {
+    let (parents, candidates) = names.capped(parents);
     let now = OffsetDateTime::now_utc();
-    let mut rels = Vec::new();
-    for child in children {
-        for parent in parents {
-            if parent.id() == child.id() {
-                continue; // never emit a self-referential edge
-            }
-            let relationship_type = if implemented {
-                RelationshipType::Implements
-            } else {
-                extended_kind(child.entity_type(), parent.entity_type())
-            };
-            let mut relationship = Relationship {
-                id: Uuid::new_v4(),
-                source_id: child.id(),
-                target_id: parent.id(),
-                relationship_type,
-                metadata: Some(serde_json::json!({ "child": child_name, "parent": parent_name })),
-                created_at: now,
-            };
-            relationship.mark_ambiguous(child_candidates * parent_candidates);
-            rels.push(relationship);
-        }
+    // Never to itself.
+    for parent in parents.iter().filter(|parent| parent.id() != child.id()) {
+        let relationship_type = if supertype.implemented {
+            RelationshipType::Implements
+        } else {
+            extended_kind(child.entity_type(), parent.entity_type())
+        };
+        let mut relationship = Relationship {
+            id: Uuid::new_v4(),
+            source_id: child.id(),
+            target_id: parent.id(),
+            relationship_type,
+            metadata: Some(serde_json::json!({
+                "child": child.name(),
+                "parent": supertype.name,
+            })),
+            created_at: now,
+        };
+        relationship.mark_ambiguous(candidates);
+        out.relationships.push(relationship);
     }
-    rels
 }
 
 /// A supertype a class names, and whether it is named in an `implements` list.
@@ -339,6 +337,10 @@ pub(crate) struct Supertype {
     pub(crate) name: String,
     /// It as written, from its last segment: `Repository<Order>`.
     pub(crate) written: String,
+    /// What qualifies its name: `click` of `click.Group`.
+    pub(crate) path: Option<String>,
+    /// Where it is written.
+    pub(crate) at: usize,
     /// Whether it is named in an `implements` list rather than extended.
     pub(crate) implemented: bool,
 }
@@ -358,9 +360,11 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
         "class_block" | "structure_block" | "interface_block"
     ) {
         let heritage = crate::parser::vb_source::heritage(node_text(class_node, content));
-        out.extend(heritage.map(|(name, implemented)| Supertype {
+        out.extend(heritage.map(|(name, path, implemented)| Supertype {
             name: name.to_string(),
             written: name.to_string(),
+            path,
+            at: class_node.start_byte(),
             implemented,
         }));
     }
@@ -460,14 +464,19 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
                         "subscript" => a.child_by_field_name("value").unwrap_or(a),
                         _ => a,
                     };
-                    let name = node_text(base, content).trim();
-                    if matches!(base.kind(), "identifier" | "attribute" | "dotted_name")
-                        && !name.is_empty()
-                        && !matches!(last_segment(name), "Generic" | "Protocol" if a != base)
-                    {
+                    if !matches!(base.kind(), "identifier" | "attribute" | "dotted_name") {
+                        continue;
+                    }
+                    let (path, name) = match node_text(base, content).trim().rsplit_once('.') {
+                        Some((path, name)) => (Some(path.to_string()), name),
+                        None => (None, node_text(base, content).trim()),
+                    };
+                    if !name.is_empty() && !matches!(name, "Generic" | "Protocol" if a != base) {
                         out.push(Supertype {
                             name: name.to_string(),
                             written: node_text(a, content).trim().to_string(),
+                            path,
+                            at: base.start_byte(),
                             implemented: false,
                         });
                     }
@@ -494,11 +503,14 @@ pub(super) fn push_fsharp_supertype(
     else {
         return;
     };
-    let name = base_type_name(ty, content);
-    if !name.is_empty() {
+    let mut names = Vec::new();
+    collect_type_names(ty, content, &mut names);
+    if let Some(named) = names.first() {
         out.push(Supertype {
-            name,
+            name: node_text(*named, content).trim().to_string(),
             written: node_text(ty, content).trim().to_string(),
+            path: path_before(content, named.start_byte()),
+            at: named.start_byte(),
             implemented,
         });
     }
@@ -513,14 +525,44 @@ pub(super) fn push_supertypes(
 ) {
     let mut names = Vec::new();
     collect_type_names(clause, content, &mut names);
+    // Dart's `http.BaseClient` is two names.
+    names.retain(|name| {
+        let rest = content.get(name.end_byte()..).unwrap_or_default();
+        !rest
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+    });
     out.extend(names.into_iter().map(|named| {
         let name = node_text(named, content).trim();
         Supertype {
             name: name.to_string(),
             written: format!("{name}{}", type_arguments_at(content, named.end_byte())),
+            path: path_before(content, named.start_byte()),
+            at: named.start_byte(),
             implemented,
         }
     }));
+}
+
+/// The path written right before the name at the byte `at`: `App\\Models` of
+/// `App\\Models\\Cart`, `Shop` of `Shop::Cart`; `\\` where that is PHP's root.
+fn path_before(content: &str, at: usize) -> Option<String> {
+    let before = content.get(..at)?;
+    let path = before.trim_end_matches(['.', ':', '\\']);
+    if path.len() == before.len() {
+        return None;
+    }
+    let start = path
+        .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':' | '\\')))
+        .map_or(0, |at| {
+            at + path[at..].chars().next().map_or(1, char::len_utf8)
+        });
+    // Kotlin's and Swift's `: Base`.
+    let path = path[start..].trim_start_matches(':');
+    if path.is_empty() {
+        return before.ends_with('\\').then(|| "\\".to_string());
+    }
+    Some(path.to_string())
 }
 
 /// The type arguments written at the byte `at`, right after a type's name:

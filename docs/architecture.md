@@ -104,7 +104,8 @@ crates/core/src/
 ├── context_graph/              # Notes, entity/concept links, note search
 ├── graph/
 │   ├── resolve.rs              # Edges derived from stored references (rebuild_edges_for_sources)
-│   ├── typing.rs               # The type of what a call or use is made on, followed through the files' type facts
+│   ├── typing.rs               # The type of what a call or use is made on, and which definition a type's name is of, followed through the files' type facts
+│   ├── overloads.rs            # Which of several functions of one name takes what a call gives
 │   └── places.rs               # What the project's own code is found under: folders, files, packages
 ├── database/
 │   ├── mod.rs                  # Database façade (public API)
@@ -132,9 +133,10 @@ crates/core/src/
 │   ├── language_config.rs      # 27 language extension maps
 │   ├── language_loader.rs      # tree-sitter language FFI loading
 │   ├── entity_extraction/      # AST → Entity structs: names, functions, types, constants, …
-│   ├── relationship_extraction/ # Calls, value uses, the type hierarchy, imports, nesting; what the names of a file give (bindings, expressions)
+│   ├── relationship_extraction/ # Calls, uses of values and types, the type hierarchy, imports, nesting; what the names of a file give (bindings, expressions) and which of its definitions one is of (scopes, namespaces)
 │   ├── typing/                 # A receiver as a chain of steps, type facts, written types read
 │   ├── arity.rs                # How many arguments a function takes and a call gives
+│   ├── overloads.rs            # What a call gives and a function takes, for the languages with overloads
 │   ├── import_extraction.rs    # Import/dependency graph
 │   ├── cross_file.rs           # CrossFileMode, SymbolResolution, built-in names
 │   ├── symbol_table.rs         # Lightweight symbol index (SymbolTable): name resolution
@@ -144,6 +146,7 @@ crates/core/src/
 │   ├── macros.rs               # C and C++ macros a declaration cannot be read through, left out of the parse
 │   ├── rust_macros.rs          # Rust macros that take expressions, read as calls
 │   ├── csharp_directives.rs    # C# `#if` around parts of a declaration, left out of the parse
+│   ├── typescript_members.rs   # TypeScript members no `;` ends before a generic call signature, ended for the parse
 │   ├── cleaning.rs             # Entity normalisation
 │   └── validation.rs           # Entity quality checks
 ├── processing/
@@ -286,7 +289,8 @@ file or not (`symbol_refs`): each call with the name it calls (the last name of 
 callee: `add` in `calc.add(1)`) and what it is made on (`calc`; the ends of a long
 chain, `items.….filter()`), each name used as a value — a
 constant or property read or written, a function passed — with what it is a member
-of (`ReeferLimits` of `ReeferLimits.MAX_CELSIUS`), each type a signature names, each
+of (`ReeferLimits` of `ReeferLimits.MAX_CELSIUS`), each type the code names, with what
+is written before it (`shop` of `shop.Cart`), each
 supertype, the tables a foreign key names, and imported names. With a call or a use go
 what the function says of the value it is made on, and how many arguments the call
 gives; with each file, what its names give elsewhere (`type_facts`, see
@@ -317,7 +321,10 @@ bounded at any repository size.
 ### Name Resolution
 
 A reference (a call, a type, a supertype, an import, a foreign key) names its
-target; resolution decides which entity that name means.
+target; resolution decides which entity that name means. What the source writes out is
+followed: which definition a [type's name](#names-of-types) is of, and what the
+[receiver](#receiver-types) of a call is. What it leaves open is resolved by name, step
+by step.
 
 - **Phase 3** (`graph::resolve::resolve_reference` over a `SymbolTable` of the
   candidates): the first step that finds any definition decides: the same file, then
@@ -359,13 +366,17 @@ target; resolution decides which entity that name means.
   references do not resolve across files (cross-file analysis off).
 
 A name in a type position (a supertype, an `impl … for`, a parameter, return or
-field type) prefers type definitions (class, struct, enum, interface, trait, type
+field type) that has to be resolved by name prefers type definitions (class, struct,
+enum, interface, trait, type
 alias, union, protocol, contract) over any other definition of the name at each
 step, so a constructor named after its class (Java, C#, C++, Dart) never competes
 with the class.
 
 Of the definitions left, those that take as many arguments as the call gives come
-before the others, in the languages that count them (`parser::arity`).
+before the others, in the languages that count them (`parser::arity`). Where a language
+tells functions of one name apart by their parameters (Java, Kotlin, Scala, C#, VB.NET,
+Swift, C++, CUDA, Solidity), what a call gives is compared with what each of them takes
+([Overloads](#overloads)).
 
 When several definitions tie (overloads, or one name defined in equally near
 files), every one of them is a candidate, ordered by file path, then start line,
@@ -377,13 +388,38 @@ edges, forward and reverse, carries `{"ambiguous": true, "candidates": <tied>}` 
 its metadata, and `get_relationships` reports it as `ambiguous: true`, so dead-code
 and impact analysis see every possible target and can tell it from a certain one.
 
+### Names of Types
+
+A project may have an `Item` in `Cart`, one in `Order` and one in another package. Which
+one `Item` is follows from where it is written, as its language has it, not from which is
+near.
+
+- **In the file** (`relationship_extraction::scopes`): the scopes around the name are
+  searched from the innermost out — the function, the type and those around it, the
+  namespace, the file — and a path (`Cart.Item`) in the type it names. A type parameter
+  (`T`) is no type; Rust's `S::Error` is of the bound of `S`. A reference to a definition
+  so found carries its line (`at 12`), and Phase 3 takes that one. What a function
+  defines is its own: no other code's `helper()` or `Row` is it.
+- **In another file** (`graph::typing`): the module the file's import takes the name
+  from, under the name it has there (`import { Slip as Paper }`), else what the
+  language lets a file see without an import: Go's package, Java's, every file in C#. A
+  name in another type is seen from that type, from one that extends it, or through its
+  path. A type that the import or the path says is a library's is none of the
+  project's, whatever is called the same.
+- **An import** itself uses what its module defines under the name, or passes on from
+  another module (`export { Cart } from "./cart"`, `__init__.py`), or the module it names.
+- **PHP** says all of it in the file (`relationship_extraction::namespaces`): every name
+  is recorded in full, by its `use` statements and its `namespace`, and is of the
+  definition in that namespace or of none. A function or a constant is looked for in the
+  root as well.
+
 ### Receiver Types
 
 `cart.total()` is a call of the `total` of `cart`'s type, and only the code around it
 says what that is. The scan follows it as far as the source writes it out: declared
 types, constructors, what functions are declared to give, fields, elements of
-collections, imports. It infers nothing that takes a compiler: an overload chosen by
-argument types, a type computed by generics.
+collections, imports. It infers nothing that takes a compiler: a type computed by
+generics or macros.
 
 **In the function** (`relationship_extraction::bindings`, `expressions`), while the
 file is parsed: each value a call or use is made on is recorded as a `Chain`, a few
@@ -422,6 +458,23 @@ most 16 times over. The result is one of:
 
 Following is bounded for each chain in steps, in depth and in all, so a type that
 names itself ends.
+
+### Overloads
+
+`till.take(name)` with a `String name` is a call of `take(String name)`, not of
+`take(int count)`. While a file is parsed, a call in a language with overloads records
+what its arguments are, as it does what it is made on: their labels and their chains
+(`parser::overloads`). In Phase 3 (`graph::overloads`), only the calls for which several
+definitions tie have theirs followed, and the parameters of those definitions with them:
+
+- A definition whose parameters cannot take what is given is none the call is of: one
+  of another type, one without a default left over, a label it does not have, a nullable
+  number for one that is not.
+- Of the others, one that takes every argument at least as closely as the rest, and one
+  of them more closely, is the one called: its own type before one it extends, a number
+  of its size before a wider one, any type before `Object`.
+- What the files do not tell decides nothing: the call stays one of the several that
+  may take it, marked `ambiguous`.
 
 ### Phase 3b — FTS5 Rebuild (bulk-load mode only)
 
@@ -469,8 +522,10 @@ Every call, use of a name as a value (a constant or property read, a function pa
 type use, supertype and import an entity makes is a row of `symbol_refs`,
 whether it resolves or not: its source entity, its kind (the forward edge's
 `RelationshipType`), the name it targets, a qualifier (receiver or module, when the
-parser has one), the chain its receiver comes from ([Receiver
-Types](#receiver-types)), the number of its arguments, its language and line. Code
+parser has one; for a name the file itself places, where: `at 12`, `from shop`,
+`under \Shop`), the chain its receiver comes from ([Receiver
+Types](#receiver-types)), the number of its arguments and what they are, its language
+and line. Code
 outside every entity — the top of a
 script, the callbacks a test file hands its test runner — is its file's module's:
 a Python file's `module`, a Vue or Svelte file's component, and in other files a
@@ -637,6 +692,8 @@ the `devscriptor.yaml` at its scanned root (`DevscriptorServerState::pipeline_fo
 | `scan_manifest` | Incremental scan state: path, hash, size, mtime, when the file was read |
 | `symbol_refs` | The references each entity makes, which edges are derived from |
 | `file_imports` | Each file's imports: module, imported name, the name it binds, its line |
+| `type_facts` | What each file says its names give: types, their members, functions, variables |
+| `type_dependents` | For each file, the names its references were followed through |
 | `metadata` | Key-value store: the schema version, the embedding space, the scanned roots |
 | `context_notes` / `context_notes_fts` | Context Graph notes and their FTS5 index |
 | `context_entity_links` / `context_concept_links` | Note→entity and note→concept links |

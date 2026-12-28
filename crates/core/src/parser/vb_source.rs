@@ -8,6 +8,8 @@
 //! of the type around it, and `As Double Implements IShape.Area` as the type
 //! `hape.Area`. [`blanked`] puts spaces in their place, which leaves every
 //! other byte where it was; [`enums`], [`heritage`] and [`header`] read them.
+//! The grammar also takes a name apart that starts with a word of its own;
+//! [`blanked`] gives those another first letter.
 
 use crate::entities::{Entity, Enum, SourceLocation};
 use regex::Regex;
@@ -30,6 +32,177 @@ static MEMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^[^'\x22]*?\b(?:Function|Sub|Property|Event)\s+\[?\w+\]?")
         .expect("valid pattern")
 });
+
+/// The words the grammar reads wherever a name starts with one: `note` as
+/// `Not e`, and `newCart` as `New Cart`. In order.
+const WORDS: &[&str] = &[
+    "addhandler",
+    "addressof",
+    "and",
+    "andalso",
+    "as",
+    "async",
+    "binary",
+    "boolean",
+    "byref",
+    "byte",
+    "byval",
+    "call",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "compare",
+    "const",
+    "continue",
+    "date",
+    "decimal",
+    "default",
+    "delegate",
+    "dim",
+    "do",
+    "double",
+    "each",
+    "else",
+    "elseif",
+    "end",
+    "enum",
+    "event",
+    "exit",
+    "explicit",
+    "false",
+    "finally",
+    "for",
+    "friend",
+    "function",
+    "get",
+    "goto",
+    "if",
+    "implements",
+    "imports",
+    "in",
+    "infer",
+    "inherits",
+    "integer",
+    "interface",
+    "is",
+    "isnot",
+    "iterator",
+    "like",
+    "long",
+    "loop",
+    "mod",
+    "module",
+    "mustinherit",
+    "mustoverride",
+    "namespace",
+    "narrowing",
+    "new",
+    "next",
+    "not",
+    "nothing",
+    "notinheritable",
+    "notoverridable",
+    "object",
+    "of",
+    "off",
+    "on",
+    "option",
+    "optional",
+    "or",
+    "orelse",
+    "overloads",
+    "overridable",
+    "overrides",
+    "paramarray",
+    "partial",
+    "preserve",
+    "private",
+    "property",
+    "protected",
+    "public",
+    "raiseevent",
+    "readonly",
+    "redim",
+    "rem",
+    "removehandler",
+    "return",
+    "select",
+    "set",
+    "shadows",
+    "shared",
+    "short",
+    "single",
+    "static",
+    "step",
+    "strict",
+    "string",
+    "structure",
+    "sub",
+    "synclock",
+    "text",
+    "then",
+    "throw",
+    "to",
+    "true",
+    "try",
+    "typeof",
+    "until",
+    "using",
+    "when",
+    "while",
+    "widening",
+    "with",
+    "withevents",
+    "writeonly",
+    "xor",
+];
+
+/// The first letter that the names [`split_names`] finds get in place of
+/// theirs, which no word of the grammar starts with.
+const HARMLESS: u8 = b'q';
+
+/// Where the names in `content` start that the grammar takes apart, as each
+/// starts with a word of its own.
+fn split_names(content: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let bytes = content.as_bytes();
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+    let (mut at, mut in_string) = (0, false);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => in_string = !in_string,
+            b'\n' => in_string = false,
+            b'\'' if !in_string => {
+                at += bytes[at..].iter().take_while(|&&b| b != b'\n').count();
+                continue;
+            }
+            byte if !in_string && is_name(byte) => {
+                let length = bytes[at..].iter().take_while(|&&b| is_name(b)).count();
+                let name = content.get(at..at + length).unwrap_or_default();
+                if is_split(name) {
+                    found.push(at);
+                }
+                at += length;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// Whether `name` starts with one of [`WORDS`] and is none.
+fn is_split(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let is_word = |word: &str| WORDS.binary_search(&word).is_ok();
+    !is_word(&name)
+        && name
+            .char_indices()
+            .skip(2)
+            .any(|(end, _)| is_word(&name[..end]))
+}
 
 /// An enum's lines, attributes on lines of their own before it included.
 struct EnumLines<'c> {
@@ -143,9 +316,9 @@ fn heritage_line(line: &str) -> Option<(&str, bool)> {
 }
 
 /// The supertypes the lines below the first of `declaration`, a type's, name,
-/// each by its last segment without type arguments, and whether it implements
-/// them.
-pub(super) fn heritage(declaration: &str) -> impl Iterator<Item = (&str, bool)> {
+/// each by its last segment without type arguments, with what qualifies it,
+/// and whether it implements them.
+pub(super) fn heritage(declaration: &str) -> impl Iterator<Item = (&str, Option<String>, bool)> {
     declaration
         .lines()
         .skip(1)
@@ -158,15 +331,19 @@ pub(super) fn heritage(declaration: &str) -> impl Iterator<Item = (&str, bool)> 
             let types = types.split('\'').next().unwrap_or(types);
             types.split(',').filter_map(move |ty| {
                 let ty = ty.split('(').next().unwrap_or(ty);
-                let name = ty.rsplit('.').next().unwrap_or(ty).trim();
-                (!name.is_empty() && !name.ends_with(')')).then_some((name, implemented))
+                let (path, name) = match ty.trim().rsplit_once('.') {
+                    Some((path, name)) => (Some(path.to_string()), name),
+                    None => (None, ty.trim()),
+                };
+                (!name.is_empty() && !name.ends_with(')')).then_some((name, path, implemented))
             })
         })
 }
 
 /// `content` without its enums and its `Inherits` and `Implements` lines, and
-/// without the type parameters and the `Implements` of its members; `None`
-/// when it has none of them.
+/// without the type parameters and the `Implements` of its members, and with
+/// another first letter in the names the grammar takes apart; `None` when it
+/// has none of them.
 pub(super) fn blanked(content: &str) -> Option<String> {
     let mut out: Vec<Range<usize>> = enum_lines(content)
         .into_iter()
@@ -193,10 +370,14 @@ pub(super) fn blanked(content: &str) -> Option<String> {
             out.push(from - "implements ".len()..from + clause.len());
         }
     }
-    if out.is_empty() {
+    let split = split_names(content);
+    if out.is_empty() && split.is_empty() {
         return None;
     }
     let mut blanked = content.as_bytes().to_vec();
+    for at in split {
+        blanked[at] = HARMLESS;
+    }
     for range in out {
         for byte in &mut blanked[range] {
             if !matches!(byte, b'\n' | b'\r') {
@@ -336,11 +517,35 @@ End Class
 ";
         assert_eq!(
             heritage(source).collect::<Vec<_>>(),
-            [("Base", false), ("IDrawable", true), ("IEquatable", true)]
+            [
+                ("Base", Some("Shapes".to_string()), false),
+                ("IDrawable", None, true),
+                ("IEquatable", None, true)
+            ]
         );
         let blanked = blanked(source).expect("something to blank");
         assert_eq!(blanked.len(), source.len());
-        assert!(!blanked.contains("Shapes") && blanked.contains("implementsNothing"));
+        assert!(!blanked.contains("Shapes") && blanked.contains("qmplementsNothing"));
+    }
+
+    #[test]
+    fn a_name_that_starts_with_a_word_of_the_grammars_is_kept_whole() {
+        let source = "Sub Take(note As String)
+    Dim newCart = NewCart(note, \"note\") ' note
+    If Not isOpen AndAlso orders IsNot Nothing Then Notify(Cart.Total)
+End Sub
+";
+        assert_eq!(
+            blanked(source).as_deref(),
+            Some(
+                "Sub Take(qote As String)
+    Dim qewCart = qewCart(qote, \"note\") ' note
+    If Not qsOpen AndAlso qrders IsNot Nothing Then qotify(Cart.qotal)
+End Sub
+"
+            )
+        );
+        assert!(WORDS.is_sorted());
     }
 
     #[test]

@@ -634,8 +634,9 @@ impl Database {
     }
 
     /// The type each of the entities `ids` is a member of (its
-    /// `parent_class`), for those that are members: the type a `self` or
-    /// `this` call made in one names.
+    /// `parent_class`), for those that are members, and of the types among
+    /// them each one itself: the type a `self` or `this` call made in one
+    /// names.
     ///
     /// # Errors
     /// Returns an error if the database query fails.

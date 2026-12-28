@@ -186,18 +186,29 @@ pub(super) fn record_value_uses<'a>(
                 record_call(node, source_id, Call::bare(found.name), names, out);
                 continue;
             }
-            if found.qualifier.is_some() {
+            let placed = names.placed(
+                &found.name,
+                found.qualifier.as_deref(),
+                node.start_byte(),
+                source_id,
+            );
+            if found.qualifier.is_some() && placed.is_none() {
                 let object = names.bindings.object(node);
                 found.receiver = names.receiver(found.receiver, source_id, node, object);
             }
-            link_value_use(source_id, &found, names, now, out);
+            let of_function = (found.qualifier.is_none() && found.receiver.is_none())
+                .then(|| names.value_named(&found.name, node.start_byte()))
+                .flatten();
+            let seen = of_function.as_deref().or(placed.as_deref());
+            link_value_use(source_id, &found, seen, names, now, out);
             out.refs.push(SymbolRef {
                 source_id,
                 kind: RelationshipType::References,
                 target_name: found.name,
-                qualifier: found.qualifier,
-                receiver: found.receiver.map(|chain| chain.encode()),
+                qualifier: of_function.map(|seen| at_lines(&seen)).or(found.qualifier),
+                receiver: found.receiver.map(|chain| names.encoded(chain, found.line)),
                 arguments: None,
+                given: None,
                 line: found.line,
             });
         }
@@ -207,11 +218,13 @@ pub(super) fn record_value_uses<'a>(
     }
 }
 
-/// Link the use `found` makes from `source_id` to the file's constants and
-/// functions of its name ([`LocalNames::value_candidates`]).
+/// Link the use `found` makes from `source_id` to the definitions `seen` from
+/// it, or else to the file's constants and functions of its name
+/// ([`LocalNames::value_candidates`]).
 pub(super) fn link_value_use(
     source_id: Uuid,
     found: &ValueUse,
+    seen: Option<&[&Entity]>,
     names: &LocalNames,
     now: OffsetDateTime,
     out: &mut Extraction,
@@ -223,7 +236,13 @@ pub(super) fn link_value_use(
         names.language,
     )
     .on(found.receiver.as_ref());
-    let (targets, candidates) = names.value_candidates(&found.name, scope);
+    let (targets, candidates) = match seen {
+        Some(seen) => {
+            let (targets, candidates) = names.capped(seen);
+            (targets.to_vec(), candidates)
+        }
+        None => names.value_candidates(&found.name, scope),
+    };
     out.relationships.extend(targets.iter().map(|target| {
         let mut relationship = Relationship {
             id: Uuid::new_v4(),
@@ -315,6 +334,16 @@ impl<'a> ValueUses<'_, 'a> {
         let receiver = qualifier
             .as_ref()
             .and_then(|_| self.names.bindings.before_token(node));
+        if let Some(namespaces) = &self.names.namespaces {
+            let (of, path) = namespaces::read(node, self.content)?;
+            let (namespace, name) = namespaces.named(text, path, of, line);
+            return Some(ValueUse {
+                name,
+                qualifier: Some(Taken::Under(&namespace).to_string()),
+                receiver: None,
+                line,
+            });
+        }
         Some(ValueUse {
             name: text.to_string(),
             qualifier,

@@ -98,6 +98,8 @@ pub struct CrossReference {
     /// The line the reference is made on — the line the referencing entity
     /// starts on, where the index records no line of the reference itself.
     pub line_number: u32,
+    /// The line the referencing entity starts on.
+    pub source_line_number: u32,
     /// The line the referenced entity starts on.
     pub target_line_number: u32,
     /// Context (the line of code)
@@ -127,16 +129,18 @@ impl CrossReference {
             target_file_path: target_file_path.into(),
             reference_type,
             line_number,
+            source_line_number: line_number,
             target_line_number: 0,
             context: String::new(),
             confidence: 1.0,
         }
     }
 
-    /// Set the line the referenced entity starts on
+    /// Set the lines the referencing and the referenced entity start on
     #[must_use]
-    pub fn with_target_line(mut self, line: u32) -> Self {
-        self.target_line_number = line;
+    pub fn with_entity_lines(mut self, source: u32, target: u32) -> Self {
+        self.source_line_number = source;
+        self.target_line_number = target;
         self
     }
 
@@ -489,7 +493,7 @@ impl CrossReferenceAnalyzer {
                         lines_of(metadata).first().copied().unwrap_or(source_line),
                     )
                     .with_confidence(confidence_of(metadata))
-                    .with_target_line(target_line)
+                    .with_entity_lines(source_line, target_line)
                     .with_entity_types(&source_type, &target_type)
                 },
             )
@@ -521,7 +525,7 @@ impl CrossReferenceAnalyzer {
                         &reference.source_entity_name,
                         &reference.source_entity_type,
                         &reference.source_file_path,
-                        reference.line_number,
+                        reference.source_line_number,
                     )
                 })
                 .add_outgoing(format!(

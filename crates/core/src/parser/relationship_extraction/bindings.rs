@@ -7,6 +7,7 @@
 //! file's own names give wherever they are used ([`Bindings::facts`]).
 
 use super::*;
+use crate::parser::symbol_table::UNNAMED;
 use crate::parser::typing::{Chain, FactKind, Step, TypeFact};
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -100,6 +101,13 @@ pub(super) struct Bindings<'t> {
     pub(super) content: &'t str,
     pub(super) language: &'t str,
     scopes: Vec<Scope>,
+    /// What the types and the namespaces among the scopes are called.
+    called: HashMap<usize, &'t str>,
+    /// The scopes of C++ templates, which hold what one declares and nothing
+    /// else.
+    templates: std::collections::HashSet<usize>,
+    /// How the scopes nest, once asked for.
+    nest: OnceCell<Nest>,
     names: Vec<(&'t str, Binding<'t>)>,
     by_name: HashMap<&'t str, Vec<usize>>,
     /// The members assigned through `self` or `this`: `self.cart = Cart()`.
@@ -198,7 +206,6 @@ fn scope_kind(
             | "internal_module"
             | "named_module"
             | "module_defn"
-            | "module_block"
     ) || (kind == "module" && language != "python")
     {
         return Some(ScopeKind::File);
@@ -315,6 +322,9 @@ impl<'t> Bindings<'t> {
                 end: root.end_byte(),
                 kind: ScopeKind::File,
             }],
+            called: HashMap::new(),
+            templates: std::collections::HashSet::new(),
+            nest: OnceCell::new(),
             names: Vec::new(),
             by_name: HashMap::new(),
             assigned: Vec::new(),
@@ -375,6 +385,11 @@ impl<'t> Bindings<'t> {
                     && scope != 0;
                 if let Some(kind) = opened.filter(|_| !is_body) {
                     scope = read.part(node.start_byte(), end_of(node, language), kind);
+                    if matches!(kind, ScopeKind::File | ScopeKind::Type)
+                        && let Some(name) = read.name_of(node)
+                    {
+                        read.called.insert(scope, name);
+                    }
                 }
                 read.declare(node, scope, &around);
                 if around.len() < MAX_DEPTH && cursor.goto_first_child() {
@@ -407,6 +422,88 @@ impl<'t> Bindings<'t> {
     fn part(&mut self, start: usize, end: usize, kind: ScopeKind) -> usize {
         self.scopes.push(Scope { start, end, kind });
         self.scopes.len() - 1
+    }
+
+    /// What the type or namespace `node` is called: of `impl Report for Cart`,
+    /// `Cart`.
+    fn name_of(&self, node: Node<'t>) -> Option<&'t str> {
+        let name = node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("type"))
+            .or_else(|| {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .find(|child| NAME_KINDS.contains(&child.kind()) || child.kind() == "constant")
+            })?;
+        let name = self.text(name);
+        let name = name.split(['<', '(', '[']).next().unwrap_or(name).trim();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// What `entity`, a type, is declared in.
+    pub(super) fn within(&self, entity: &Entity) -> Within {
+        let location = entity.location();
+        let byte = |line: u32, column: u32| {
+            let line = usize::try_from(line).unwrap_or(1).saturating_sub(1);
+            let start = self.lines.get(line).copied().unwrap_or_default();
+            start + usize::try_from(column).unwrap_or_default()
+        };
+        let start = byte(location.start_line, location.start_column);
+        let end = byte(location.end_line, location.end_column);
+        // F#'s types are in no other: the scope around one is its own, which
+        // starts with the word `type` before it.
+        let is_own = |scope: &usize| {
+            self.language == "fsharp" && self.scopes[*scope].kind == ScopeKind::Type
+        };
+        self.nest()
+            .holding(start, end, true)
+            .find(|scope| !self.templates.contains(scope) && !is_own(scope))
+            .map_or_else(|| Within::File(String::new()), |scope| self.scope(scope))
+    }
+
+    /// The scopes around the byte `at`, the innermost first, the file's last.
+    pub(super) fn around(&self, at: usize) -> impl Iterator<Item = Within> {
+        let file = Within::File(String::new());
+        self.nest()
+            .holding(at, at, false)
+            .filter(|scope| !self.templates.contains(scope))
+            .map(|scope| self.scope(scope))
+            .filter(|scope| *scope != Within::File(String::new()))
+            .chain(std::iter::once(file))
+    }
+
+    fn nest(&self) -> &Nest {
+        self.nest
+            .get_or_init(|| Nest::new(self.scopes.iter().map(|scope| (scope.start, scope.end))))
+    }
+
+    /// The scope of the number `scope` as what a type is declared in.
+    fn scope(&self, scope: usize) -> Within {
+        let name = |scope: usize| self.called.get(&scope).copied();
+        match self.scopes[scope].kind {
+            ScopeKind::Type => {
+                let name = name(scope).map(|name| last_segment(name).to_string());
+                Within::Type(scope, name)
+            }
+            ScopeKind::Function | ScopeKind::Block => Within::Local(scope),
+            ScopeKind::File => {
+                let of = self.scopes[scope];
+                let mut path: Vec<&str> = self
+                    .nest()
+                    .holding(of.start, of.end, false)
+                    .filter(|around| self.scopes[*around].kind == ScopeKind::File)
+                    .filter_map(name)
+                    .collect();
+                path.reverse();
+                Within::File(path.join("::"))
+            }
+        }
+    }
+
+    /// The line, from 1, that the byte `at` is on.
+    pub(super) fn line_at(&self, at: usize) -> u32 {
+        let line = self.lines.partition_point(|start| *start <= at);
+        u32::try_from(line).unwrap_or(u32::MAX)
     }
 
     pub(super) fn text(&self, node: Node) -> &'t str {
@@ -1755,6 +1852,7 @@ impl<'t> Bindings<'t> {
                 end: template.end_byte(),
                 kind: ScopeKind::Block,
             });
+            self.templates.insert(self.scopes.len() - 1);
             self.scopes.len() - 1
         } else {
             scope
@@ -1843,6 +1941,17 @@ impl<'t> Bindings<'t> {
                         .then_some(*through),
                 )
             }
+            // The grammar reads the type of `For Each item As Order In orders`
+            // as the variable, and the variable as an error before it.
+            ("vb_net", _) => (
+                named(&["ERROR"])
+                    .filter(|error| {
+                        Some(error.end_byte()) <= field("variable").map(|v| v.start_byte())
+                    })
+                    .and_then(|error| error.named_child(0))
+                    .or_else(|| field("variable")),
+                field("collection"),
+            ),
             // Objective-C's `for (Order *order in orders)`.
             ("objc" | "objective_c", "for_statement") if field("type").is_some() => {
                 let parts = named_children(node);
@@ -2389,7 +2498,30 @@ impl<'t> Bindings<'t> {
                 .then(|| documented::returned(doc_of(&function.location)?, self.language))
                 .flatten()
         };
+        // The type one is a member of; what a function's own is of has no name.
+        let member_of = |entity: &Entity| match self.within(entity) {
+            Within::Type(_, name) => name,
+            Within::Local(_) => Some(UNNAMED.to_string()),
+            // Ruby's modules are named through as its classes are.
+            Within::File(path) if self.language == "ruby" && !path.is_empty() => {
+                Some(last_segment(&path).to_string())
+            }
+            Within::File(_) => None,
+        };
         let mut facts = Vec::new();
+        // The namespaces the file opens, which its types are named through.
+        if matches!(self.language, "cpp" | "cuda") {
+            for (scope, name) in &self.called {
+                if self.scopes[*scope].kind == ScopeKind::File {
+                    facts.push(TypeFact {
+                        name: last_segment(name).to_string(),
+                        owner: None,
+                        kind: FactKind::Module,
+                        gives: String::new(),
+                    });
+                }
+            }
+        }
         let mut parameters: HashMap<String, String> = HashMap::new();
         for (fact, at) in &self.stated {
             let Some(owner) = type_at(*at) else { continue };
@@ -2484,10 +2616,7 @@ impl<'t> Bindings<'t> {
                 }
                 Entity::TypeAlias(alias) => {
                     // One in a type or a trait's implementation is that one's.
-                    let owner = self
-                        .type_around(&alias.location)
-                        .and_then(type_at)
-                        .filter(|owner| *owner != alias.name);
+                    let owner = member_of(entity).filter(|owner| *owner != alias.name);
                     let mut say = |kind: FactKind, gives: Option<String>| {
                         facts.extend(gives.map(|gives| TypeFact {
                             name: alias.name.clone(),
@@ -2511,6 +2640,10 @@ impl<'t> Bindings<'t> {
                         for part in parts.iter().filter(|part| !part.trim().starts_with('{')) {
                             say(FactKind::Supertype, of(part));
                         }
+                    } else if stands_for.is_empty() {
+                        // Rust's `type Error;` of a trait, which each of its
+                        // implementations tells.
+                        say(FactKind::Alias, Some(Chain::untold().encode()));
                     } else {
                         say(FactKind::Alias, of(stands_for));
                     }
@@ -2518,7 +2651,7 @@ impl<'t> Bindings<'t> {
                 Entity::Module(module) if matches!(self.language, "ruby" | "rust") => {
                     facts.push(TypeFact {
                         name: module.name.clone(),
-                        owner: None,
+                        owner: member_of(entity),
                         kind: if self.language == "ruby" {
                             FactKind::Type
                         } else {
@@ -2530,7 +2663,7 @@ impl<'t> Bindings<'t> {
                 _ if entity.is_type_definition() => {
                     facts.push(TypeFact {
                         name: entity.name().to_string(),
-                        owner: None,
+                        owner: member_of(entity),
                         kind: FactKind::Type,
                         gives: parameters.get(entity.name()).cloned().unwrap_or_default(),
                     });
@@ -2624,17 +2757,6 @@ impl<'t> Bindings<'t> {
         facts.sort_unstable();
         facts.dedup();
         facts
-    }
-
-    /// Where the type starts that what is at `location` is written in.
-    fn type_around(&self, location: &crate::entities::SourceLocation) -> Option<usize> {
-        let line = usize::try_from(location.start_line).ok()?.checked_sub(1)?;
-        let at = self.lines.get(line)? + usize::try_from(location.start_column).ok()?;
-        self.scopes
-            .iter()
-            .filter(|scope| scope.kind == ScopeKind::Type && scope.start < at && at < scope.end)
-            .map(|scope| scope.start)
-            .max()
     }
 
     /// The line and column of the byte `at`.

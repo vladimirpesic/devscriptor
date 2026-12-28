@@ -7,20 +7,15 @@
 //! just the definitions its references name.
 
 use crate::database::embeddings::split_identifier_tokens;
-use crate::entities::{Entity, EntityId, RelationshipType, SymbolRef, is_type_definition};
+use crate::entities::{Entity, EntityId, is_type_definition};
 use crate::parser::arity::Arity;
 use crate::parser::cross_file::{ExternalSymbol, SymbolResolution};
 use crate::parser::import_extraction::{ImportInfo, go_package_name};
+use crate::parser::overloads::has_overloads;
 use crate::parser::standard_methods::is_standard_method;
 use crate::parser::typing::Chain;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-
-static TYPE_NAME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"([A-Z][a-zA-Z0-9_]*)(?:\s*[<\[][^>\]]*[>\]])?")
-        .expect("TYPE_NAME_RE is a valid regex")
-});
 
 /// How many of several equally good definitions of a name a reference is
 /// linked to unless configured otherwise. Each of those edges is marked
@@ -48,8 +43,57 @@ pub struct SymbolEntry {
     /// the one a qualified call's or use's qualifier names (`Order::new`,
     /// `cart.total()`, `ReeferLimits.MAX_CELSIUS`).
     pub owner: Option<String>,
+    /// The type a type is written in, where its file has several of its name.
+    pub within: Option<String>,
     /// How many arguments a function takes, where its language counts them.
     pub arity: Option<Arity>,
+    /// The parameters a function declares, as written, where its language
+    /// tells functions of one name apart by them.
+    pub parameters: Option<String>,
+    /// Whether it is a member only of the interface it names, not of the type
+    /// it is written in: C#'s `void ICollection.Clear()`.
+    pub is_explicit: bool,
+}
+
+/// Whether a function of `language` that names the interface it `implements` a
+/// member of is that interface's alone: VB.NET's has a name of its own.
+pub(crate) fn is_explicit(implements: Option<&str>, language: &str) -> bool {
+    implements.is_some() && matches!(language, "c_sharp" | "fsharp")
+}
+
+/// Leaves of equally good definitions those that take what a call gives; when
+/// none does, none if told to be strict, else all.
+pub(crate) type Narrow<'a> = &'a dyn Fn(&mut Vec<&SymbolEntry>, bool);
+
+/// What a call gives, which tells functions of one name apart.
+#[derive(Clone, Copy, Default)]
+pub struct Given<'a> {
+    /// How many arguments, when its syntax tells.
+    pub count: Option<u8>,
+    /// Tells which definitions take the arguments.
+    pub(crate) narrow: Option<Narrow<'a>>,
+    /// Whether a definition that does not take the arguments is no candidate,
+    /// though it is the only one.
+    pub(crate) strictly: bool,
+}
+
+impl std::fmt::Debug for Given<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Given")
+            .field("count", &self.count)
+            .field("narrow", &self.narrow.is_some())
+            .finish()
+    }
+}
+
+impl From<Option<u8>> for Given<'_> {
+    fn from(count: Option<u8>) -> Self {
+        Self {
+            count,
+            narrow: None,
+            strictly: false,
+        }
+    }
 }
 
 impl SymbolEntry {
@@ -68,9 +112,20 @@ impl SymbolEntry {
                 Entity::Constant(c) => c.parent_class.clone(),
                 _ => None,
             },
+            within: None,
             arity: match entity {
                 Entity::Function(f) => {
                     Arity::of(f.parameters.as_deref().unwrap_or("()"), &f.language)
+                }
+                _ => None,
+            },
+            is_explicit: match entity {
+                Entity::Function(f) => is_explicit(f.implements.as_deref(), &f.language),
+                _ => false,
+            },
+            parameters: match entity {
+                Entity::Function(f) if has_overloads(&f.language) => {
+                    Some(f.parameters.clone().unwrap_or_else(|| "()".to_string()))
                 }
                 _ => None,
             },
@@ -85,6 +140,53 @@ pub(crate) const UNNAMED: &str = "…";
 /// The qualifier of a Rust macro's call (`matches!(…)`), which names a macro
 /// and never a function.
 pub(crate) const MACRO: &str = "!";
+
+/// What a reference to a type or of an import is qualified with where that is
+/// no path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken<'a> {
+    /// The definitions of the name on these lines of the file itself, which
+    /// are those seen from where it is written.
+    At(&'a str),
+    /// The name, from this module: `from shop import Cart`.
+    From(&'a str),
+    /// This module, of whose name the reference has the last part: `import
+    /// shop.cart`.
+    Module(&'a str),
+    /// The type of the name that is after this path, which is made: Java's
+    /// `new Cart.Item()`, Ruby's `Shop::Cart.new`.
+    Made(&'a str),
+    /// The name in this namespace and no other: PHP's `\Shop`, `\` for none.
+    Under(&'a str),
+}
+
+impl<'a> Taken<'a> {
+    /// What the qualifier `written` says is taken; `None` when it is a path or
+    /// a value, which starts with no such word and a space.
+    pub(crate) fn read(written: &'a str) -> Option<Self> {
+        let (kind, module) = written.split_once(' ')?;
+        match kind {
+            "at" if module.starts_with(|c: char| c.is_ascii_digit()) => Some(Self::At(module)),
+            "from" => Some(Self::From(module)),
+            "module" => Some(Self::Module(module)),
+            "made" => Some(Self::Made(module)),
+            "under" if module.starts_with('\\') => Some(Self::Under(module)),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Taken<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::At(lines) => write!(f, "at {lines}"),
+            Self::From(module) => write!(f, "from {module}"),
+            Self::Module(module) => write!(f, "module {module}"),
+            Self::Made(path) => write!(f, "made {path}"),
+            Self::Under(namespace) => write!(f, "under {namespace}"),
+        }
+    }
+}
 
 /// The type a call's qualifier names, whose members it calls: its last
 /// segment — `Order` of `crate::order::Order` or `Order::new`, `Vec` of
@@ -215,6 +317,11 @@ impl<'a> CallScope<'a> {
         if qualifier == MACRO {
             return Self::Macro;
         }
+        match Taken::read(qualifier) {
+            Some(Taken::Under(_)) => return Self::Free,
+            Some(_) => return Self::Any,
+            None => {}
+        }
         if !qualifier.ends_with("::") {
             let Some(named) = qualifier_owner(qualifier, caller_owner) else {
                 return Self::Any;
@@ -305,6 +412,14 @@ impl<'a> CallScope<'a> {
         }
     }
 
+    /// What the value the call is on is called.
+    pub(crate) const fn named(self) -> Option<&'a str> {
+        match self {
+            Self::Receiver { named, .. } | Self::Standard { named, .. } => Some(named),
+            _ => None,
+        }
+    }
+
     /// Whether the call is on what another call gives.
     fn is_given(self) -> bool {
         matches!(
@@ -378,96 +493,38 @@ pub(crate) fn same_type_name(owner: &str, named: &str) -> bool {
     normal(owner) == normal(named)
 }
 
-/// The types `entity`'s signature names — parameter, return and field types —
-/// as references of kind `Uses`, on the entity's first line.
-pub fn type_refs(entity: &Entity) -> impl Iterator<Item = SymbolRef> + use<> {
-    let source_id = entity.id();
-    let line = entity.location().start_line;
-    extract_type_refs_from_entity(entity)
-        .into_iter()
-        .map(move |target_name| SymbolRef {
-            source_id,
-            kind: RelationshipType::Uses,
-            target_name,
-            qualifier: None,
-            receiver: None,
-            arguments: None,
-            line,
-        })
+/// Whether an entity of the kind `entity_type` is what `language` names where
+/// it writes a type: a type, or a module, where one has functions as a type
+/// does.
+fn names_type(entity_type: &str, language: &str) -> bool {
+    is_type_definition(entity_type)
+        || (entity_type == "module" && matches!(language, "ruby" | "fsharp"))
 }
 
-/// Extract type references from an entity without needing the full body.
-/// This mirrors `cross_file::extract_type_references` but operates on the
-/// strongly-typed entity struct rather than a regex over body text.
-fn extract_type_refs_from_entity(entity: &Entity) -> Vec<String> {
-    use crate::entities::*;
-    let mut types = Vec::new();
-
-    match entity {
-        Entity::Function(f) => {
-            if let Some(rt) = &f.return_type {
-                types.extend(extract_type_names(rt));
-            }
-            if let Some(params) = &f.parameters {
-                types.extend(extract_type_names(params));
-            }
-        }
-        Entity::Class(c) => types.extend(field_types(c.fields.as_ref())),
-        Entity::Struct(s) => types.extend(field_types(s.fields.as_ref())),
-        Entity::Interface(i) => types.extend(field_types(i.properties.as_ref())),
-        _ => {}
-    }
-
-    // Deduplicate while preserving order
-    let mut seen = std::collections::HashSet::new();
-    types.retain(|t| seen.insert(t.clone()));
-    types
-}
-
-/// Extract type names from a type signature string.
-fn extract_type_names(type_str: &str) -> Vec<String> {
-    TYPE_NAME_RE
-        .captures_iter(type_str)
-        .filter_map(|cap| cap.get(1))
-        .map(|m| m.as_str().to_string())
-        .filter(|t| !is_primitive_type(t))
-        .collect()
-}
-
-/// The type names fields' written types hold — `[{"name": "balance",
-/// "type": "Money"}]` uses `Money` — and not their names: a capitalized field
-/// (C#'s `Total`, Go's `Name`) is no type it uses, nor are VB.NET's `Inherits`
-/// and `Implements`, read as fields, nor a Go interface method's name.
-fn field_types(fields: Option<&serde_json::Value>) -> Vec<String> {
-    fields
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|field| field.get("type")?.as_str())
-        .flat_map(extract_type_names)
-        .collect()
-}
-
-/// Check if a type name is a primitive that should not create a relationship.
-/// Delegates to the shared `utils::type_helpers` list.
-fn is_primitive_type(type_name: &str) -> bool {
-    crate::utils::type_helpers::is_primitive_type(type_name)
+/// Whether a name used as a value may be of an entity of the kind
+/// `entity_type`: a function, a constant or, where types are values as well
+/// (`except CartError`, `providers: [CartService]`), a type.
+pub(crate) fn is_value_definition(entity_type: &str, language: &str) -> bool {
+    matches!(entity_type, "function" | "constant")
+        || (matches!(
+            language,
+            "python" | "ruby" | "javascript" | "typescript" | "tsx" | "vue" | "svelte" | "dart"
+        ) && names_type(entity_type, language))
 }
 
 /// What a reference names, which decides the definitions that fit it best.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reference {
+#[derive(Debug, Clone, Copy)]
+enum Reference<'a> {
     /// A plain name: any definition.
     Name,
-    /// A call with so many arguments, when that is told: any definition, one
-    /// that takes them first.
-    Call(Option<u8>),
+    /// A call with these arguments: any definition, one that takes them first.
+    Call(Given<'a>),
     /// A call on a value in a language where that is always one of a member
     /// ([`calls_members_only`]): any definition but a function of no type.
-    Member(Option<u8>),
+    Member(Given<'a>),
     /// A call on nothing in a language where that is never one of a member:
     /// any definition but a type's function.
-    Free(Option<u8>),
+    Free(Given<'a>),
     /// A type annotation: a type definition before any other definition of the
     /// name.
     Type,
@@ -476,25 +533,29 @@ enum Reference {
     Value,
 }
 
-impl Reference {
-    /// How many arguments the call gives, for a call that tells.
-    const fn arguments(self) -> Option<u8> {
+impl<'a> Reference<'a> {
+    /// What the reference gives, when it is a call.
+    fn given(self) -> Given<'a> {
         match self {
-            Self::Call(arguments) | Self::Member(arguments) | Self::Free(arguments) => arguments,
-            Self::Name | Self::Type | Self::Value => None,
+            Self::Call(given) | Self::Member(given) | Self::Free(given) => given,
+            Self::Name | Self::Type | Self::Value => Given::default(),
         }
+    }
+
+    const fn is_value(self) -> bool {
+        matches!(self, Self::Value)
     }
 
     /// What a reference made in `scope` names, which may be less than what
     /// one anywhere does.
     fn within(self, scope: CallScope<'_>, language: Option<&str>) -> Self {
         match (scope, self) {
-            (CallScope::Receiver { .. }, Self::Call(arguments))
+            (CallScope::Receiver { .. }, Self::Call(given))
                 if language.is_some_and(calls_members_only) =>
             {
-                Self::Member(arguments)
+                Self::Member(given)
             }
-            (CallScope::Free, Self::Call(arguments)) => Self::Free(arguments),
+            (CallScope::Free, Self::Call(given)) => Self::Free(given),
             (_, reference) => reference,
         }
     }
@@ -620,7 +681,7 @@ impl SymbolTable {
         indices: &[usize],
         current_file: &Path,
         language: Option<&str>,
-        reference: Reference,
+        reference: Reference<'_>,
         scope: CallScope<'_>,
         cap: usize,
     ) -> (Vec<&'a SymbolEntry>, usize) {
@@ -632,7 +693,7 @@ impl SymbolTable {
                     (CallScope::Own(_), None) => 1,
                     (_, owner) => scope.owner_rank(owner).unwrap_or(u8::MAX),
                 },
-                reference == Reference::Type && !is_type_definition(&entry.entity_type),
+                matches!(reference, Reference::Type) && !is_type_definition(&entry.entity_type),
                 language.is_some_and(|lang| entry.language != lang),
                 std::cmp::Reverse(shared_components(dir, &entry.file_path)),
             )
@@ -641,8 +702,21 @@ impl SymbolTable {
             .iter()
             .filter_map(|&idx| self.entries.get(idx))
             .filter(|entry| match reference {
-                Reference::Value => {
-                    matches!(entry.entity_type.as_str(), "function" | "constant")
+                Reference::Value => is_value_definition(&entry.entity_type, &entry.language),
+                // F#'s `Cart()` makes a `Cart` of the module `Cart`.
+                Reference::Call(_) | Reference::Member(_) | Reference::Free(_)
+                    if matches!(entry.entity_type.as_str(), "module" | "namespace") =>
+                {
+                    false
+                }
+                // Java and PHP call no value; a member read is given nothing.
+                Reference::Call(given) | Reference::Member(given) | Reference::Free(given)
+                    if entry.is_explicit
+                        || given.count.is_some()
+                            && entry.entity_type == "constant"
+                            && matches!(entry.language.as_str(), "java" | "php") =>
+                {
+                    false
                 }
                 Reference::Member(_) => entry.owner.is_some() || entry.entity_type != "function",
                 Reference::Free(_) => {
@@ -659,13 +733,13 @@ impl SymbolTable {
                 // is no constant `size` of another type, as a call of `size`
                 // through `o` might be the only one.
                 CallScope::Receiver { .. } => {
-                    reference != Reference::Value || scope.names_owner(entry.owner.as_deref())
+                    !reference.is_value() || scope.names_owner(entry.owner.as_deref())
                 }
                 CallScope::Macro => entry.entity_type == "macro",
                 CallScope::Any | CallScope::Free | CallScope::Own(_) => true,
             });
         // Those that take what the call gives, when any does.
-        let takes = |entry: &SymbolEntry| match (entry.arity, reference.arguments()) {
+        let takes = |entry: &SymbolEntry| match (entry.arity, reference.given().count) {
             (Some(arity), Some(arguments)) => arity.takes(arguments),
             _ => true,
         };
@@ -676,6 +750,12 @@ impl SymbolTable {
         };
         let mut candidates: Vec<&SymbolEntry> =
             entries.filter(|entry| rank(entry) == best).collect();
+        let given = reference.given();
+        if (candidates.len() > 1 || given.strictly)
+            && let Some(narrow) = given.narrow
+        {
+            narrow(&mut candidates, given.strictly);
+        }
         candidates.sort_by(|a, b| {
             a.file_path
                 .cmp(&b.file_path)
@@ -694,7 +774,7 @@ impl SymbolTable {
         &self,
         name: &str,
         file: &Path,
-        reference: Reference,
+        reference: Reference<'_>,
         scope: CallScope<'_>,
         cap: usize,
     ) -> Option<(Vec<&SymbolEntry>, usize)> {
@@ -744,7 +824,7 @@ impl SymbolTable {
         name: &str,
         current_file: &Path,
         language: Option<&str>,
-        reference: Reference,
+        reference: Reference<'_>,
         scope: CallScope<'_>,
         cap: usize,
     ) -> (Vec<&SymbolEntry>, usize) {
@@ -773,13 +853,18 @@ impl SymbolTable {
             .filter(|&idx| {
                 self.entries.get(idx).is_some_and(|entry| {
                     family.is_none_or(|family| language_family(&entry.language) == family)
-                        && (reference != Reference::Value
+                        && (!reference.is_value()
                             || entry.file_path.parent() == dir
                             || scope.names_owner(entry.owner.as_deref()))
                 })
             })
             .collect();
         self.best_candidates(&indices, current_file, caller_lang, reference, scope, cap)
+    }
+
+    /// Whether several definitions have the name `name`.
+    pub(crate) fn has_several(&self, name: &str) -> bool {
+        self.by_name.get(name).is_some_and(|found| found.len() > 1)
     }
 
     /// Look up entities by name with file preference (tries current file
@@ -809,7 +894,7 @@ impl SymbolTable {
         name: &str,
         module: &str,
         current_file: &Path,
-        reference: Reference,
+        reference: Reference<'_>,
         scope: CallScope<'_>,
         cap: usize,
     ) -> (Vec<&SymbolEntry>, usize) {
@@ -918,8 +1003,7 @@ impl SymbolTable {
     /// other definition of the name, so `self.total()` finds the caller's
     /// own, not whichever is nearest; and through a path, only what the path
     /// names is one, so `Order::new` finds the `Order`'s and `Vec::new` none.
-    /// Of several, those that take as many `arguments` as it gives, when it
-    /// tells.
+    /// Of several, those that take what is `given`.
     #[must_use]
     pub fn resolve_call_in(
         &self,
@@ -927,14 +1011,14 @@ impl SymbolTable {
         scope: CallScope<'_>,
         current_file: &Path,
         language: &str,
-        arguments: Option<u8>,
+        given: Given<'_>,
         fanout: usize,
     ) -> SymbolResolution {
         self.resolve(
             name,
             current_file,
             Some(language),
-            Reference::Call(arguments),
+            Reference::Call(given),
             scope,
             fanout,
         )
@@ -951,7 +1035,7 @@ impl SymbolTable {
         near: &Path,
         language: &str,
         fits: impl Fn(&SymbolEntry) -> bool,
-        arguments: Option<u8>,
+        given: Given<'_>,
         fanout: usize,
     ) -> Option<SymbolResolution> {
         let family = language_family(language);
@@ -972,10 +1056,227 @@ impl SymbolTable {
             &members,
             near,
             Some(language),
-            Reference::Call(arguments),
+            Reference::Call(given),
             CallScope::Any,
             fanout.max(1),
         ))
+    }
+
+    /// Whether `file` defines anything called `name`, as far as read.
+    pub(crate) fn defines(&self, name: &str, file: &Path) -> bool {
+        self.by_name.get(name).is_some_and(|indices| {
+            indices
+                .iter()
+                .filter_map(|&idx| self.entries.get(idx))
+                .any(|entry| entry.file_path == file)
+        })
+    }
+
+    /// The definitions of the type `name` in `file`, at most `fanout`: of
+    /// several, those `within` a type, or in none. `None` when it has none.
+    pub(crate) fn resolve_type_of(
+        &self,
+        name: &str,
+        file: &Path,
+        within: Option<&str>,
+        fanout: usize,
+    ) -> Option<SymbolResolution> {
+        let mut types: Vec<usize> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.entries.get(idx).is_some_and(|entry| {
+                    entry.file_path == file && names_type(&entry.entity_type, &entry.language)
+                })
+            })
+            .collect();
+        let is_there = |idx: &usize| {
+            self.entries
+                .get(*idx)
+                .is_some_and(|entry| entry.within.as_deref() == within)
+        };
+        if types.iter().any(is_there) {
+            types.retain(is_there);
+        }
+        SymbolResolution::of_candidates(self.best_candidates(
+            &types,
+            file,
+            None,
+            Reference::Type,
+            CallScope::Any,
+            fanout.max(1),
+        ))
+    }
+
+    /// The constructors of the type `name` of `file`, `within` another type or
+    /// in none, that take what a call has `given`, or the type itself, at most
+    /// `fanout`.
+    pub(crate) fn resolve_made(
+        &self,
+        name: &str,
+        file: &Path,
+        within: Option<&str>,
+        given: Given<'_>,
+        fanout: usize,
+    ) -> Option<SymbolResolution> {
+        let mut made: Vec<usize> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.entries.get(idx).is_some_and(|entry| {
+                    entry.file_path == file
+                        && (is_type_definition(&entry.entity_type)
+                            || entry.owner.as_deref() == Some(name))
+                })
+            })
+            .collect();
+        let is_there = |idx: &usize| {
+            self.entries.get(*idx).is_some_and(|entry| {
+                is_type_definition(&entry.entity_type) && entry.within.as_deref() == within
+            })
+        };
+        // Of several types of the name, whose constructor one is is not told.
+        if made.iter().filter(|idx| is_there(idx)).count() == 1
+            && made
+                .iter()
+                .filter(|idx| {
+                    self.entries
+                        .get(**idx)
+                        .is_some_and(|entry| is_type_definition(&entry.entity_type))
+                })
+                .count()
+                > 1
+        {
+            made.retain(is_there);
+        }
+        SymbolResolution::of_candidates(self.best_candidates(
+            &made,
+            file,
+            None,
+            Reference::Call(given),
+            CallScope::Any,
+            fanout.max(1),
+        ))
+    }
+
+    /// The definitions of `name` in `file` that are members of no type, at most
+    /// `fanout`.
+    pub(crate) fn resolve_free(&self, name: &str, file: &Path, fanout: usize) -> SymbolResolution {
+        let free: Vec<usize> = self
+            .by_name
+            .get(name)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.entries.get(idx).is_some_and(|entry| {
+                    entry.file_path == file
+                        && entry.owner.is_none()
+                        && !matches!(entry.entity_type.as_str(), "module" | "namespace")
+                })
+            })
+            .collect();
+        SymbolResolution::of_candidates(self.best_candidates(
+            &free,
+            file,
+            None,
+            Reference::Type,
+            CallScope::Any,
+            fanout.max(1),
+        ))
+        .unwrap_or(SymbolResolution::Unresolved)
+    }
+
+    /// The definitions of `name` that start on the `lines` of `file`, as
+    /// [`Taken::At`] has them, that a reference `given` this may be of; only
+    /// types when it names one.
+    pub(crate) fn resolve_at(
+        &self,
+        name: &str,
+        lines: &str,
+        file: &Path,
+        given: Option<Given<'_>>,
+        fanout: usize,
+    ) -> SymbolResolution {
+        let indices: Vec<usize> = self
+            .by_name
+            .get(name)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.entries.get(idx).is_some_and(|entry| {
+                    entry.file_path == file
+                        && !matches!(entry.entity_type.as_str(), "module" | "namespace")
+                        && (given.is_some() || names_type(&entry.entity_type, &entry.language))
+                        && lines
+                            .split(',')
+                            .any(|line| line.parse() == Ok(entry.start_line))
+                })
+            })
+            .collect();
+        SymbolResolution::of_candidates(self.best_candidates(
+            &indices,
+            file,
+            None,
+            given.map_or(Reference::Type, Reference::Call),
+            CallScope::Any,
+            fanout.max(1),
+        ))
+        .unwrap_or(SymbolResolution::Unresolved)
+    }
+
+    /// The module of the last name `name` that `module`, imported by `file`,
+    /// names in full.
+    pub(crate) fn resolve_module(
+        &self,
+        name: &str,
+        module: &str,
+        file: &Path,
+    ) -> Option<SymbolResolution> {
+        let files = ModuleFiles::of(module, file);
+        let mut modules: Vec<&SymbolEntry> = self
+            .by_name
+            .get(name)?
+            .iter()
+            .filter_map(|&idx| self.entries.get(idx))
+            .filter(|entry| {
+                entry.entity_type == "module"
+                    && entry.file_path != file
+                    && files.is(module, &entry.file_path)
+            })
+            .collect();
+        // One found from a folder around the importing file, or its `src`,
+        // before one that only ends in the module's path: `import shop` is of
+        // `src/shop`, not of `tests/data/other/shop.py`.
+        let parts = module.split('.').filter(|part| !part.is_empty()).count();
+        let near = |entry: &&SymbolEntry| {
+            let is_package = entry
+                .file_path
+                .file_stem()
+                .is_some_and(|stem| stem == "__init__");
+            let root = entry
+                .file_path
+                .ancestors()
+                .nth(parts + usize::from(is_package));
+            let is_around = root.is_some_and(|root| {
+                file.starts_with(root)
+                    || (root.ends_with("src") || root.ends_with("lib"))
+                        && root.parent().is_some_and(|around| file.starts_with(around))
+            });
+            (
+                !is_around,
+                std::cmp::Reverse(shared_components(file, &entry.file_path)),
+            )
+        };
+        modules.sort_by(|a, b| near(a).cmp(&near(b)).then(a.file_path.cmp(&b.file_path)));
+        modules
+            .first()
+            .map(|entry| SymbolResolution::Entity(entry.id))
     }
 
     /// The definitions of `name` that are members of no type in the files a
@@ -987,7 +1288,7 @@ impl SymbolTable {
         current_file: &Path,
         language: &str,
         holds: impl Fn(&SymbolEntry) -> Option<u8>,
-        arguments: Option<u8>,
+        given: Given<'_>,
         fanout: usize,
     ) -> Option<SymbolResolution> {
         let family = language_family(language);
@@ -1016,7 +1317,7 @@ impl SymbolTable {
             &indices,
             current_file,
             Some(language),
-            Reference::Call(arguments),
+            Reference::Call(given),
             CallScope::Any,
             fanout,
         ))
@@ -1102,13 +1403,13 @@ impl SymbolTable {
         scope: CallScope<'_>,
         current_file: &Path,
         language: &str,
-        arguments: Option<u8>,
+        given: Given<'_>,
         fanout: usize,
     ) -> SymbolResolution {
         self.same_file_candidates(
             name,
             current_file,
-            Reference::Call(arguments).within(scope, Some(language)),
+            Reference::Call(given).within(scope, Some(language)),
             scope,
             fanout.max(1),
         )
@@ -1121,7 +1422,7 @@ impl SymbolTable {
         name: &str,
         current_file: &Path,
         language: Option<&str>,
-        reference: Reference,
+        reference: Reference<'_>,
         scope: CallScope<'_>,
         fanout: usize,
     ) -> SymbolResolution {
@@ -1140,7 +1441,7 @@ impl SymbolTable {
             // A value of the module (`config.DocCutoff`) is any of its
             // definitions of the name, of no type as a package's constant is.
             let ranking = match scope {
-                _ if reference == Reference::Value => CallScope::Any,
+                _ if reference.is_value() => CallScope::Any,
                 CallScope::Standard { named, head, given } => {
                     CallScope::Receiver { named, head, given }
                 }
@@ -1524,10 +1825,12 @@ fn shared_components(a: &Path, b: &Path) -> usize {
 
 /// The file a module named by a relative path is, lexically: `./b.js` or
 /// `../api/orders` against the directory of the importing file, `.` and `..`
-/// resolved, and Python's `.orders` and `..api.orders` as well. `None` for a
-/// module named any other way.
+/// resolved, and Python's `.orders` and `..api.orders` and Dart's
+/// `src/orders.dart` as well. `None` for a module named any other way.
 fn module_file(module: &str, importing_file: &Path) -> Option<std::path::PathBuf> {
-    if !(module.starts_with("./") || module.starts_with("../")) {
+    // Dart's `import 'cart.dart'`.
+    let is_beside = module.ends_with(".dart") && !module.contains(':');
+    if !(module.starts_with("./") || module.starts_with("../") || is_beside) {
         let path = module.trim_start_matches('.');
         let dots = module.len() - path.len();
         if dots == 0 || path.is_empty() || path.contains('/') {
@@ -1782,7 +2085,14 @@ mod tests {
         }
         let resolves = |name: &str, file: &str, language: &str| {
             !matches!(
-                table.resolve_call_in(name, CallScope::Any, Path::new(file), language, None, 1),
+                table.resolve_call_in(
+                    name,
+                    CallScope::Any,
+                    Path::new(file),
+                    language,
+                    Given::default(),
+                    1
+                ),
                 SymbolResolution::Unresolved | SymbolResolution::External { .. }
             )
         };
@@ -1953,19 +2263,6 @@ mod tests {
         assert!(through("setPoint").is_empty(), "a value of no known type");
     }
 
-    /// The types a signature names are references of kind `Uses`.
-    #[test]
-    fn a_signature_type_is_a_uses_reference() {
-        let f = make_function("my_func", "test.py", Some("MyClass"));
-        let refs: Vec<SymbolRef> = type_refs(&f).collect();
-        assert_eq!(
-            refs.iter()
-                .map(|r| (r.source_id, r.kind, r.target_name.as_str()))
-                .collect::<Vec<_>>(),
-            [(f.id(), RelationshipType::Uses, "MyClass")]
-        );
-    }
-
     #[test]
     fn test_symbol_table_add_and_resolve() {
         let mut table = SymbolTable::new();
@@ -2083,6 +2380,66 @@ mod tests {
             }
             _ => panic!("Expected Entity resolution, got {resolved:?}"),
         }
+    }
+
+    /// What a reference is taken from is read back as written, and what a call
+    /// is made on is never taken for it.
+    #[test]
+    fn what_is_taken_is_read_back() {
+        for taken in [
+            Taken::At("3,40"),
+            Taken::From("shop.cart"),
+            Taken::Module("shop.cart"),
+            Taken::Made("Shop::Cart"),
+            Taken::Under("\\Shop"),
+        ] {
+            assert_eq!(Taken::read(&taken.to_string()), Some(taken));
+        }
+        for value in [
+            "new Hono()",
+            "at home",
+            "under water",
+            "cart",
+            "Shop::",
+            "a + b",
+        ] {
+            assert_eq!(Taken::read(value), None, "{value}");
+        }
+    }
+
+    /// A type is made by a constructor of its own, by none of another type of
+    /// its name in the file.
+    #[test]
+    fn a_type_is_made_in_its_own_place() {
+        let entry = |line: u32, within: Option<&str>| {
+            let mut entry = SymbolEntry::from_entity(&make_function("Row", "rows.py", None));
+            entry.id = uuid::Uuid::new_v4();
+            entry.entity_type = "class".to_string();
+            entry.start_line = line;
+            entry.within = within.map(str::to_string);
+            entry
+        };
+        let (free, held) = (entry(1, None), entry(5, Some("Cart")));
+        let ids = (free.id, held.id);
+        let mut table = SymbolTable::new();
+        table.add_entry(free);
+        table.add_entry(held);
+        let made =
+            |within| table.resolve_made("Row", Path::new("rows.py"), within, Given::default(), 3);
+        assert_eq!(made(None), Some(SymbolResolution::Entity(ids.0)));
+        assert_eq!(made(Some("Cart")), Some(SymbolResolution::Entity(ids.1)));
+        let of = |within| table.resolve_type_of("Row", Path::new("rows.py"), within, 3);
+        assert_eq!(of(None), Some(SymbolResolution::Entity(ids.0)));
+        assert_eq!(of(Some("Cart")), Some(SymbolResolution::Entity(ids.1)));
+        // On its lines, whichever it is.
+        assert_eq!(
+            table.resolve_at("Row", "5", Path::new("rows.py"), None, 3),
+            SymbolResolution::Entity(ids.1)
+        );
+        assert_eq!(
+            table.resolve_at("Row", "9", Path::new("rows.py"), None, 3),
+            SymbolResolution::Unresolved
+        );
     }
 
     #[test]

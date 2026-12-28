@@ -4,10 +4,10 @@
 6: import * from System.Threading.Tasks
 7: import * from System.IO
 8: import * from System.Text
-14-46: module GlobalConstants
-15-15: constant PI
-16-16: constant MAX_SIZE
-17-17: constant DEFAULT_TIMEOUT
+14-46: class GlobalConstants
+15-15: constant GlobalConstants.PI
+16-16: constant GlobalConstants.MAX_SIZE
+17-17: constant GlobalConstants.DEFAULT_TIMEOUT
 20-26: enum Color
 29-34: enum Priority
 37-45: enum Permissions
@@ -56,19 +56,19 @@
 359-361: function EventPublisher.TriggerEvent ()
 365-375: class CustomEventArgs inherits EventArgs
 371-374: function CustomEventArgs.New (message As String)
-381-393: module StringExtensions
-382-387: function ReverseString (str As String) -> String
-389-392: function WordCount (str As String) -> Integer
-399-554: module TestModule
-401-403: function Add (a As Integer, b As Integer) -> Integer
-406-408: function Greet (name As String, Optional greeting As String = "Hello") -> String
-411-415: function Swap (ByRef a As T, ByRef b As T)
-418-424: function Factorial (n As Integer) -> Integer
-427-430: function FetchDataAsync (url As String) -> Task(Of String)
-433-437: function DivideWithRemainder (dividend As Integer, divisor As Integer) -> (quotient As Integer, remainder As Integer)
-440-442: function GetEvenNumbers (numbers As List(Of Integer)) -> List(Of Integer)
-445-453: function FindMax (items As List(Of T)) -> T
-456-460: function WriteToFile (filename As String, content As String)
-463-475: function SafeDivide (a As Double, b As Double) -> Double
-478-480: function CreateMultiplier (factor As Integer) -> Func(Of Integer, Integer)
-483-553: function Main ()
+381-393: class StringExtensions
+382-387: function StringExtensions.ReverseString (str As String) -> String
+389-392: function StringExtensions.WordCount (str As String) -> Integer
+399-554: class TestModule
+401-403: function TestModule.Add (a As Integer, b As Integer) -> Integer
+406-408: function TestModule.Greet (name As String, Optional greeting As String = "Hello") -> String
+411-415: function TestModule.Swap (ByRef a As T, ByRef b As T)
+418-424: function TestModule.Factorial (n As Integer) -> Integer
+427-430: function TestModule.FetchDataAsync (url As String) -> Task(Of String)
+433-437: function TestModule.DivideWithRemainder (dividend As Integer, divisor As Integer) -> (quotient As Integer, remainder As Integer)
+440-442: function TestModule.GetEvenNumbers (numbers As List(Of Integer)) -> List(Of Integer)
+445-453: function TestModule.FindMax (items As List(Of T)) -> T
+456-460: function TestModule.WriteToFile (filename As String, content As String)
+463-475: function TestModule.SafeDivide (a As Double, b As Double) -> Double
+478-480: function TestModule.CreateMultiplier (factor As Integer) -> Func(Of Integer, Integer)
+483-553: function TestModule.Main ()
