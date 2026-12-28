@@ -20,13 +20,15 @@
 #   jekyll    Ruby         -
 #   http      Dart         dart
 #   gson      Java         a JDK 21 (JAVA_HOME_21_X64, else JAVA_HOME)
+#   klaxon    Kotlin       the same JDK
+#   xml       Scala        the same JDK
 #   libuv     C            cmake, ninja, a C compiler
 #   express   JavaScript   node, npm
 #
 # Linux x86_64 only: scip-clang and scip-ruby are downloaded as binaries.
 set -euo pipefail
 
-projects=(gin flask hono ripgrep json fmt jekyll http gson libuv express)
+projects=(gin flask hono ripgrep json fmt jekyll http gson klaxon xml libuv express)
 if [ $# -eq 0 ]; then
   sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"
   exit 2
@@ -70,6 +72,26 @@ scip_clang() {
   download scip-clang \
     https://github.com/sourcegraph/scip-clang/releases/download/v0.4.3/scip-clang-x86_64-linux \
     53921e32f4ac7f9aa2f333769fb8b3f694a1a4f7228a4ff0f92c4ce9019b55a2
+}
+
+# java ARGUMENTS..., javac ARGUMENTS...: of the JDK there is.
+java() { "${JAVA_HOME_21_X64:-${JAVA_HOME:?names no JDK 21}}/bin/java" "$@"; }
+javac() { "${JAVA_HOME_21_X64:-${JAVA_HOME:?names no JDK 21}}/bin/javac" "$@"; }
+
+# fetch LIBRARIES...: the class path of these Maven libraries.
+fetch() {
+  download coursier \
+    https://github.com/coursier/coursier/releases/download/v2.1.24/coursier \
+    7aa975f12469726d6bb87852107afe0b8d6f3c82b12a49ef43cc6647c4e057ca
+  COURSIER_CACHE=$tools/coursier-cache java -jar "$tools/coursier" fetch --classpath "$@"
+}
+
+# scip_java NAME DIRECTORY OF THE SOURCE: the index of what a compiler plugin
+# wrote of it into build-NAME/semanticdb.
+scip_java() {
+  java -cp "$(fetch com.sourcegraph:scip-java_2.13:0.12.3)" \
+    com.sourcegraph.scip_java.ScipJava index-semanticdb --cwd "$2" \
+    --output "$work/scip/$1.scip" "$work/build-$1/semanticdb"
 }
 
 # measure NAME DIRECTORY OF ITS SOURCE, MINIMUMS...: scan it and compare.
@@ -185,13 +207,7 @@ http() {
 gson() {
   clone gson google/gson 686fad782d969d8f15c7581a5435a208b810caa7
   if ! indexed gson; then
-    local jdk=${JAVA_HOME_21_X64:-${JAVA_HOME:?names no JDK 21}}/bin source=$work/src/gson/gson/src/main
-    local built=$work/build-gson
-    export COURSIER_CACHE=$tools/coursier-cache
-    download coursier \
-      https://github.com/coursier/coursier/releases/download/v2.1.24/coursier \
-      7aa975f12469726d6bb87852107afe0b8d6f3c82b12a49ef43cc6647c4e057ca
-    fetch() { "$jdk/java" -jar "$tools/coursier" fetch --classpath "$@"; }
+    local source=$work/src/gson/gson/src/main built=$work/build-gson
     local plugin annotations exports=()
     plugin=$(fetch com.sourcegraph:semanticdb-javac:0.12.3)
     annotations=$(fetch com.google.errorprone:error_prone_annotations:2.41.0)
@@ -202,15 +218,54 @@ gson() {
     rm -rf "$built"
     mkdir -p "$built"
     find "$source/java" -name '*.java' ! -name module-info.java > "$built/sources"
-    "$jdk/javac" "${exports[@]}" -nowarn -proc:none -cp "$annotations:$plugin" -d "$built/classes" \
+    javac "${exports[@]}" -nowarn -proc:none -cp "$annotations:$plugin" -d "$built/classes" \
       "-Xplugin:semanticdb -sourceroot:$source -targetroot:$built/semanticdb" \
       "@$built/sources" "$source/java-templates/com/google/gson/internal/GsonBuildConfig.java"
-    "$jdk/java" -cp "$(fetch com.sourcegraph:scip-java_2.13:0.12.3)" \
-      com.sourcegraph.scip_java.ScipJava index-semanticdb --cwd "$source" \
-      --output "$work/scip/gson.scip" "$built/semanticdb"
+    scip_java gson "$source"
   fi >&2
   measure gson gson/gson/src/main certain_precision=0.98 recall=0.96 \
     type_precision=0.98 type_recall=0.98
+}
+
+klaxon() {
+  clone klaxon cbeust/klaxon 1173bdc568a6d339b45cf24a6a9c5c2f6847f42d
+  if ! indexed klaxon; then
+    local source=$work/src/klaxon/klaxon/src/main built=$work/build-klaxon
+    local plugin compiler libraries
+    plugin=$(fetch --intransitive com.sourcegraph:semanticdb-kotlinc:0.6.0)
+    compiler=$(fetch org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.0)
+    libraries=$(fetch org.jetbrains.kotlin:kotlin-stdlib:2.2.0 org.jetbrains.kotlin:kotlin-reflect:2.2.0)
+    rm -rf "$built"
+    mkdir -p "$built"
+    find "$source" -name '*.kt' > "$built/sources"
+    java -cp "$compiler" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
+      -language-version 2.0 -api-version 2.0 -cp "$libraries" -d "$built/classes" \
+      "-Xplugin=$plugin" -P "plugin:semanticdb-kotlinc:sourceroot=$source" \
+      -P "plugin:semanticdb-kotlinc:targetroot=$built/semanticdb" "@$built/sources"
+    scip_java klaxon "$source"
+  fi >&2
+  measure klaxon klaxon/klaxon/src/main certain_precision=0.98 recall=0.96 \
+    type_precision=0.96 type_recall=0.98
+}
+
+xml() {
+  clone xml scala/scala-xml dbbfd0f3188913da0e978bcfbb5a45957acf50b4
+  local source=$work/src/xml
+  # What is only for other versions of Scala, which says some of it again.
+  rm -rf "$source/shared/src/main/scala-2.12" "$source/shared/src/main/scala-3"
+  if ! indexed xml; then
+    local built=$work/build-xml plugin compiler
+    plugin=$(fetch --intransitive org.scalameta:semanticdb-scalac_2.13.18:4.14.2)
+    compiler=$(fetch org.scala-lang:scala-compiler:2.13.18)
+    rm -rf "$built"
+    mkdir -p "$built/classes"
+    find "$source/shared/src/main" -name '*.scala' > "$built/sources"
+    java -cp "$compiler" scala.tools.nsc.Main -usejavacp:false -cp "$compiler" -d "$built/classes" \
+      "-Xplugin:$plugin" -Yrangepos "-P:semanticdb:sourceroot:$source" \
+      "-P:semanticdb:targetroot:$built/semanticdb" "@$built/sources"
+    scip_java xml "$source"
+  fi >&2
+  measure xml xml certain_precision=0.98 recall=0.95 type_precision=0.95 type_recall=0.93
 }
 
 libuv() {

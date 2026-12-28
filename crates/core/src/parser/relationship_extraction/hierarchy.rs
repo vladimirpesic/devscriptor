@@ -44,7 +44,13 @@ pub(super) fn extract_class_hierarchy_relationships(
     out.facts.extend(
         supertypes
             .iter()
-            .filter_map(|supertype| supertype_fact(extended, &supertype.written)),
+            .filter_map(|supertype| match &supertype.path {
+                // `extends parsing.Tests`, of the package `parsing`.
+                Some(path) if language_family(names.language) == "jvm" => {
+                    supertype_fact(extended, &format!("{path}.{}", supertype.written))
+                }
+                _ => supertype_fact(extended, &supertype.written),
+            }),
     );
     // The class this node declares, not another one of the same name.
     let Some(class) = names.defined_at(&class_name, start_line(node)) else {
@@ -403,9 +409,20 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
                     push_supertypes(h, content, h.kind() == "implements_clause", &mut out);
                 }
             }
-            // Kotlin `class X : Super(args), Iface` — under delegation specifiers.
-            "delegation_specifiers" | "delegation_specifier" => {
-                push_supertypes(child, content, false, &mut out);
+            // Kotlin `class X : Super(args), Iface by value`: the type each
+            // names, not what it is given or delegates to, which may hold all of
+            // the class's body.
+            "delegation_specifiers" => {
+                let mut specifiers = child.walk();
+                for specifier in child.named_children(&mut specifiers) {
+                    let mut named = specifier;
+                    while !named.kind().ends_with("_type")
+                        && let Some(first) = named.named_child(0)
+                    {
+                        named = first;
+                    }
+                    push_supertypes(named, content, false, &mut out);
+                }
             }
             // PHP's `use Loggable;` and Ruby's `include Loggable` among the
             // members: a trait's or a module's become the type's own.

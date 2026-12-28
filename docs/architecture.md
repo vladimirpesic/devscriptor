@@ -392,10 +392,13 @@ field type) that has to be resolved by name prefers type definitions (class, str
 enum, interface, trait, type
 alias, union, protocol, contract) over any other definition of the name at each
 step, so a constructor named after its class (Java, C#, C++, Dart) never competes
-with the class.
+with the class. Scala's class and `object` of one name are told apart: `Cart(1)` and
+`Cart.empty` are of the object, `new Cart(1)` and a type are of the class.
 
 Of the definitions left, those that take as many arguments as the call gives come
-before the others, in the languages that count them (`parser::arity`). Where a language
+before the others, in the languages that count them (`parser::arity`). A function of
+Kotlin or Scala that overrides another may be given fewer than it takes: it has the
+defaults of that one, which it does not write. Where a language
 tells functions of one name apart by their parameters (Java, Kotlin, Scala, C#, VB.NET,
 Swift, C++, CUDA, Solidity), what a call gives is compared with what each of them takes
 ([Overloads](#overloads)).
@@ -424,8 +427,9 @@ near.
   defines is its own: no other code's `helper()` or `Row` is it.
 - **In another file** (`graph::typing`): the module the file's import takes the name
   from, under the name it has there (`import { Slip as Paper }`), else what the
-  language lets a file see without an import: Go's package, Java's, every file in C#. A
-  name in another type is seen from that type, from one that extends it, or through its
+  language lets a file see without an import: Go's package, Java's, Scala's with those
+  around it, every file in C#. The path of a name in Java, Kotlin and Scala
+  (`parsing.Tests`) may be a package as well as a type. A name in another type is seen from that type, from one that extends it, or through its
   path. A type that the import or the path says is a library's is none of the
   project's, whatever is called the same.
 - **An import** itself uses what its module defines under the name, or passes on from
@@ -473,7 +477,9 @@ most 16 times over. The result is one of:
 
 - **a type of the project**: the reference is of its member of that name, or of the
   nearest supertype that has one, or of an extension of either. When none has, it
-  resolves to nothing: the member comes from a library's supertype.
+  resolves to nothing: the member comes from a library's supertype. So does an
+  unqualified `get(key)`, a name the language's standard types have, in a type that
+  extends a library's.
   An unqualified name that is a field of the type around resolves to nothing as well:
   fields have no entity, and a definition of that name elsewhere is another.
 - **a type from outside** (`Vec<Order>`, `requests.Session`): nothing but what the

@@ -187,6 +187,16 @@ class Project:
                     continue
                 name = lines[line][start:end]
                 symbol = meant.get(symbol, symbol)
+                # The object that Scala's compiler makes for a case class.
+                if symbol.endswith(".") and symbol not in self.defined:
+                    of_class = symbol[:-1] + "#"
+                    symbol = of_class if of_class in self.defined else symbol
+                # The constructor, right after the name of what Scala's `new` makes.
+                if not name:
+                    made = re.search(r"\bnew\s+(?:\w+\.)*(\w+)(?:\[.*\])?$", lines[line][:start])
+                    if made and is_function(symbol) and symbol in self.defined:
+                        self.calls[path, line + 1, made[1]].add(symbol)
+                    continue
                 # A template of which only specialisations have a body is
                 # defined where it is declared: `struct Function;`.
                 if is_cpp(path) and re.search(

@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::parser::ImportInfo;
 use crate::parser::arity::Arity;
 use crate::parser::overloads::has_overloads;
-use crate::parser::symbol_table::{Reach, SymbolEntry, Written};
+use crate::parser::symbol_table::{Reach, SymbolEntry, Written, is_object};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1045,7 +1045,9 @@ pub async fn get_symbol_entries_named(
                         CASE type WHEN 'function' THEN json_extract(data, '$.modifiers') END, \
                         CASE type WHEN 'function' THEN json_extract(data, '$.return_type') END, \
                         CASE type WHEN 'function' THEN json_extract(data, '$.parent_function') END, \
-                        CASE type WHEN 'macro' THEN body END \
+                        CASE WHEN type = 'macro' THEN body \
+                             WHEN type = 'class' AND language = 'scala' \
+                             THEN substr(body, 1, 400) END \
                  FROM entities WHERE name IN ({}) AND file_path >= ? AND file_path < ?",
                 placeholders(chunk.len())
             );
@@ -1085,9 +1087,14 @@ pub async fn get_symbol_entries_named(
                 let takes = (entity_type == "function")
                     .then(|| parameters.unwrap_or_else(|| "()".to_string()));
                 entries.push(SymbolEntry {
-                    arity: takes.as_deref().and_then(|list| Arity::of(list, &language)),
+                    arity: takes.as_deref().and_then(|list| {
+                        Arity::of_declared(list, &language, modifiers.as_deref())
+                    }),
                     parameters: takes.filter(|_| has_overloads(&language)),
                     reach,
+                    is_object: definition
+                        .as_deref()
+                        .is_some_and(|body| is_object(&name, &language, body)),
                     id,
                     name,
                     file_path,

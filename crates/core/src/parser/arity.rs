@@ -20,6 +20,17 @@ impl Arity {
         self.0 <= arguments && arguments <= self.1
     }
 
+    /// [`Self::of`], for a function with `modifiers`: one that overrides
+    /// another in Kotlin or Scala has the defaults of that one's parameters,
+    /// which it does not write.
+    #[must_use]
+    pub fn of_declared(list: &str, language: &str, modifiers: Option<&str>) -> Option<Self> {
+        let arity = Self::of(list, language)?;
+        let overrides = matches!(language, "kotlin" | "scala")
+            && modifiers.is_some_and(|text| text.split([',', ' ']).any(|word| word == "override"));
+        Some(if overrides { Self(0, arity.1) } else { arity })
+    }
+
     /// The arity of a function of `language` with the parameters `list`, as
     /// written; `None` in a language whose calls may leave out or add
     /// arguments as they like.

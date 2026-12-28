@@ -33,6 +33,7 @@ use crate::parser::cross_file::{
 };
 use crate::parser::overloads::Argument;
 use crate::parser::relationship_extraction::generate_reverse_relationships;
+use crate::parser::standard_methods::is_standard_method;
 use crate::parser::symbol_table::{
     self, CallScope, MACRO, SymbolTable, Taken, calls_own_members, is_value_definition,
     last_segment, same_type_name,
@@ -353,6 +354,11 @@ fn resolve_member(
     }
     // Every type's own, though none of the project's writes it: `getClass()`.
     if is_own && !is_value && universal(name, source.language).is_some() {
+        return Some(SymbolResolution::Unresolved);
+    }
+    // `get(key)` in a type that extends a library's map is that one's.
+    if is_own && of.iter().any(|ty| ty.home.is_none()) && is_standard_method(name, source.language)
+    {
         return Some(SymbolResolution::Unresolved);
     }
     // One of the types extends another of the project's that no file defines
@@ -1135,7 +1141,7 @@ fn key_of<'r>(stored: &'r StoredRef, owner: Option<&'r str>) -> Option<Key<'r>> 
         {
             Some(Key::Type {
                 name,
-                path: Some(path),
+                path: Some(path).filter(|path| !path.is_empty()),
                 file,
                 owner,
             })

@@ -53,6 +53,9 @@ pub struct SymbolEntry {
     pub parameters: Option<String>,
     /// From where its name is that of it.
     pub reach: Reach,
+    /// Whether it is Scala's `object` of its name, which a class may have too:
+    /// `Cart(1)` is of the object, `new Cart(1)` and a type of the class.
+    pub is_object: bool,
 }
 
 /// From where the name of a definition is that of it, as far as what is written
@@ -147,6 +150,17 @@ impl Reach {
     }
 }
 
+/// Whether the class `name`, of which `body` is the text or its start, is an
+/// `object` in Scala.
+pub(crate) fn is_object(name: &str, language: &str, body: &str) -> bool {
+    language == "scala"
+        && body
+            .split_whitespace()
+            .take_while(|word| *word != "class")
+            .zip(body.split_whitespace().skip(1))
+            .any(|(word, next)| word == "object" && next.starts_with(name))
+}
+
 /// Whether `file` is one that a C compiler is given, which others do not
 /// include.
 fn is_c_source(file: &Path) -> bool {
@@ -212,10 +226,16 @@ impl SymbolEntry {
                 _ => None,
             },
             within: None,
+            is_object: matches!(
+                entity,
+                Entity::Class(class) if is_object(&class.name, &class.language, &class.body)
+            ),
             arity: match entity {
-                Entity::Function(f) => {
-                    Arity::of(f.parameters.as_deref().unwrap_or("()"), &f.language)
-                }
+                Entity::Function(f) => Arity::of_declared(
+                    f.parameters.as_deref().unwrap_or("()"),
+                    &f.language,
+                    f.modifiers.as_deref(),
+                ),
                 _ => None,
             },
             reach: Reach::of(
@@ -271,7 +291,8 @@ pub(crate) enum Taken<'a> {
     /// shop.cart`.
     Module(&'a str),
     /// The type of the name that is after this path, which is made: Java's
-    /// `new Cart.Item()`, Ruby's `Shop::Cart.new`.
+    /// `new Cart.Item()`, Ruby's `Shop::Cart.new`. Without a path where a name
+    /// alone may be called too: Scala's `new Cart()`.
     Made(&'a str),
     /// The name in this namespace and no other: PHP's `\Shop`, `\` for none.
     Under(&'a str),
@@ -829,6 +850,7 @@ impl SymbolTable {
                     (_, owner) => scope.owner_rank(owner).unwrap_or(u8::MAX),
                 },
                 matches!(reference, Reference::Type) && !is_type_definition(&entry.entity_type),
+                matches!(reference, Reference::Type) == entry.is_object,
                 language.is_some_and(|lang| entry.language != lang),
                 std::cmp::Reverse(shared_parts(dir, &entry.file_path)),
             )
@@ -1330,6 +1352,10 @@ impl SymbolTable {
                 })
             })
             .collect();
+        let is_object = |idx: &usize| self.entries.get(*idx).is_some_and(|entry| entry.is_object);
+        if !made.iter().all(is_object) {
+            made.retain(|idx| !is_object(idx));
+        }
         let is_there = |idx: &usize| {
             self.entries.get(*idx).is_some_and(|entry| {
                 is_type_definition(&entry.entity_type) && entry.within.as_deref() == within

@@ -76,6 +76,10 @@ pub(super) fn extract_call_relationships<'a>(
     {
         qualifier = Some(Taken::Made(path).to_string());
     }
+    // Scala's `new Cart()` is of the class, `Cart()` of its object.
+    if node.kind() == "instance_expression" && qualifier.is_none() {
+        qualifier = Some(Taken::Made("").to_string());
+    }
     // PHP's `$make()` calls what the variable holds, never a function `make`.
     let mut calls_a_value = false;
     if qualifier.is_none() && names.namespaces.is_some() {

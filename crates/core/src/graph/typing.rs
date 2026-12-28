@@ -1467,6 +1467,9 @@ impl<'a> Types<'a> {
             (Some(import), _) => Some(import.source_module.as_str()),
             // `crate::cart::Cart`, `grep_regex::RegexMatcher`.
             (None, Some(path)) if language == "rust" => Some(path),
+            // The package `parsing` of Scala's `parsing.TokenTests`, Java's
+            // `com.acme.Cart`.
+            (None, Some(path)) if matches!(language, "java" | "kotlin" | "scala") => Some(path),
             _ => None,
         };
         let is_outside = match (module, path) {
@@ -1481,7 +1484,17 @@ impl<'a> Types<'a> {
             matches!(fact.kind, FactKind::Type | FactKind::Alias)
                 && self.sees(fact, file, owner, module)
         };
+        let is_written = import.is_none() && language != "rust";
         self.nearest_or_default(wanted, file, module, is_type)
+            .filter(|fact| {
+                // A package written out is where its types are.
+                let written = module.filter(|_| is_written);
+                written.is_none_or(|package| {
+                    self.holding(package, file)
+                        .of(self.facts.path(fact.file))
+                        .is_some_and(|rank| rank < PASSED_ON)
+                })
+            })
             .map(|fact| (fact, wanted))
             .ok_or(if module.is_some() {
                 Missing::Lost
@@ -1734,9 +1747,10 @@ impl<'a> Types<'a> {
                 "javascript" | "typescript" | "tsx" | "vue" | "svelte" => false,
                 "python" | "rust" => has_wildcard(),
                 "go" => same_folder(fact),
-                "java" | "kotlin" | "scala" => {
+                "java" | "kotlin" => {
                     has_wildcard() || same_package(path, self.facts.path(fact.file))
                 }
+                "scala" => has_wildcard() || is_in_package(path, self.facts.path(fact.file)),
                 _ => true,
             }
         };
@@ -1782,11 +1796,11 @@ impl<'a> Types<'a> {
             {
                 found = self.said_of_member(&ty, property);
             }
-            // Ruby reads and calls alike: `cart` is what its reader gives.
-            if let Some((fact, holder)) = found
-                .iter()
-                .find(|(fact, _)| (fact.kind == FactKind::Function) == called || language == "ruby")
-            {
+            // Ruby and Scala read and call alike: `cart` is what its reader
+            // gives.
+            if let Some((fact, holder)) = found.iter().find(|(fact, _)| {
+                (fact.kind == FactKind::Function) == called || matches!(language, "ruby" | "scala")
+            }) {
                 let given = self.given_by(fact, holder, steps);
                 return if called { called_value(given) } else { given };
             }
@@ -2648,16 +2662,29 @@ fn same_package(a: &Path, b: &Path) -> bool {
     let (Some(a), Some(b)) = (a.parent(), b.parent()) else {
         return false;
     };
-    let package = |dir: &Path| -> Option<PathBuf> {
-        let parts: Vec<_> = dir.components().collect();
-        let at = parts.iter().rposition(|part| {
-            part.as_os_str()
-                .to_str()
-                .is_some_and(|part| matches!(part, "java" | "kotlin" | "scala"))
-        })?;
-        Some(parts[at + 1..].iter().collect())
+    a == b || package_of(a).is_some_and(|package| Some(package) == package_of(b))
+}
+
+/// Whether the package of the file `a` is in that of the file `b`, or is it:
+/// Scala's `shop.cart` sees what `shop` defines.
+fn is_in_package(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (a.parent(), b.parent()) else {
+        return false;
     };
-    a == b || package(a).is_some_and(|package_of_a| Some(package_of_a) == package(b))
+    a.starts_with(b)
+        || matches!((package_of(a), package_of(b)), (Some(a), Some(b)) if a.starts_with(&b))
+}
+
+/// The package that the files of the folder `dir` are of, as far as a folder
+/// called like the language says where packages start.
+fn package_of(dir: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = dir.components().collect();
+    let at = parts.iter().rposition(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|part| matches!(part, "java" | "kotlin" | "scala"))
+    })?;
+    Some(parts[at + 1..].iter().collect())
 }
 
 /// Whether members of a type name each other without a receiver.

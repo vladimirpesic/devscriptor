@@ -319,7 +319,13 @@ pub(super) fn narrow(
             // A type, whose constructors may take anything.
             return;
         };
-        let parameters = parameters_of(list, &entry.language);
+        let mut parameters = parameters_of(list, &entry.language);
+        // One that overrides another has its defaults, which are not written.
+        if entry.arity.is_some_and(|arity| arity.takes(0)) {
+            for parameter in &mut parameters {
+                parameter.is_optional = true;
+            }
+        }
         let Some(places) = matched(&arguments, &parameters, language) else {
             continue;
         };
@@ -393,6 +399,7 @@ mod tests {
             arity: None,
             parameters: Some(parameters.to_string()),
             reach: Reach::Any,
+            is_object: false,
         }
     }
 
