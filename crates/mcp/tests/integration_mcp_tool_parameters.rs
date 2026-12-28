@@ -856,6 +856,82 @@ async fn analyze_code_locates_clones_and_cycles() {
     );
 }
 
+/// `cross_file` reports the files that import each other in a circle, found
+/// from the imports the scan recorded: relative ones of Python and JavaScript,
+/// a file with no function among them, and Python's of its own package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analyze_code_finds_files_that_import_each_other() {
+    let (module, temp) = setup();
+    let proj = temp.path().join("proj");
+    for (file, content) in [
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/orders.py",
+            "\"\"\"Orders.\"\"\"\nfrom .core.db import connect\n\n\ndef orders():\n    return connect()\n",
+        ),
+        ("pkg/core/__init__.py", ""),
+        (
+            "pkg/core/db.py",
+            "from .. import orders\n\n\ndef connect():\n    return orders\n",
+        ),
+        ("pkg/a.py", "from pkg.b import B\n\nA = 1\n"),
+        ("pkg/b.py", "from pkg import a\n\nB = a\n"),
+        // Called by name, not imported: no dependency of a Python file.
+        ("pkg/alone.py", "def alone():\n    return orders()\n"),
+        (
+            "web/cart.js",
+            "import {\n  total,\n} from './lib/total.js';\nexport const cart = () => total();\n",
+        ),
+        ("web/index.js", "export * from './cart';\n"),
+        (
+            "web/lib/total.js",
+            "import { cart } from '..';\nexport const total = () => cart;\n",
+        ),
+    ] {
+        let path = proj.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let path = proj.to_str().unwrap();
+    scan(&module, json!({"path": path})).await;
+
+    let answer = inner(&success(
+        module
+            .handle_tool(
+                "analyze_code",
+                Some(json!({"path": path, "analysis_type": "cross_file"})),
+            )
+            .await,
+    ));
+    let mut circular: Vec<String> = answer["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter(|finding| {
+            finding["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Circular dependency"))
+        })
+        .filter_map(|finding| finding["file_path"].as_str())
+        .map(|file| file.replace('\\', "/"))
+        .filter_map(|file| file.rsplit_once("/proj/").map(|(_, file)| file.to_string()))
+        .collect();
+    circular.sort_unstable();
+    assert_eq!(
+        circular,
+        [
+            "pkg/a.py",
+            "pkg/b.py",
+            "pkg/core/db.py",
+            "pkg/orders.py",
+            "web/cart.js",
+            "web/index.js",
+            "web/lib/total.js",
+        ],
+        "{answer}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn analyze_code_rejects_unknown_analysis_type_and_lists_valid_ones() {
     let (module, _temp) = setup();

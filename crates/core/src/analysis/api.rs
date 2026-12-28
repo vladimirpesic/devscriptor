@@ -3,6 +3,7 @@
 //! This module provides a unified analysis interface with job management,
 //! result aggregation, and async analysis coordination.
 
+use crate::analysis::import_target::is_script;
 use crate::analysis::{
     AnalysisGuardConfig, CallGraphGenerator, CloneDetector, CodeSmellDetector, ComplexityAnalyzer,
     CrossFileAnalyzer, CrossReferenceAnalyzer, DeadCodeDetector, Severity,
@@ -1062,25 +1063,39 @@ impl JobManager {
         let functions = self.database.get_all_functions().await?;
         let classes = self.database.get_all_classes().await?;
 
-        let mut files_content: HashMap<String, String> = HashMap::new();
-        for func in &functions {
-            if !files_content.contains_key(&func.file_path)
-                && let Ok(content) = tokio::fs::read_to_string(&func.file_path).await
-            {
-                files_content.insert(func.file_path.clone(), content);
-            }
-        }
-        for class in &classes {
-            if !files_content.contains_key(&class.file_path)
-                && let Ok(content) = tokio::fs::read_to_string(&class.file_path).await
-            {
-                files_content.insert(class.file_path.clone(), content);
-            }
-        }
+        let indexed = self.database.get_file_paths().await?;
+        let imports = self.database.get_file_imports(&indexed).await?;
 
         let report = tokio::task::spawn_blocking(move || {
+            let mut files_content: HashMap<String, String> = HashMap::new();
+            let read = |file: &str, files_content: &mut HashMap<String, String>| {
+                if !files_content.contains_key(file)
+                    && let Ok(content) = std::fs::read_to_string(file)
+                {
+                    files_content.insert(file.to_string(), content);
+                }
+            };
+            // The files with code, and those that import others or are
+            // imported by them: a package's `__init__.py`, or a module of
+            // constants, may define no function and no class.
+            for function in &functions {
+                read(&function.file_path, &mut files_content);
+            }
+            for class in &classes {
+                read(&class.file_path, &mut files_content);
+            }
+            for file in imports.keys() {
+                read(file, &mut files_content);
+            }
+            for file in indexed.iter().filter(|file| is_script(file)) {
+                read(file, &mut files_content);
+            }
             let analyzer = CrossFileAnalyzer::new();
-            analyzer.analyze(&functions, &classes, &files_content)
+            let imported = analyzer.import_dependencies(&files_content, &imports, &indexed);
+            for dependency in &imported {
+                read(&dependency.target_file, &mut files_content);
+            }
+            analyzer.analyze(&functions, &classes, &files_content, imported)
         })
         .await
         .map_err(|e| Error::Generic(format!("Cross-file task failed: {e}")))??;

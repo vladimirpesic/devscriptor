@@ -388,8 +388,13 @@ copy, a cycle's first function — and what else the analysis knows of it in
 `details` (a clone's other place, a cycle's functions and files, a smell's
 suggestions). `cross_reference` reports what no call, use, reference or
 supertype reaches; `find_dead_code` tells what of that a runtime, framework
-or test runner may still reach. A `path` that is not a directory is an error,
-as `find_dead_code`'s and `analyze_complexity`'s are.
+or test runner may still reach. `cross_file` reports the files that depend on
+each other in a circle, and those that depend on more than ten others. A Python,
+JavaScript or TypeScript file is in a circle by what it imports: a relative
+import, a re-export, or a Python module of the project by its full name; a
+JavaScript package or path alias is not followed. In other languages, a call or
+a class name another file defines counts. A `path` that is not a directory is an
+error, as `find_dead_code`'s and `analyze_complexity`'s are.
 
 `extensions` is a **whitelist** of file extensions, with or without a leading dot.
 Omit it to scan what the project's `devscriptor.yaml` sets in `scan.include`, else

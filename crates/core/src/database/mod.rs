@@ -742,6 +742,14 @@ impl Database {
         operations::file_is_indexed(&self.pool, file_path).await
     }
 
+    /// The path of every indexed file, in order.
+    ///
+    /// # Errors
+    /// Returns an error if the database operation fails
+    pub async fn get_file_paths(&self) -> Result<Vec<String>> {
+        operations::get_file_paths(&self.pool).await
+    }
+
     /// Get relationships for an entity
     ///
     /// # Errors

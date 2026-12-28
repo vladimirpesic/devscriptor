@@ -1315,7 +1315,24 @@ pub async fn get_entities_by_exact_name(
     .map_err(|e| crate::error::Error::task_join("blocking task", e))?
 }
 
-/// Get entities by file path
+/// The path of every indexed file, in order.
+///
+/// # Errors
+/// Returns an error if the database operation fails
+pub async fn get_file_paths(pool: &ConnectionPool) -> Result<Vec<String>> {
+    let pool = pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get()?;
+        let mut stmt = conn.prepare("SELECT path FROM files ORDER BY path")?;
+        let paths = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(paths)
+    })
+    .await
+    .map_err(|e| crate::error::Error::task_join("read file paths", e))?
+}
+
 /// Whether `file_path` has a row in the `files` table.
 ///
 /// # Errors

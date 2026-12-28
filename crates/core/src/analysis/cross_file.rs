@@ -3,34 +3,19 @@
 //! This module provides functionality to analyze relationships between files,
 //! dependencies, imports, and cross-file usage patterns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// Helper macro to compile built-in regex patterns.
-///
-/// Built-in patterns are compile-time literals that have been tested; if one
-/// fails to compile it indicates a serious bug in the source code.  We
-/// `expect()` so the failure is loud and immediate rather than silently
-/// producing wrong results (which would be far harder to debug).
-macro_rules! safe_regex {
-    ($pattern:expr) => {{
-        let p: &str = $pattern;
-        match Regex::new(p) {
-            Ok(rx) => rx,
-            Err(e) => {
-                ::tracing::warn!(pattern = p, error = %e, "safe_regex pattern failed to compile");
-                panic!("built-in regex pattern must be valid: {e}");
-            }
-        }
-    }};
-}
-
 use crate::analysis::api::AnalysisSummary;
+use crate::analysis::import_target::{
+    ImportTargets, imports_show_dependencies, unbound_script_imports,
+};
 use crate::analysis::{Finding, Severity};
 use crate::entities::{Class, Function};
 use crate::error::Result;
+use crate::parser::ImportInfo;
 
 /// Build a single alternation regex from a list of names.
 ///
@@ -73,6 +58,99 @@ fn build_alternation_regex(names: &[&str]) -> Option<Regex> {
     }
 }
 
+/// The functions and classes of a codebase, to find in its files by name. A
+/// name several of them have stands for the first.
+struct NamedEntities<'a> {
+    /// A function's name before a `(`.
+    function_calls: Option<Regex>,
+    functions: HashMap<&'a str, &'a str>,
+    /// A class's name, as a word.
+    class_names: Option<Regex>,
+    classes: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> NamedEntities<'a> {
+    /// Compiles one pattern for all functions and one for all classes. Each
+    /// holds thousands of names: they are made once for a codebase, not for
+    /// each of its files.
+    fn new(functions: &'a [Function], classes: &'a [Class]) -> Self {
+        let function_names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+        let class_names: Vec<String> = classes.iter().map(|c| regex::escape(&c.name)).collect();
+        let mut named = Self {
+            function_calls: build_alternation_regex(&function_names),
+            functions: HashMap::new(),
+            class_names: (!class_names.is_empty())
+                .then(|| Regex::new(&format!(r"\b({})\b", class_names.join("|"))).ok())
+                .flatten(),
+            classes: HashMap::new(),
+        };
+        for function in functions {
+            named
+                .functions
+                .entry(&function.name)
+                .or_insert(&function.file_path);
+        }
+        for class in classes {
+            named.classes.entry(&class.name).or_insert(&class.file_path);
+        }
+        named
+    }
+
+    /// The entities `content` names, as (type, name, file): a function each
+    /// time it is called, a class once.
+    fn named_in(&self, content: &str) -> Vec<(&'static str, &'a str, &'a str)> {
+        let matches = |pattern: &Option<Regex>, files: &HashMap<&'a str, &'a str>| {
+            pattern
+                .iter()
+                .flat_map(|pattern| pattern.captures_iter(content))
+                .filter_map(|found| found.get(1))
+                .filter_map(|name| files.get_key_value(name.as_str()))
+                .map(|(name, file)| (*name, *file))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = HashSet::new();
+        let functions = matches(&self.function_calls, &self.functions);
+        let classes = matches(&self.class_names, &self.classes);
+        functions
+            .into_iter()
+            .map(|(name, file)| ("function", name, file))
+            .chain(
+                classes
+                    .into_iter()
+                    .filter(|(name, _)| seen.insert(*name))
+                    .map(|(name, file)| ("class", name, file)),
+            )
+            .collect()
+    }
+}
+
+/// The times `content` names each identifier.
+fn identifier_counts(content: &str) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for word in content.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+        if !word.is_empty() {
+            *counts.entry(word).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// The number of files each file depends on. A file it both imports and names
+/// entities of counts once.
+fn files_depended_on(dependencies: &[FileDependency]) -> BTreeMap<&str, usize> {
+    let mut targets: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+    for dependency in dependencies {
+        targets
+            .entry(&dependency.source_file)
+            .or_default()
+            .insert(&dependency.target_file);
+    }
+    targets
+        .into_iter()
+        .map(|(file, targets)| (file, targets.len()))
+        .collect()
+}
+
 /// Represents a dependency between files
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileDependency {
@@ -80,7 +158,7 @@ pub struct FileDependency {
     pub source_file: String,
     /// Target file path
     pub target_file: String,
-    /// Dependency type (import, include, require, use, entity_reference)
+    /// Dependency type (import, entity_reference)
     pub dependency_type: String,
     /// Strength of dependency (0.0 to 1.0)
     pub strength: f64,
@@ -164,20 +242,15 @@ impl CrossFileReport {
         }
 
         // Report highly coupled files
-        let mut dep_counts: HashMap<String, usize> = HashMap::new();
-        for dep in &self.dependencies {
-            *dep_counts.entry(dep.source_file.clone()).or_insert(0) += 1;
-        }
-
-        for (file, count) in dep_counts {
+        for (file, count) in files_depended_on(&self.dependencies) {
             if count > 10 {
                 findings.push(
                     Finding::new(
                         Severity::Medium,
                         format!("High coupling: {file} has {count} dependencies"),
-                        &file,
+                        file,
                         1,
-                        &file,
+                        file,
                         "file",
                     )
                     .with_suggestion(
@@ -221,10 +294,6 @@ impl LayerPattern {
 /// Analyzes relationships between files in a codebase.
 #[derive(Debug)]
 pub struct CrossFileAnalyzer {
-    /// Dependency patterns for different languages
-    dependency_patterns: HashMap<String, HashMap<String, Vec<Regex>>>,
-    /// File type to language mapping
-    file_type_mapping: HashMap<String, String>,
     /// Configurable architectural layer patterns (layer name → patterns).
     layer_patterns: Vec<(String, LayerPattern)>,
 }
@@ -239,130 +308,7 @@ impl CrossFileAnalyzer {
     /// Create a new cross-file analyzer with default configurations
     #[must_use]
     pub fn new() -> Self {
-        let mut dependency_patterns: HashMap<String, HashMap<String, Vec<Regex>>> = HashMap::new();
-
-        // Python patterns
-        let mut python_patterns = HashMap::new();
-        python_patterns.insert(
-            "import".to_string(),
-            vec![
-                safe_regex!(r"^import\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)"),
-                safe_regex!(
-                    r"^from\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)\s+import"
-                ),
-            ],
-        );
-        dependency_patterns.insert("python".to_string(), python_patterns);
-
-        // JavaScript/TypeScript patterns
-        let mut js_patterns = HashMap::new();
-        js_patterns.insert(
-            "import".to_string(),
-            vec![
-                safe_regex!("import\\s+.*?\\s+from\\s+['\"]([^'\"]+)['\"]"),
-                safe_regex!("import\\s*['\"]([^'\"]+)['\"]"),
-                safe_regex!("require\\s*\\(\\s*['\"]([^'\"]+)['\"]\\)"),
-            ],
-        );
-        dependency_patterns.insert("javascript".to_string(), js_patterns.clone());
-        dependency_patterns.insert("typescript".to_string(), js_patterns);
-
-        // Java patterns
-        let mut java_patterns = HashMap::new();
-        java_patterns.insert(
-            "import".to_string(),
-            vec![safe_regex!(
-                r"import\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)"
-            )],
-        );
-        dependency_patterns.insert("java".to_string(), java_patterns);
-
-        // C/C++ patterns
-        let mut cpp_patterns = HashMap::new();
-        cpp_patterns.insert(
-            "include".to_string(),
-            vec![
-                safe_regex!(r"#include\s*<([^>]+)>"),
-                safe_regex!("#include\\s*\\\"([^\"]+)\\\""),
-            ],
-        );
-        dependency_patterns.insert("cpp".to_string(), cpp_patterns.clone());
-        dependency_patterns.insert("c".to_string(), cpp_patterns);
-
-        // C# patterns
-        let mut csharp_patterns = HashMap::new();
-        csharp_patterns.insert(
-            "import".to_string(),
-            vec![safe_regex!(
-                r"using\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)"
-            )],
-        );
-        dependency_patterns.insert("csharp".to_string(), csharp_patterns);
-
-        // Go patterns
-        let mut go_patterns = HashMap::new();
-        go_patterns.insert(
-            "import".to_string(),
-            vec![
-                safe_regex!("import\\s*\\\"([^\"]+)\\\""),
-                safe_regex!("import\\s*\\(\\s*\\\"([^\"]+)\\\""),
-            ],
-        );
-        dependency_patterns.insert("go".to_string(), go_patterns);
-
-        // Rust patterns
-        let mut rust_patterns = HashMap::new();
-        rust_patterns.insert(
-            "use".to_string(),
-            vec![safe_regex!(
-                r"use\s+([a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)*)"
-            )],
-        );
-        rust_patterns.insert(
-            "mod".to_string(),
-            vec![safe_regex!(r"mod\s+([a-zA-Z_][a-zA-Z0-9_]*)")],
-        );
-        dependency_patterns.insert("rust".to_string(), rust_patterns);
-
-        // PHP patterns
-        let mut php_patterns = HashMap::new();
-        php_patterns.insert(
-            "use".to_string(),
-            vec![
-                safe_regex!(r"use\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\\[a-zA-Z_][a-zA-Z0-9_]*)*)"),
-                safe_regex!("require\\s*['\"]([^'\"]+)['\"]"),
-                safe_regex!("include\\s*['\"]([^'\"]+)['\"]"),
-            ],
-        );
-        dependency_patterns.insert("php".to_string(), php_patterns);
-
-        // File type mapping
-        let mut file_type_mapping = HashMap::new();
-        file_type_mapping.insert(".py".to_string(), "python".to_string());
-        file_type_mapping.insert(".js".to_string(), "javascript".to_string());
-        file_type_mapping.insert(".ts".to_string(), "typescript".to_string());
-        file_type_mapping.insert(".jsx".to_string(), "javascript".to_string());
-        file_type_mapping.insert(".tsx".to_string(), "typescript".to_string());
-        file_type_mapping.insert(".java".to_string(), "java".to_string());
-        file_type_mapping.insert(".cpp".to_string(), "cpp".to_string());
-        file_type_mapping.insert(".cc".to_string(), "cpp".to_string());
-        file_type_mapping.insert(".cxx".to_string(), "cpp".to_string());
-        file_type_mapping.insert(".c".to_string(), "c".to_string());
-        file_type_mapping.insert(".h".to_string(), "c".to_string());
-        file_type_mapping.insert(".hpp".to_string(), "cpp".to_string());
-        file_type_mapping.insert(".cs".to_string(), "csharp".to_string());
-        file_type_mapping.insert(".go".to_string(), "go".to_string());
-        file_type_mapping.insert(".rs".to_string(), "rust".to_string());
-        file_type_mapping.insert(".php".to_string(), "php".to_string());
-        file_type_mapping.insert(".rb".to_string(), "ruby".to_string());
-        file_type_mapping.insert(".swift".to_string(), "swift".to_string());
-        file_type_mapping.insert(".kt".to_string(), "kotlin".to_string());
-        file_type_mapping.insert(".scala".to_string(), "scala".to_string());
-        file_type_mapping.insert(".dart".to_string(), "dart".to_string());
-
         Self {
-            dependency_patterns,
-            file_type_mapping,
             layer_patterns: Self::default_layer_patterns(),
         }
     }
@@ -516,6 +462,8 @@ impl CrossFileAnalyzer {
     /// * `functions` - List of function entities
     /// * `classes` - List of class entities
     /// * `files_content` - Dictionary mapping file paths to their content
+    /// * `imports` - The files' dependencies through their imports
+    ///   ([`Self::import_dependencies`])
     ///
     /// # Returns
     ///
@@ -525,12 +473,11 @@ impl CrossFileAnalyzer {
         functions: &[Function],
         classes: &[Class],
         files_content: &HashMap<String, String>,
+        imports: Vec<FileDependency>,
     ) -> Result<CrossFileReport> {
         let mut report = CrossFileReport::new();
 
-        // Extract file dependencies
-        let dependencies = self.extract_dependencies(files_content);
-        for dep in dependencies {
+        for dep in imports {
             report.add_dependency(dep);
         }
 
@@ -561,61 +508,86 @@ impl CrossFileAnalyzer {
         Ok(report)
     }
 
-    /// Extract dependencies from file content using patterns
-    fn extract_dependencies(&self, files_content: &HashMap<String, String>) -> Vec<FileDependency> {
+    /// The dependencies of files on the ones their imports name
+    /// ([`ImportTargets`]): one for each pair of files, whatever the number of
+    /// imports between them.
+    ///
+    /// `imports` holds the imports of each file, and `indexed` every file one
+    /// can name. An importing file missing from `files_content` is left out.
+    #[must_use]
+    pub fn import_dependencies(
+        &self,
+        files_content: &HashMap<String, String>,
+        imports: &HashMap<String, Vec<ImportInfo>>,
+        indexed: &[String],
+    ) -> Vec<FileDependency> {
+        let targets = ImportTargets::new(indexed);
         let mut dependencies = Vec::new();
+        for file in indexed {
+            let Some(content) = files_content.get(file) else {
+                continue;
+            };
+            let unbound = unbound_script_imports(file, content);
+            let recorded = imports.get(file).map(Vec::as_slice).unwrap_or_default();
+            if recorded.is_empty() && unbound.is_empty() {
+                continue;
+            }
+            let lines: Vec<&str> = content.lines().collect();
+            let line_of = |import: &ImportInfo| {
+                (import.line as usize)
+                    .checked_sub(1)
+                    .and_then(|line| lines.get(line))
+                    .map_or("", |line| line.trim())
+            };
 
-        for (file_path, content) in files_content {
-            let file_language = self.detect_file_language(file_path, Some(content));
-
-            if let Some(lang) = file_language
-                && let Some(patterns) = self.dependency_patterns.get(&lang)
-            {
-                for (dep_type, pattern_list) in patterns {
-                    for pattern in pattern_list {
-                        for cap in pattern.captures_iter(content) {
-                            if let Some(import_path) = cap.get(1) {
-                                let import_str = import_path.as_str().trim();
-                                if let Some(target_file) =
-                                    self.resolve_import_path(import_str, file_path, files_content)
-                                    && target_file != *file_path
-                                {
-                                    let strength =
-                                        self.calculate_dependency_strength(import_str, content);
-
-                                    let line_number =
-                                        content[..import_path.start()].lines().count() + 1;
-
-                                    let mut metadata = HashMap::new();
-                                    metadata.insert(
-                                        "line_number".to_string(),
-                                        serde_json::json!(line_number),
-                                    );
-                                    metadata.insert(
-                                        "import_statement".to_string(),
-                                        serde_json::json!(
-                                            cap.get(0).map(|m| m.as_str()).unwrap_or("")
-                                        ),
-                                    );
-                                    metadata
-                                        .insert("language".to_string(), serde_json::json!(lang));
-
-                                    dependencies.push(FileDependency {
-                                        source_file: file_path.clone(),
-                                        target_file,
-                                        dependency_type: dep_type.clone(),
-                                        strength,
-                                        entities: vec![import_str.to_string()],
-                                        metadata,
-                                    });
-                                }
-                            }
-                        }
-                    }
+            let mut by_target: BTreeMap<&str, Vec<&ImportInfo>> = BTreeMap::new();
+            for import in recorded.iter().chain(&unbound) {
+                if let Some(target) = targets.resolve(file, import, line_of(import))
+                    && target != file
+                {
+                    by_target.entry(target).or_default().push(import);
                 }
             }
-        }
+            if by_target.is_empty() {
+                continue;
+            }
 
+            let uses = identifier_counts(content);
+            for (target, imports) in by_target {
+                let names: BTreeSet<&str> = imports
+                    .iter()
+                    .map(|import| import.local_name.as_str())
+                    .collect();
+                let used = names
+                    .iter()
+                    .filter_map(|name| uses.get(name))
+                    .sum::<usize>();
+                let first = imports.iter().map(|import| import.line).min().unwrap_or(0);
+                let entities: BTreeSet<String> = imports
+                    .iter()
+                    .map(|import| {
+                        import
+                            .original_name
+                            .clone()
+                            .unwrap_or_else(|| import.source_module.clone())
+                    })
+                    .collect();
+                dependencies.push(FileDependency {
+                    source_file: file.clone(),
+                    target_file: target.to_string(),
+                    dependency_type: "import".to_string(),
+                    strength: Self::dependency_strength(used),
+                    entities: entities.into_iter().collect(),
+                    metadata: HashMap::from([
+                        ("line_number".to_string(), serde_json::json!(first)),
+                        (
+                            "module".to_string(),
+                            serde_json::json!(imports[0].source_module),
+                        ),
+                    ]),
+                });
+            }
+        }
         dependencies
     }
 
@@ -628,33 +600,16 @@ impl CrossFileAnalyzer {
     ) -> Vec<FileDependency> {
         let mut dependencies: Vec<FileDependency> = Vec::new();
 
-        // Create entity index by file
-        let mut file_entities: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for func in functions {
-            file_entities
-                .entry(func.file_path.clone())
-                .or_default()
-                .push(("function".to_string(), func.name.clone()));
-        }
-        for cls in classes {
-            file_entities
-                .entry(cls.file_path.clone())
-                .or_default()
-                .push(("class".to_string(), cls.name.clone()));
-        }
+        let entities = NamedEntities::new(functions, classes);
 
         // Analyze each file for entity references
         for (file_path, content) in files_content {
-            let referenced = self.find_referenced_entities(content, functions, classes);
-
-            for (entity_type, entity_name, source_file) in referenced {
-                if source_file != *file_path {
-                    // Check if this dependency already exists
-                    let existing = dependencies
-                        .iter_mut()
-                        .find(|d| d.source_file == *file_path && d.target_file == source_file);
-
-                    if let Some(existing_dep) = existing {
+            // Where this file's dependency on each other one is.
+            let mut on_file: HashMap<&str, usize> = HashMap::new();
+            for (entity_type, entity_name, source_file) in entities.named_in(content) {
+                if source_file != file_path.as_str() {
+                    if let Some(existing) = on_file.get(source_file) {
+                        let existing_dep = &mut dependencies[*existing];
                         existing_dep
                             .entities
                             .push(format!("{entity_type}:{entity_name}"));
@@ -666,9 +621,10 @@ impl CrossFileAnalyzer {
                         metadata.insert("entity_name".to_string(), serde_json::json!(entity_name));
                         metadata.insert("detected_in_content".to_string(), serde_json::json!(true));
 
+                        on_file.insert(source_file, dependencies.len());
                         dependencies.push(FileDependency {
                             source_file: file_path.clone(),
-                            target_file: source_file,
+                            target_file: source_file.to_string(),
                             dependency_type: "entity_reference".to_string(),
                             strength: 0.3,
                             entities: vec![format!("{entity_type}:{entity_name}")],
@@ -778,330 +734,92 @@ impl CrossFileAnalyzer {
         layers
     }
 
-    /// Detect circular dependencies between files
+    /// The dependencies that lie on the cycles a depth-first search closes, in
+    /// order.
+    ///
+    /// A file whose imports show what it depends on is judged by them alone.
+    /// An entity reference goes by name, to the first file that defines it,
+    /// and enough of those tie unrelated files into one circle.
+    ///
+    /// Files are visited in the order of their paths, so that the same
+    /// dependencies give the same answer, and with a stack of its own: a chain
+    /// of dependencies can be as long as the codebase has files.
     fn detect_circular_dependencies(
         &self,
         dependencies: &[FileDependency],
     ) -> Vec<(String, String)> {
-        // Build dependency graph
-        let mut graph: HashMap<String, Vec<String>> = HashMap::new();
-        for dep in dependencies {
+        let mut graph: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let sound = |dep: &&FileDependency| {
+            dep.dependency_type == "import" || !imports_show_dependencies(&dep.source_file)
+        };
+        for dep in dependencies.iter().filter(sound) {
             graph
-                .entry(dep.source_file.clone())
+                .entry(&dep.source_file)
                 .or_default()
-                .push(dep.target_file.clone());
+                .insert(&dep.target_file);
         }
 
-        // Detect cycles using DFS
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-        let mut cycles = Vec::new();
+        /// A file on the path from where the search began.
+        struct Step<'a> {
+            file: &'a str,
+            targets: std::collections::btree_set::IntoIter<&'a str>,
+            /// The earliest place on the path that a dependency of this file,
+            /// or of one the search went on to, leads back to.
+            back_to: usize,
+        }
 
-        fn dfs(
-            node: &str,
-            graph: &HashMap<String, Vec<String>>,
-            visited: &mut HashSet<String>,
-            rec_stack: &mut HashSet<String>,
-            cycles: &mut Vec<(String, String)>,
-            path: &mut Vec<String>,
-        ) {
-            if rec_stack.contains(node) {
-                // Found a cycle
-                if let Some(start_idx) = path.iter().position(|p| p == node) {
-                    for i in start_idx..path.len() {
-                        let current = path[i].clone();
-                        let next = if i + 1 < path.len() {
-                            path[i + 1].clone()
-                        } else {
-                            node.to_string()
-                        };
-                        cycles.push((current, next));
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut cycles: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for start in graph.keys().copied() {
+            if !visited.insert(start) {
+                continue;
+            }
+            let step = |file, place| Step {
+                file,
+                targets: graph.get(file).cloned().unwrap_or_default().into_iter(),
+                back_to: place,
+            };
+            let mut path = vec![step(start, 0)];
+            let mut place_of: HashMap<&str, usize> = HashMap::from([(start, 0)]);
+            while let Some(current) = path.last_mut() {
+                if let Some(target) = current.targets.next() {
+                    if let Some(place) = place_of.get(target) {
+                        cycles.insert((current.file, target));
+                        current.back_to = current.back_to.min(*place);
+                    } else if visited.insert(target) {
+                        place_of.insert(target, path.len());
+                        let next = step(target, path.len());
+                        path.push(next);
                     }
-                }
-                return;
-            }
-
-            if visited.contains(node) {
-                return;
-            }
-
-            visited.insert(node.to_string());
-            rec_stack.insert(node.to_string());
-            path.push(node.to_string());
-
-            if let Some(neighbors) = graph.get(node) {
-                for neighbor in neighbors {
-                    dfs(neighbor, graph, visited, rec_stack, cycles, path);
-                }
-            }
-
-            path.pop();
-            rec_stack.remove(node);
-        }
-
-        for file_path in graph.keys() {
-            let mut path = Vec::new();
-            dfs(
-                file_path,
-                &graph,
-                &mut visited,
-                &mut rec_stack,
-                &mut cycles,
-                &mut path,
-            );
-        }
-
-        // Remove duplicates
-        cycles.sort();
-        cycles.dedup();
-
-        cycles
-    }
-
-    /// Detect the programming language from a file path, with optional
-    /// content-based shebang / marker sniffing.
-    ///
-    /// Falls back through three strategies:
-    /// 1. File-name patterns (e.g. `Dockerfile`).
-    /// 2. Extension lookup in the built-in mapping.
-    /// 3. Content sniffing (shebang lines, known file markers) when `content`
-    ///    is provided and extension detection fails.
-    fn detect_file_language(&self, file_path: &str, content: Option<&str>) -> Option<String> {
-        let path_lower = file_path.to_lowercase();
-
-        // 1. File-name patterns
-        if path_lower.ends_with("dockerfile") || path_lower.ends_with(".dockerfile") {
-            return Some("dockerfile".to_string());
-        }
-
-        // 2. Extension lookup
-        if let Some(ext_start) = path_lower.rfind('.') {
-            let ext = &path_lower[ext_start..];
-            if let Some(lang) = self.file_type_mapping.get(ext) {
-                return Some(lang.clone());
-            }
-        }
-
-        // 3. Content sniffing (shebangs and known markers)
-        if let Some(content) = content {
-            if let Some(first_line) = content.lines().next() {
-                let first = first_line.trim();
-                if first.starts_with("#!/bin/bash")
-                    || first.starts_with("#!/usr/bin/env bash")
-                    || first.starts_with("#!/bin/sh")
-                    || first.starts_with("#!/usr/bin/env sh")
-                {
-                    return Some("bash".to_string());
-                }
-                if first.starts_with("#!/usr/bin/env python3")
-                    || first.starts_with("#!/usr/bin/python")
-                    || first.starts_with("#!/usr/bin/env python")
-                {
-                    return Some("python".to_string());
-                }
-                if first.starts_with("#!/usr/bin/env ruby") || first.starts_with("#!/usr/bin/ruby")
-                {
-                    return Some("ruby".to_string());
-                }
-                if first.starts_with("#!/usr/bin/env node") || first.starts_with("#!/usr/bin/node")
-                {
-                    return Some("javascript".to_string());
-                }
-                if first.starts_with("#!/usr/bin/env perl") || first.starts_with("#!/usr/bin/perl")
-                {
-                    return Some("perl".to_string());
-                }
-            }
-
-            // Known file markers (first non-empty line only, for speed)
-            for line in content.lines().map(str::trim) {
-                if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                if line.starts_with("FROM ") {
-                    return Some("dockerfile".to_string());
+                let Some(done) = path.pop() else { break };
+                place_of.remove(done.file);
+                // Something from here on leads back to before this file, so
+                // the dependency that led here is on that cycle.
+                if done.back_to < path.len()
+                    && let Some(previous) = path.last_mut()
+                {
+                    cycles.insert((previous.file, done.file));
+                    previous.back_to = previous.back_to.min(done.back_to);
                 }
-                if line.starts_with("all:") || line.starts_with(".PHONY:") {
-                    return Some("makefile".to_string());
-                }
-                break;
             }
         }
-
-        None
+        cycles
+            .into_iter()
+            .map(|(from, to)| (from.to_string(), to.to_string()))
+            .collect()
     }
 
-    /// Resolve import path to actual file path
-    fn resolve_import_path(
-        &self,
-        import_path: &str,
-        source_file: &str,
-        files_content: &HashMap<String, String>,
-    ) -> Option<String> {
-        // Handle relative imports
-        if import_path.starts_with('.') {
-            // The files are keyed by their stored paths, whose folders `\`
-            // separates on Windows; an import separates its own with `/`.
-            let (source_dir, separator) = source_file
-                .rfind(['/', '\\'])
-                .map_or(("", "/"), |at| (&source_file[..at], &source_file[at..=at]));
-
-            let import_clean = import_path
-                .strip_prefix("./")
-                .unwrap_or(import_path)
-                .replace('/', separator);
-
-            // Resolve relative path
-            let resolved = if source_dir.is_empty() {
-                import_clean
-            } else {
-                format!("{source_dir}{separator}{import_clean}")
-            };
-
-            // Try common extensions
-            for ext in &[
-                ".py", ".js", ".ts", ".java", ".cpp", ".go", ".rs", ".php", ".rb",
-            ] {
-                let test_path = format!("{resolved}{ext}");
-                if files_content.contains_key(&test_path) {
-                    return Some(test_path);
-                }
-            }
-
-            // Try __init__.py for Python packages
-            let init_path = format!("{resolved}{separator}__init__.py");
-            if files_content.contains_key(&init_path) {
-                return Some(init_path);
-            }
-
-            // Try index files
-            for index_file in &["index.js", "index.ts", "mod.rs", "lib.rs"] {
-                let index_path = format!("{resolved}{separator}{index_file}");
-                if files_content.contains_key(&index_path) {
-                    return Some(index_path);
-                }
-            }
+    /// How strongly a file depends on one it imports, by the number of times
+    /// it names what it imports, the import included.
+    fn dependency_strength(uses: usize) -> f64 {
+        match uses {
+            0 => 0.5,
+            1..=2 => 0.6,
+            3..=5 => 0.7,
+            _ => 0.8,
         }
-
-        // Handle absolute imports - try to find matching file
-        // Try with extensions
-        for ext in &[".py", ".js", ".ts", ".java", ".cpp", ".go", ".rs", ".php"] {
-            let test_path = format!("{import_path}{ext}");
-            if files_content.contains_key(&test_path) {
-                return Some(test_path);
-            }
-        }
-
-        // Try as directory with index file
-        for index_file in &["__init__.py", "index.js", "index.ts", "mod.rs", "lib.rs"] {
-            let test_path = format!("{import_path}/{index_file}");
-            if files_content.contains_key(&test_path) {
-                return Some(test_path);
-            }
-        }
-
-        None
-    }
-
-    /// Calculate the strength of a dependency
-    fn calculate_dependency_strength(&self, import_path: &str, content: &str) -> f64 {
-        let base_strength = 0.5;
-
-        // Count occurrences of the imported module
-        let module_name = import_path
-            .split('.')
-            .next_back()
-            .or_else(|| import_path.split('/').next_back())
-            .unwrap_or(import_path);
-
-        let escaped_name = regex::escape(module_name);
-        let pattern = Regex::new(&format!(r"\b{}\b", escaped_name)).unwrap_or_else(|e| {
-            tracing::warn!(
-                "Failed to compile regex for module name '{}': {}. Using literal fallback.",
-                module_name,
-                e
-            );
-            // Safe fallback: match nothing (valid regex guaranteed)
-            Regex::new(r"a^").expect("empty regex is valid")
-        });
-        let occurrences = pattern.find_iter(content).count();
-
-        // Adjust strength based on usage frequency
-        match occurrences {
-            0 => base_strength,
-            1..=2 => base_strength + 0.1,
-            3..=5 => base_strength + 0.2,
-            _ => (base_strength + 0.3).min(1.0),
-        }
-    }
-
-    /// Find entities referenced in content.
-    ///
-    /// Uses a single alternation regex per entity type instead of compiling
-    /// one regex per entity, reducing compile cost from O(N) to O(1) per call.
-    fn find_referenced_entities(
-        &self,
-        content: &str,
-        functions: &[Function],
-        classes: &[Class],
-    ) -> Vec<(String, String, String)> {
-        let mut referenced = Vec::new();
-
-        // --- Function references: single regex `\b(name1|name2|…)\s*\(` ---
-        if !functions.is_empty() {
-            let func_names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-            if let Some(re) = build_alternation_regex(&func_names) {
-                for cap in re.captures_iter(content) {
-                    if let Some(m) = cap.get(1) {
-                        let matched = m.as_str();
-                        // Find the function with this name (first match wins)
-                        if let Some(func) = functions.iter().find(|f| f.name == matched) {
-                            referenced.push((
-                                "function".to_string(),
-                                func.name.clone(),
-                                func.file_path.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // --- Class references: try several patterns, each as one regex ---
-        if !classes.is_empty() {
-            let class_names: Vec<&str> = classes.iter().map(|c| c.name.as_str()).collect();
-
-            let class_patterns: Vec<String> = vec![
-                // instantiation: `ClassName(`
-                class_names
-                    .iter()
-                    .map(|n| regex::escape(n))
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            ];
-
-            // Match any class name as a word boundary reference
-            let alt_pattern = format!(r"\b({})\b", class_patterns[0]);
-            if let Ok(re) = Regex::new(&alt_pattern) {
-                for cap in re.captures_iter(content) {
-                    if let Some(m) = cap.get(1) {
-                        let matched = m.as_str();
-                        if let Some(cls) = classes.iter().find(|c| c.name == matched) {
-                            // Avoid duplicates for the same class
-                            if !referenced.iter().any(|r| r.0 == "class" && r.1 == cls.name) {
-                                referenced.push((
-                                    "class".to_string(),
-                                    cls.name.clone(),
-                                    cls.file_path.clone(),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        referenced
     }
 
     /// Find all nodes connected to the start node using DFS
@@ -1144,10 +862,10 @@ impl CrossFileAnalyzer {
 
         let total_possible = cluster_files.len() * (cluster_files.len() - 1);
         let mut internal_deps = 0.0;
+        let files: HashSet<&String> = cluster_files.iter().collect();
 
         for dep in dependencies {
-            if cluster_files.contains(&dep.source_file) && cluster_files.contains(&dep.target_file)
-            {
+            if files.contains(&dep.source_file) && files.contains(&dep.target_file) {
                 internal_deps += dep.strength;
             }
         }
@@ -1170,14 +888,10 @@ impl CrossFileAnalyzer {
         }
 
         let mut external_deps = 0.0;
+        let files: HashSet<&String> = cluster_files.iter().collect();
 
         for dep in dependencies {
-            let is_external = (cluster_files.contains(&dep.source_file)
-                && !cluster_files.contains(&dep.target_file))
-                || (!cluster_files.contains(&dep.source_file)
-                    && cluster_files.contains(&dep.target_file));
-
-            if is_external {
+            if files.contains(&dep.source_file) != files.contains(&dep.target_file) {
                 external_deps += dep.strength;
             }
         }
@@ -1293,21 +1007,15 @@ impl CrossFileAnalyzer {
         }
 
         // Highly coupled files
-        let mut dep_counts: HashMap<String, usize> = HashMap::new();
-        for dep in &report.dependencies {
-            *dep_counts.entry(dep.source_file.clone()).or_insert(0) += 1;
-        }
+        let highly_coupled = files_depended_on(&report.dependencies)
+            .into_values()
+            .filter(|count| *count > 10)
+            .count();
 
-        let highly_coupled: Vec<String> = dep_counts
-            .iter()
-            .filter(|(_, count)| **count > 10)
-            .map(|(file, _)| file.clone())
-            .collect();
-
-        if !highly_coupled.is_empty() {
+        if highly_coupled > 0 {
             recommendations.push(format!(
                 "🔗 {} files have more than 10 dependencies. Consider breaking them into smaller modules.",
-                highly_coupled.len()
+                highly_coupled
             ));
         }
 
@@ -1413,43 +1121,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_detect_file_language() {
-        let analyzer = CrossFileAnalyzer::new();
-
-        assert_eq!(
-            analyzer.detect_file_language("test.py", None),
-            Some("python".to_string())
-        );
-        assert_eq!(
-            analyzer.detect_file_language("test.js", None),
-            Some("javascript".to_string())
-        );
-        assert_eq!(
-            analyzer.detect_file_language("test.rs", None),
-            Some("rust".to_string())
-        );
-        assert_eq!(analyzer.detect_file_language("test.txt", None), None);
-        assert_eq!(
-            analyzer.detect_file_language("Dockerfile", None),
-            Some("dockerfile".to_string())
-        );
-        // Shebang detection
-        assert_eq!(
-            analyzer.detect_file_language("script", Some("#!/bin/bash\necho hi")),
-            Some("bash".to_string())
-        );
-        assert_eq!(
-            analyzer.detect_file_language("script", Some("#!/usr/bin/env python3\nprint(1)")),
-            Some("python".to_string())
-        );
-        // Dockerfile marker
-        assert_eq!(
-            analyzer.detect_file_language("builder", Some("\n\nFROM alpine:latest\nRUN echo 1")),
-            Some("dockerfile".to_string())
-        );
-    }
-
-    #[test]
     fn test_classify_file_layer() {
         let analyzer = CrossFileAnalyzer::new();
 
@@ -1485,44 +1156,223 @@ mod tests {
         }
     }
 
-    /// A relative import resolves to the stored path of its file, whichever
-    /// separator that path has.
-    #[test]
-    fn a_relative_import_resolves_on_every_platform() {
-        let analyzer = CrossFileAnalyzer::new();
-        for (source, file, index) in [
-            (
-                "/app/src/main.js",
-                "/app/src/lib/util.js",
-                "/app/src/view/index.js",
-            ),
-            (
-                r"C:\app\src\main.js",
-                r"C:\app\src\lib\util.js",
-                r"C:\app\src\view\index.js",
-            ),
-        ] {
-            let files: HashMap<String, String> = [source, file, index]
-                .into_iter()
-                .map(|path| (path.to_string(), String::new()))
-                .collect();
-            assert_eq!(
-                analyzer.resolve_import_path("./lib/util", source, &files),
-                Some(file.to_string())
+    /// The analysis of `files`, (path, content), with their imports as the
+    /// parser extracts them.
+    #[cfg(all(feature = "lang-python", feature = "lang-javascript"))]
+    fn analyze(files: &[(&str, &str)]) -> CrossFileReport {
+        let mut contents = HashMap::new();
+        let mut imports = HashMap::new();
+        for (path, content) in files {
+            let (language, grammar) = if path.ends_with(".py") {
+                ("python", tree_sitter_python::LANGUAGE)
+            } else {
+                ("javascript", tree_sitter_javascript::LANGUAGE)
+            };
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&grammar.into()).unwrap();
+            let tree = parser.parse(content, None).unwrap();
+            imports.insert(
+                (*path).to_string(),
+                crate::parser::extract_imports(tree.root_node(), content, language),
             );
-            assert_eq!(
-                analyzer.resolve_import_path("./view", source, &files),
-                Some(index.to_string())
-            );
+            contents.insert((*path).to_string(), (*content).to_string());
         }
+        let mut indexed: Vec<String> = contents.keys().cloned().collect();
+        indexed.sort();
+        let analyzer = CrossFileAnalyzer::new();
+        let found = analyzer.import_dependencies(&contents, &imports, &indexed);
+        analyzer.analyze(&[], &[], &contents, found).unwrap()
     }
 
+    /// Two files that import each other through their folders are a cycle, in
+    /// Python and in JavaScript, whatever the imports' form and line, and even
+    /// where neither defines a function or a class.
+    #[cfg(all(feature = "lang-python", feature = "lang-javascript"))]
     #[test]
-    fn test_calculate_dependency_strength() {
-        let analyzer = CrossFileAnalyzer::new();
+    fn relative_imports_in_a_circle_are_found() {
+        let report = analyze(&[
+            ("/app/pkg/__init__.py", ""),
+            (
+                "/app/pkg/orders.py",
+                "\"\"\"Orders.\"\"\"\nfrom . import config\nfrom .core.db import (\n    connect,\n    close,\n)\n",
+            ),
+            ("/app/pkg/core/db.py", "\n\nfrom .. import orders\n"),
+            ("/app/pkg/config.py", "LIMIT = 3\n"),
+            (
+                "/app/web/a.js",
+                "import {\n  b,\n} from './lib/b.js';\nimport './side';\n// import './gone';\n",
+            ),
+            ("/app/web/side.js", ""),
+            ("/app/web/gone.js", ""),
+            ("/app/web/lib/b.js", "export { a } from '../a';\n"),
+        ]);
+        let mut found: Vec<(&str, &str)> = report
+            .dependencies
+            .iter()
+            .map(|dep| (dep.source_file.as_str(), dep.target_file.as_str()))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("/app/pkg/core/db.py", "/app/pkg/orders.py"),
+                ("/app/pkg/orders.py", "/app/pkg/config.py"),
+                ("/app/pkg/orders.py", "/app/pkg/core/db.py"),
+                ("/app/web/a.js", "/app/web/lib/b.js"),
+                ("/app/web/a.js", "/app/web/side.js"),
+                ("/app/web/lib/b.js", "/app/web/a.js"),
+            ]
+        );
+        let cycles: Vec<(&str, &str)> = report
+            .circular_dependencies
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        assert_eq!(
+            cycles,
+            [
+                ("/app/pkg/core/db.py", "/app/pkg/orders.py"),
+                ("/app/pkg/orders.py", "/app/pkg/core/db.py"),
+                ("/app/web/a.js", "/app/web/lib/b.js"),
+                ("/app/web/lib/b.js", "/app/web/a.js"),
+            ]
+        );
+    }
 
-        let content = "import os; os.path.join('a', 'b'); os.path.exists('file'); os.getcwd(); os.environ; os.listdir(); os.mkdir(); os.remove(); os.rename();";
-        let strength = analyzer.calculate_dependency_strength("os", content);
-        assert!(strength > 0.5);
+    /// Several imports from one file are one dependency on it, stronger the
+    /// more the file uses what they bring.
+    #[cfg(all(feature = "lang-python", feature = "lang-javascript"))]
+    #[test]
+    fn a_file_is_depended_on_once_however_often_it_is_imported() {
+        let report = analyze(&[
+            (
+                "/app/main.py",
+                "from .db import connect\nfrom .db import close as shut\n\n\
+                 connect(1)\nconnect(2)\nshut()\n",
+            ),
+            ("/app/other.py", "from .db import connect\n"),
+            ("/app/db.py", ""),
+        ]);
+        let [main, other] = report.dependencies.as_slice() else {
+            panic!("{:?}", report.dependencies);
+        };
+        assert_eq!(main.entities, ["close", "connect"]);
+        assert_eq!(main.metadata["line_number"], 1);
+        assert_eq!(main.metadata["module"], ".db");
+        assert!(main.strength > other.strength);
+    }
+
+    /// A chain of imports as long as a large codebase does not exhaust the
+    /// stack of the worker thread the analysis runs on.
+    #[test]
+    fn a_long_chain_of_imports_is_followed_to_its_end() {
+        const FILES: usize = 50_000;
+        let dependencies: Vec<FileDependency> = (0..FILES)
+            .map(|file| FileDependency {
+                source_file: format!("/app/m{file}.py"),
+                target_file: format!("/app/m{}.py", (file + 1) % FILES),
+                dependency_type: "import".to_string(),
+                strength: 0.5,
+                entities: Vec::new(),
+                metadata: HashMap::new(),
+            })
+            .collect();
+        let cycle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || CrossFileAnalyzer::new().detect_circular_dependencies(&dependencies))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(cycle.len(), FILES);
+    }
+
+    /// Only the dependencies on a cycle are reported: not one that leads to it
+    /// or away from it, nor a second way to the same file.
+    #[test]
+    fn only_the_dependencies_on_a_cycle_are_circular() {
+        let circular = |edges: &[(&str, &str)]| {
+            let dependencies: Vec<FileDependency> = edges
+                .iter()
+                .map(|(from, to)| FileDependency {
+                    source_file: (*from).to_string(),
+                    target_file: (*to).to_string(),
+                    dependency_type: "import".to_string(),
+                    strength: 0.5,
+                    entities: Vec::new(),
+                    metadata: HashMap::new(),
+                })
+                .collect();
+            CrossFileAnalyzer::new()
+                .detect_circular_dependencies(&dependencies)
+                .iter()
+                .map(|(from, to)| format!("{from}{to}"))
+                .collect::<Vec<_>>()
+        };
+        // No cycle: two ways from a to d.
+        assert!(circular(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]).is_empty());
+        // a leads to the cycle b-c-d, which leads to e.
+        assert_eq!(
+            circular(&[("a", "b"), ("b", "c"), ("c", "d"), ("d", "b"), ("d", "e")]),
+            ["bc", "cd", "db"]
+        );
+        // Two cycles through one file, one inside the other's path.
+        assert_eq!(
+            circular(&[("a", "b"), ("b", "a"), ("b", "c"), ("c", "d"), ("d", "a")]),
+            ["ab", "ba", "bc", "cd", "da"]
+        );
+        // By name, a Python or JavaScript file proves nothing; a Rust one,
+        // whose imports name no file, does.
+        let named = |source: &str, target: &str| FileDependency {
+            source_file: source.to_string(),
+            target_file: target.to_string(),
+            dependency_type: "entity_reference".to_string(),
+            strength: 0.3,
+            entities: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        let cycle = |a: &str, b: &str| {
+            CrossFileAnalyzer::new()
+                .detect_circular_dependencies(&[named(a, b), named(b, a)])
+                .len()
+        };
+        assert_eq!(cycle("/app/a.py", "/app/b.py"), 0);
+        assert_eq!(cycle("/app/a.ts", "/app/b.js"), 0);
+        assert_eq!(cycle("/app/a.rs", "/app/b.rs"), 2);
+        // Two apart.
+        assert_eq!(
+            circular(&[("a", "b"), ("b", "a"), ("x", "y"), ("y", "x"), ("b", "x")]),
+            ["ab", "ba", "xy", "yx"]
+        );
+    }
+
+    /// Coupling is to files: one both imported and referred to counts once.
+    #[test]
+    fn coupling_counts_files() {
+        let dependency = |target: usize, kind: &str| FileDependency {
+            source_file: "/app/main.py".to_string(),
+            target_file: format!("/app/m{target}.py"),
+            dependency_type: kind.to_string(),
+            strength: 0.5,
+            entities: Vec::new(),
+            metadata: HashMap::new(),
+        };
+        let coupled = |files: usize| {
+            let mut report = CrossFileReport::new();
+            for target in 0..files {
+                report.add_dependency(dependency(target, "import"));
+                report.add_dependency(dependency(target, "entity_reference"));
+            }
+            let messages: Vec<String> = report
+                .to_findings()
+                .into_iter()
+                .map(|finding| finding.message)
+                .collect();
+            messages
+        };
+        assert!(coupled(10).is_empty());
+        assert_eq!(
+            coupled(11),
+            ["High coupling: /app/main.py has 11 dependencies"]
+        );
     }
 }

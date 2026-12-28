@@ -19,6 +19,7 @@ pub mod complexity;
 pub mod cross_file;
 pub mod cross_reference;
 pub mod dead_code;
+pub(crate) mod import_target;
 pub mod refactoring;
 pub mod test_code;
 
