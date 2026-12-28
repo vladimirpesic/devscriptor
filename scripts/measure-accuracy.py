@@ -135,11 +135,15 @@ def is_function(symbol):
     return re.search(r"\([^()]*\)\.$", symbol) is not None
 
 
+def is_cpp(path):
+    return re.search(r"\.(c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh)$", path) is not None
+
+
 def is_declared(path, before):
     """Whether what `before` leads to on a line of `path` is a function's name
     in its declaration, which scip-clang gives as a reference to it: `int` in
     `int total(int id);`."""
-    if not re.search(r"\.(c|cc|cpp|cxx|h|hh|hpp|hxx|cu|cuh)$", path):
+    if not is_cpp(path):
         return False
     word = re.search(r"(\w+|[>*&])\s*[*&]*\s*$", before)
     return bool(word) and before[-1:] in " *&" and word[1] not in (
@@ -165,12 +169,20 @@ class Project:
             for line, _, _, symbol, roles in occurrences:
                 if roles & DEFINES:
                     self.defined[symbol].add((path, line + 1))
+        meant = self.brought_in(documents)
         for path, occurrences in documents.items():
             lines = self.lines(path)
             for line, start, end, symbol, roles in occurrences:
                 if roles & DEFINES or end is None or line >= len(lines):
                     continue
                 name = lines[line][start:end]
+                symbol = meant.get(symbol, symbol)
+                # A template of which only specialisations have a body is
+                # defined where it is declared: `struct Function;`.
+                if is_cpp(path) and re.search(
+                    rf"\b(class|struct|union)\s+{re.escape(name)}\s*;", lines[line]
+                ):
+                    self.defined[symbol].add((path, line + 1))
                 self.named[path, line + 1].append((name, symbol))
                 # The parenthesis, after type arguments if any.
                 called = re.match(r"\s*(::)?(<[^()]*>)?\s*\(", lines[line][end:])
@@ -178,6 +190,27 @@ class Project:
                     continue
                 if called and is_function(symbol) and symbol in self.defined:
                     self.calls[path, line + 1, name].add(symbol)
+
+    def brought_in(self, documents):
+        """What each name that a C++ `using shop::Cart;` brings in stands for:
+        scip-clang has such a line define a symbol of its own, which the code
+        below it refers to."""
+        meant = {}
+        for path, occurrences in documents.items():
+            if not is_cpp(path):
+                continue
+            lines = self.lines(path)
+            of_line = collections.defaultdict(lambda: (set(), set()))
+            for line, start, end, symbol, roles in occurrences:
+                if end is None or line >= len(lines):
+                    continue
+                brings = re.match(r"\s*using\s+(?:typename\s+)?[\w:]*::(\w+)\s*;", lines[line])
+                if brings and brings[1] == lines[line][start:end]:
+                    of_line[line][not roles & DEFINES].add(symbol)
+            for new, old in of_line.values():
+                if len(old) == 1:
+                    meant.update(dict.fromkeys(new - old, *old))
+        return meant
 
     def lines(self, path):
         if path not in self.sources:

@@ -210,7 +210,7 @@ fn try_extract_entity(
     // `struct Point origin;`, `void move(struct Point *p)` and the forward
     // declaration `struct Point;` name a C-family type without defining it,
     // and are no entity: each would be one more `Point` beside the definition.
-    if names_a_type_without_defining_it(node) {
+    if names_a_type_without_defining_it(node) && !declares_a_specialized_template(node, content) {
         return Ok(None);
     }
 
@@ -446,6 +446,53 @@ fn names_a_type_without_defining_it(node: Node) -> bool {
         node.kind(),
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
     ) && node.child_by_field_name("body").is_none()
+}
+
+/// Whether this node declares a C++ template that only its specializations
+/// define, beside it (`template <class F> struct Call;` with
+/// `template <class R> struct Call<R()> { … };`): what `Call<F>` names, as a
+/// definition of the template does elsewhere. Of several such declarations it
+/// is the first.
+fn declares_a_specialized_template(node: Node, content: &str) -> bool {
+    let of = |node: Node| {
+        let (name, is_specialized) = match node.child_by_field_name("name")? {
+            name if name.kind() == "template_type" => (name.child_by_field_name("name")?, true),
+            name => (name, false),
+        };
+        let has_body = node.child_by_field_name("body").is_some();
+        Some((node_text(name, content), is_specialized, has_body))
+    };
+    let Some(template) = node
+        .parent()
+        .filter(|parent| parent.kind() == "template_declaration")
+    else {
+        return false;
+    };
+    let (Some((name, false, _)), Some(around)) = (of(node), template.parent()) else {
+        return false;
+    };
+    let mut is_specialized_here = false;
+    let mut cursor = around.walk();
+    for beside in around.named_children(&mut cursor) {
+        if beside.kind() != "template_declaration" || beside == template {
+            continue;
+        }
+        let mut cursor = beside.walk();
+        let declared = beside
+            .named_children(&mut cursor)
+            .find(|child| matches!(child.kind(), "struct_specifier" | "class_specifier"))
+            .and_then(of);
+        match declared {
+            Some((of, true, true)) if of == name => is_specialized_here = true,
+            Some((of, false, has_body))
+                if of == name && (has_body || beside.start_byte() < node.start_byte()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    is_specialized_here
 }
 
 /// Whether this node defines a union: a C-family `union` with a body, a Rust

@@ -148,7 +148,7 @@ fmt() {
       "$tools/scip-clang" --compdb-path="$work/build-fmt/compile_commands.json" \
         --index-output-path="$work/scip/fmt.scip")
   fi >&2
-  measure fmt fmt certain_precision=0.96 recall=0.94 type_precision=0.95 type_recall=0.53
+  measure fmt fmt certain_precision=0.97 recall=0.95 type_precision=0.97 type_recall=0.92
 }
 
 jekyll() {

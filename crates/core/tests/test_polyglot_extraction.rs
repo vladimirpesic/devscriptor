@@ -347,6 +347,20 @@ function f(x: Order | null): string | undefined { return undefined; }
     }
 }
 
+#[test]
+fn a_template_only_its_specializations_define_is_one() {
+    let content = "template <class F> class Call;\n\
+                   template <class F> class Unmade;\n\
+                   template <class R, class A>\n\
+                   class Call<\n    R(A),\n    int> { R *made; };\n";
+    let mut found: Vec<String> = entities(content, "cpp", "call.hpp")
+        .into_iter()
+        .map(|(name, ..)| name)
+        .collect();
+    found.sort();
+    assert_eq!(found, ["Call", "Call<R(A), int>"]);
+}
+
 /// A C-family `struct`, `union`, `enum` or `class` without a body names a type
 /// it does not define — a variable's or a parameter's type, a field pointing
 /// to its own struct, a forward declaration — and is no second entity of that

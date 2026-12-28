@@ -25,4 +25,26 @@ int generic(const Slip& slip) { // [[function generic]]
     return 0;
 }
 
+// A template that only its specializations define.
+template <typename F>
+struct Call; // [[struct Call]]
+
+template <typename F>
+struct Unmade;
+
+template <typename R>
+struct Call<R()> { // [[struct Call<R()>; uses Call]]
+    using Result = R; // [[type_alias Result]]
+};
+
+template <typename R, typename A>
+struct Call<R(A)> { // [[struct Call<R(A)>; uses Call]]
+    using Taken = A; // [[type_alias Taken]]
+};
+
+template <typename F>
+int called(Call<F> call) { // [[function called; uses Call]]
+    return 0;
+}
+
 } // namespace names

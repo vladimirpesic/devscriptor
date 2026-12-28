@@ -110,7 +110,14 @@ pub(super) fn extract_node_name(node: Node, content: &str, language: &str) -> Op
             _ => Some(name_node),
         };
         if let Some(name_node) = name_node {
-            let name = node_text(name_node, content).trim().to_string();
+            let name = node_text(name_node, content).trim();
+            // A C++ specialization's may go over several lines.
+            let name = if name_node.kind() == "template_type" {
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                name.replacen("< ", "<", 1)
+            } else {
+                name.to_string()
+            };
             if !name.is_empty() {
                 return Some(name);
             }
