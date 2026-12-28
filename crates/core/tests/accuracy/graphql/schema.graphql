@@ -1,0 +1,18 @@
+interface Node { # [[interface Node]]
+  id: ID! # [[function Node.id]]
+}
+
+type Cart implements Node { # [[class Cart; implements Node]]
+  id: ID! # [[function Cart.id]]
+  total: Int # [[function Cart.total]]
+}
+
+type Order implements Node { # [[class Order; implements Node]]
+  id: ID! # [[function Order.id]]
+  total: Int # [[function Order.total]]
+}
+
+type Query { # [[class Query]]
+  cart(id: ID!): Cart # [[function Query.cart]]
+  order(id: ID!): Order # [[function Query.order]]
+}

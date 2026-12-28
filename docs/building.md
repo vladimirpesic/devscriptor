@@ -61,8 +61,11 @@ downloader's need Homebrew's bash (`brew install bash`), as the script itself
 does, and each macOS `install-dependencies.sh` installs it.
 They include the golden corpus — each grammar's entity counts on the fixtures in
 `crates/core/tests/test_files/`, within a tolerance of the sidecars in
-`crates/core/tests/golden/` — and a labeled precision/recall fixture for call edges
-(`crates/core/tests/labeled/`). The tests of the shared per-workspace server
+`crates/core/tests/golden/` — a labeled precision/recall fixture for call edges
+(`crates/core/tests/labeled/`), and the same small program in every language, each line
+labeled with what it declares, calls, extends and reads (`crates/core/tests/accuracy/`).
+What the index gets wrong of those programs is listed in `accuracy/gaps.txt`: an error
+not listed there fails the test, and so does a listed one that is no more. The tests of the shared per-workspace server
 (`crates/cli/tests/serve.rs`, Unix only) run the binary as server and proxies,
 each with its own runtime, data and configuration directories, and stop every
 server they started.
@@ -80,6 +83,10 @@ cargo test -p devscriptor-mcp --features slow-tests --release
 ```bash
 # Regenerate the golden sidecars after an intentional extraction change
 cargo test -p devscriptor-core --test golden_corpus -- --ignored generate_golden_sidecars
+
+# List the errors of the labeled programs again after a change in what is extracted or
+# resolved; the diff of gaps.txt is the change's effect
+cargo test -p devscriptor-core --test accuracy -- --ignored list_the_errors
 
 # Install the npm, Coursier, gem and Go servers; install the pinned downloads from
 # their publishers (~650 MB); check the pinned checksums and license files against

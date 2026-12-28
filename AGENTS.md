@@ -33,6 +33,11 @@ ignored suites.
 - **Extraction changes** update the golden sidecars deliberately:
   `cargo test -p devscriptor-core --test golden_corpus -- --ignored generate_golden_sidecars`,
   then review the changed entity lists before committing them.
+  What an extraction or resolution change does in each language shows in
+  `crates/core/tests/accuracy/gaps.txt`, which
+  `cargo test -p devscriptor-core --test accuracy -- --ignored list_the_errors`
+  writes. A label in one of its programs is changed only when it is wrong about the
+  program.
 - **A test that needs the real embedding model** is gated behind the `slow-tests`
   feature; the others use `MockEmbeddingProvider`.
 

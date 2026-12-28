@@ -1,0 +1,10 @@
+fragment CartFields on Cart { # [[function CartFields]]
+  id # [[calls Cart.id]]
+  total # [[calls Cart.total]]
+}
+
+query LoadCart($id: ID!) { # [[function LoadCart]]
+  cart(id: $id) { # [[calls Query.cart]]
+    ...CartFields # [[calls CartFields]]
+  }
+}
