@@ -21,6 +21,7 @@ pub mod cross_reference;
 pub mod dead_code;
 pub(crate) mod import_target;
 pub mod refactoring;
+mod reference_target;
 pub mod test_code;
 
 pub use api::{

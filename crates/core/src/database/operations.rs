@@ -1,12 +1,12 @@
 //! Database operations for entities and relationships
 
 use crate::database::connection::ConnectionPool;
-use crate::database::{FileRecord, StoredRef};
+use crate::database::{CrossFileReference, FileRecord, ReferencedDefinition, StoredRef};
 use crate::entities::{Entity, EntityId, FileInfo, Relationship, RelationshipType, SymbolRef};
 use crate::error::Result;
 use crate::parser::ImportInfo;
 use crate::parser::symbol_table::SymbolEntry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -813,6 +813,175 @@ pub async fn get_connected_files(
     })
     .await
     .map_err(|e| crate::error::Error::task_join("read connected files", e))?
+}
+
+/// The part of a derived edge's metadata that names its references.
+#[derive(serde::Deserialize)]
+struct EdgeReferences {
+    /// The name they give the target.
+    #[serde(alias = "called_name", alias = "type_reference", alias = "used_name")]
+    #[serde(alias = "parent")]
+    name: String,
+    /// The lines they are on.
+    #[serde(default)]
+    lines: Vec<u32>,
+    /// How many definitions tied, when several did.
+    #[serde(default = "one")]
+    candidates: usize,
+}
+
+/// The candidates of an edge that names none.
+fn one() -> usize {
+    1
+}
+
+/// See [`super::Database::get_cross_file_references`].
+pub async fn get_cross_file_references(
+    pool: &ConnectionPool,
+    paths: &[String],
+) -> Result<Vec<CrossFileReference>> {
+    let pool = pool.clone();
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.get()?;
+        let kinds = DEPENDENCY_EDGES
+            .iter()
+            .map(|kind| format!("'{}'", kind.as_str()))
+            .collect::<Vec<_>>()
+            .join(",");
+        // A name where a class extends is an `inherits` reference, whichever
+        // edge it yields.
+        let reference_kind = |kind: String| match kind.as_str() {
+            "implements" => "inherits".to_string(),
+            _ => kind,
+        };
+        let mut references: Vec<CrossFileReference> = Vec::new();
+        // Many references name the same definition. Its owner is stored behind
+        // its body, so each is read once.
+        let mut definitions: HashMap<String, Arc<ReferencedDefinition>> = HashMap::new();
+        let mut definition_of = conn.prepare(
+            "SELECT name, type, json_extract(data, '$.parent_class') FROM entities WHERE id = ?1",
+        )?;
+        for chunk in paths.chunks(900) {
+            // The entities of the files: where each is, and what it is of.
+            let mut sources: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, file_path, language, json_extract(data, '$.parent_class') \
+                 FROM entities WHERE file_path IN ({})",
+                placeholders(chunk.len())
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                sources.insert(row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?));
+            }
+
+            // Each reference by its source, kind, name and lines: the edges to
+            // the candidates of an ambiguous one have all four in common.
+            let mut by_place: HashMap<(String, String, String, Vec<u32>), usize> = HashMap::new();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT r.source_id, r.relationship_type, r.metadata, t.id, t.file_path \
+                 FROM entities s \
+                 CROSS JOIN relationships r ON r.source_id = s.id \
+                 CROSS JOIN entities t ON t.id = r.target_id \
+                 WHERE s.file_path IN ({}) AND t.file_path <> s.file_path \
+                 AND r.relationship_type IN ({kinds})",
+                placeholders(chunk.len())
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                let Some(edge) = row
+                    .get::<_, Option<String>>(2)?
+                    .and_then(|metadata| serde_json::from_str::<EdgeReferences>(&metadata).ok())
+                else {
+                    continue;
+                };
+                let source: String = row.get(0)?;
+                let Some((file_path, language, owner)) = sources.get(&source) else {
+                    continue;
+                };
+                let target: String = row.get(3)?;
+                let definition = match definitions.get(&target) {
+                    Some(definition) => Arc::clone(definition),
+                    None => {
+                        let definition = definition_of.query_row([&target], |found| {
+                            Ok(Arc::new(ReferencedDefinition {
+                                file_path: row.get(4)?,
+                                name: found.get(0)?,
+                                entity_type: found.get(1)?,
+                                owner: found.get(2)?,
+                            }))
+                        })?;
+                        definitions.insert(target, Arc::clone(&definition));
+                        definition
+                    }
+                };
+                let place = (source, reference_kind(row.get(1)?), edge.name, edge.lines);
+                if let Some(&known) = by_place.get(&place) {
+                    let known = &mut references[known];
+                    known.candidates = known.candidates.max(edge.candidates);
+                    known.definitions.push(definition);
+                    continue;
+                }
+                references.push(CrossFileReference {
+                    file_path: file_path.clone(),
+                    language: language.clone(),
+                    owner: owner.clone(),
+                    name: place.2.clone(),
+                    qualifiers: Vec::new(),
+                    lines: place.3.clone(),
+                    candidates: edge.candidates,
+                    definitions: vec![definition],
+                });
+                by_place.insert(place, references.len() - 1);
+            }
+            if by_place.is_empty() {
+                continue;
+            }
+
+            // What each is qualified with, by its source, then its name.
+            let mut by_source: HashMap<String, HashMap<String, Vec<(String, usize)>>> =
+                HashMap::new();
+            for ((source, kind, name, _), reference) in by_place {
+                by_source
+                    .entry(source)
+                    .or_default()
+                    .entry(name)
+                    .or_default()
+                    .push((kind, reference));
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT source_id, target_name, kind, line, qualifier FROM symbol_refs \
+                 WHERE file_path IN ({}) ORDER BY id",
+                placeholders(chunk.len())
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                let text = |column: usize| -> Result<&str> {
+                    Ok(row
+                        .get_ref(column)?
+                        .as_str()
+                        .map_err(rusqlite::Error::from)?)
+                };
+                let (source, name) = (text(0)?, text(1)?);
+                let Some(places) = by_source.get(source).and_then(|names| names.get(name)) else {
+                    continue;
+                };
+                let kind = reference_kind(row.get(2)?);
+                let line: u32 = row.get(3)?;
+                let qualifier: Option<String> = row.get(4)?;
+                for (_, place) in places.iter().filter(|(of_kind, _)| *of_kind == kind) {
+                    let reference = &mut references[*place];
+                    if reference.lines.contains(&line) && !reference.qualifiers.contains(&qualifier)
+                    {
+                        reference.qualifiers.push(qualifier.clone());
+                    }
+                }
+            }
+        }
+        Ok(references)
+    })
+    .await
+    .map_err(|e| crate::error::Error::task_join("read cross-file references", e))?
 }
 
 /// See [`super::Database::get_file_imports`]. `alias` holds the name an

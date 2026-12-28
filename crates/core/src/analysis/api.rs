@@ -3,7 +3,7 @@
 //! This module provides a unified analysis interface with job management,
 //! result aggregation, and async analysis coordination.
 
-use crate::analysis::import_target::is_script;
+use crate::analysis::import_target::{imports_show_dependencies, is_script};
 use crate::analysis::{
     AnalysisGuardConfig, CallGraphGenerator, CloneDetector, CodeSmellDetector, ComplexityAnalyzer,
     CrossFileAnalyzer, CrossReferenceAnalyzer, DeadCodeDetector, Severity,
@@ -1065,6 +1065,17 @@ impl JobManager {
 
         let indexed = self.database.get_file_paths().await?;
         let imports = self.database.get_file_imports(&indexed).await?;
+        // Where a file's imports show what it depends on, they alone count:
+        // a reference adds nothing to them but a guess.
+        let by_reference: Vec<String> = indexed
+            .iter()
+            .filter(|file| !imports_show_dependencies(file))
+            .cloned()
+            .collect();
+        let references = self
+            .database
+            .get_cross_file_references(&by_reference)
+            .await?;
 
         let report = tokio::task::spawn_blocking(move || {
             let mut files_content: HashMap<String, String> = HashMap::new();
@@ -1075,8 +1086,8 @@ impl JobManager {
                     files_content.insert(file.to_string(), content);
                 }
             };
-            // The files with code, and those that import others or are
-            // imported by them: a package's `__init__.py`, or a module of
+            // The files with code, and those that depend on others or are
+            // depended on: a package's `__init__.py`, or a module of
             // constants, may define no function and no class.
             for function in &functions {
                 read(&function.file_path, &mut files_content);
@@ -1091,11 +1102,13 @@ impl JobManager {
                 read(file, &mut files_content);
             }
             let analyzer = CrossFileAnalyzer::new();
-            let imported = analyzer.import_dependencies(&files_content, &imports, &indexed);
-            for dependency in &imported {
+            let mut dependencies = analyzer.import_dependencies(&files_content, &imports, &indexed);
+            dependencies.extend(analyzer.reference_dependencies(&references, &imports));
+            for dependency in &dependencies {
+                read(&dependency.source_file, &mut files_content);
                 read(&dependency.target_file, &mut files_content);
             }
-            analyzer.analyze(&functions, &classes, &files_content, imported)
+            analyzer.analyze(&functions, &classes, &files_content, dependencies)
         })
         .await
         .map_err(|e| Error::Generic(format!("Cross-file task failed: {e}")))??;

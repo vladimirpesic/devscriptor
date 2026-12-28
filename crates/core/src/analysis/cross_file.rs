@@ -3,126 +3,19 @@
 //! This module provides functionality to analyze relationships between files,
 //! dependencies, imports, and cross-file usage patterns.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::api::AnalysisSummary;
-use crate::analysis::import_target::{
-    ImportTargets, imports_show_dependencies, unbound_script_imports,
-};
+use crate::analysis::import_target::{ImportTargets, unbound_script_imports};
+use crate::analysis::reference_target::definitions_shown;
 use crate::analysis::{Finding, Severity};
+use crate::database::CrossFileReference;
 use crate::entities::{Class, Function};
 use crate::error::Result;
 use crate::parser::ImportInfo;
-
-/// Build a single alternation regex from a list of names.
-///
-/// Given `names = ["foo", "bar"]` and a pattern builder `|n| format!(r"\b{}\s*\(", n)`,
-/// produces `\b(foo|bar)\s*\(` so that capture group 1 holds the matched name.
-///
-/// Returns `None` if the list is empty or the combined pattern exceeds a
-/// reasonable size limit (to avoid pathological regex compilation).
-fn build_alternation_regex(names: &[&str]) -> Option<Regex> {
-    if names.is_empty() {
-        return None;
-    }
-
-    // Safety limit: don't build a regex from more than 5000 alternations
-    // (prevents pathological compilation times on huge codebases).
-    const MAX_NAMES: usize = 5000;
-    let iter: Vec<&str> = if names.len() > MAX_NAMES {
-        names.iter().take(MAX_NAMES).copied().collect()
-    } else {
-        names.to_vec()
-    };
-
-    // Build alternation of escaped names: (name1|name2|...)
-    let name_alts: String = iter
-        .iter()
-        .map(|n| regex::escape(n))
-        .collect::<Vec<_>>()
-        .join("|");
-    let combined = format!(r"\b({})\s*\(", name_alts);
-
-    match Regex::new(&combined) {
-        Ok(re) => Some(re),
-        Err(e) => {
-            tracing::warn!(
-                "Failed to compile alternation regex ({} names): {e}",
-                names.len()
-            );
-            None
-        }
-    }
-}
-
-/// The functions and classes of a codebase, to find in its files by name. A
-/// name several of them have stands for the first.
-struct NamedEntities<'a> {
-    /// A function's name before a `(`.
-    function_calls: Option<Regex>,
-    functions: HashMap<&'a str, &'a str>,
-    /// A class's name, as a word.
-    class_names: Option<Regex>,
-    classes: HashMap<&'a str, &'a str>,
-}
-
-impl<'a> NamedEntities<'a> {
-    /// Compiles one pattern for all functions and one for all classes. Each
-    /// holds thousands of names: they are made once for a codebase, not for
-    /// each of its files.
-    fn new(functions: &'a [Function], classes: &'a [Class]) -> Self {
-        let function_names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-        let class_names: Vec<String> = classes.iter().map(|c| regex::escape(&c.name)).collect();
-        let mut named = Self {
-            function_calls: build_alternation_regex(&function_names),
-            functions: HashMap::new(),
-            class_names: (!class_names.is_empty())
-                .then(|| Regex::new(&format!(r"\b({})\b", class_names.join("|"))).ok())
-                .flatten(),
-            classes: HashMap::new(),
-        };
-        for function in functions {
-            named
-                .functions
-                .entry(&function.name)
-                .or_insert(&function.file_path);
-        }
-        for class in classes {
-            named.classes.entry(&class.name).or_insert(&class.file_path);
-        }
-        named
-    }
-
-    /// The entities `content` names, as (type, name, file): a function each
-    /// time it is called, a class once.
-    fn named_in(&self, content: &str) -> Vec<(&'static str, &'a str, &'a str)> {
-        let matches = |pattern: &Option<Regex>, files: &HashMap<&'a str, &'a str>| {
-            pattern
-                .iter()
-                .flat_map(|pattern| pattern.captures_iter(content))
-                .filter_map(|found| found.get(1))
-                .filter_map(|name| files.get_key_value(name.as_str()))
-                .map(|(name, file)| (*name, *file))
-                .collect::<Vec<_>>()
-        };
-        let mut seen = HashSet::new();
-        let functions = matches(&self.function_calls, &self.functions);
-        let classes = matches(&self.class_names, &self.classes);
-        functions
-            .into_iter()
-            .map(|(name, file)| ("function", name, file))
-            .chain(
-                classes
-                    .into_iter()
-                    .filter(|(name, _)| seen.insert(*name))
-                    .map(|(name, file)| ("class", name, file)),
-            )
-            .collect()
-    }
-}
 
 /// The times `content` names each identifier.
 fn identifier_counts(content: &str) -> HashMap<&str, usize> {
@@ -135,8 +28,7 @@ fn identifier_counts(content: &str) -> HashMap<&str, usize> {
     counts
 }
 
-/// The number of files each file depends on. A file it both imports and names
-/// entities of counts once.
+/// The number of files each file depends on.
 fn files_depended_on(dependencies: &[FileDependency]) -> BTreeMap<&str, usize> {
     let mut targets: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
     for dependency in dependencies {
@@ -462,8 +354,9 @@ impl CrossFileAnalyzer {
     /// * `functions` - List of function entities
     /// * `classes` - List of class entities
     /// * `files_content` - Dictionary mapping file paths to their content
-    /// * `imports` - The files' dependencies through their imports
-    ///   ([`Self::import_dependencies`])
+    /// * `dependencies` - The files' dependencies on each other, through their
+    ///   imports ([`Self::import_dependencies`]) and their references
+    ///   ([`Self::reference_dependencies`])
     ///
     /// # Returns
     ///
@@ -473,19 +366,10 @@ impl CrossFileAnalyzer {
         functions: &[Function],
         classes: &[Class],
         files_content: &HashMap<String, String>,
-        imports: Vec<FileDependency>,
+        dependencies: Vec<FileDependency>,
     ) -> Result<CrossFileReport> {
         let mut report = CrossFileReport::new();
-
-        for dep in imports {
-            report.add_dependency(dep);
-        }
-
-        // Analyze entity usage across files
-        let entity_deps = self.analyze_entity_usage(functions, classes, files_content);
-        for dep in entity_deps {
-            report.add_dependency(dep);
-        }
+        report.dependencies = Self::one_for_each_pair(dependencies);
 
         // Detect file clusters
         report.clusters = self.detect_file_clusters(&report.dependencies, files_content);
@@ -591,51 +475,86 @@ impl CrossFileAnalyzer {
         dependencies
     }
 
-    /// Analyze cross-file entity usage patterns
-    fn analyze_entity_usage(
+    /// The dependencies of files on the ones that define what they refer to:
+    /// one for each pair of files, from the references that say where the
+    /// definition is ([`definitions_shown`]).
+    ///
+    /// `imports` holds the imports of each file.
+    #[must_use]
+    pub fn reference_dependencies(
         &self,
-        functions: &[Function],
-        classes: &[Class],
-        files_content: &HashMap<String, String>,
+        references: &[CrossFileReference],
+        imports: &HashMap<String, Vec<ImportInfo>>,
     ) -> Vec<FileDependency> {
-        let mut dependencies: Vec<FileDependency> = Vec::new();
-
-        let entities = NamedEntities::new(functions, classes);
-
-        // Analyze each file for entity references
-        for (file_path, content) in files_content {
-            // Where this file's dependency on each other one is.
-            let mut on_file: HashMap<&str, usize> = HashMap::new();
-            for (entity_type, entity_name, source_file) in entities.named_in(content) {
-                if source_file != file_path.as_str() {
-                    if let Some(existing) = on_file.get(source_file) {
-                        let existing_dep = &mut dependencies[*existing];
-                        existing_dep
-                            .entities
-                            .push(format!("{entity_type}:{entity_name}"));
-                        existing_dep.strength = (existing_dep.strength + 0.1).min(1.0);
-                    } else {
-                        let mut metadata = HashMap::new();
-                        metadata
-                            .insert("reference_type".to_string(), serde_json::json!(entity_type));
-                        metadata.insert("entity_name".to_string(), serde_json::json!(entity_name));
-                        metadata.insert("detected_in_content".to_string(), serde_json::json!(true));
-
-                        on_file.insert(source_file, dependencies.len());
-                        dependencies.push(FileDependency {
-                            source_file: file_path.clone(),
-                            target_file: source_file.to_string(),
-                            dependency_type: "entity_reference".to_string(),
-                            strength: 0.3,
-                            entities: vec![format!("{entity_type}:{entity_name}")],
-                            metadata,
-                        });
-                    }
+        /// What a file refers to in another.
+        #[derive(Default)]
+        struct Referred {
+            entities: BTreeSet<String>,
+            uses: usize,
+            first_line: Option<u32>,
+        }
+        let mut by_pair: BTreeMap<(&str, &str), Referred> = BTreeMap::new();
+        for reference in references {
+            let imports = imports
+                .get(&reference.file_path)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // The overloads of a function are one use of their file.
+            let mut used = BTreeSet::new();
+            for definition in definitions_shown(reference, imports) {
+                let referred = by_pair
+                    .entry((&reference.file_path, &definition.file_path))
+                    .or_default();
+                referred
+                    .entities
+                    .insert(format!("{}:{}", definition.entity_type, definition.name));
+                if used.insert(&definition.file_path) {
+                    referred.uses += reference.lines.len();
+                    referred.first_line = referred
+                        .first_line
+                        .into_iter()
+                        .chain(reference.lines.iter().copied())
+                        .min();
                 }
             }
         }
+        by_pair
+            .into_iter()
+            .map(|((source, target), referred)| FileDependency {
+                source_file: source.to_string(),
+                target_file: target.to_string(),
+                dependency_type: "entity_reference".to_string(),
+                strength: Self::dependency_strength(referred.uses),
+                entities: referred.entities.into_iter().collect(),
+                metadata: HashMap::from([(
+                    "line_number".to_string(),
+                    serde_json::json!(referred.first_line),
+                )]),
+            })
+            .collect()
+    }
 
-        dependencies
+    /// `dependencies` with one for each pair of files: of several, the first,
+    /// as strong as the strongest, with the entities of all.
+    fn one_for_each_pair(dependencies: Vec<FileDependency>) -> Vec<FileDependency> {
+        let mut by_pair: BTreeMap<(String, String), FileDependency> = BTreeMap::new();
+        for dependency in dependencies {
+            let pair = (
+                dependency.source_file.clone(),
+                dependency.target_file.clone(),
+            );
+            match by_pair.entry(pair) {
+                Entry::Vacant(entry) => {
+                    entry.insert(dependency);
+                }
+                Entry::Occupied(mut entry) => {
+                    let known = entry.get_mut();
+                    known.strength = known.strength.max(dependency.strength);
+                    known.entities.extend(dependency.entities);
+                }
+            }
+        }
+        by_pair.into_values().collect()
     }
 
     /// Detect clusters of related files
@@ -737,10 +656,6 @@ impl CrossFileAnalyzer {
     /// The dependencies that lie on the cycles a depth-first search closes, in
     /// order.
     ///
-    /// A file whose imports show what it depends on is judged by them alone.
-    /// An entity reference goes by name, to the first file that defines it,
-    /// and enough of those tie unrelated files into one circle.
-    ///
     /// Files are visited in the order of their paths, so that the same
     /// dependencies give the same answer, and with a stack of its own: a chain
     /// of dependencies can be as long as the codebase has files.
@@ -749,10 +664,7 @@ impl CrossFileAnalyzer {
         dependencies: &[FileDependency],
     ) -> Vec<(String, String)> {
         let mut graph: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let sound = |dep: &&FileDependency| {
-            dep.dependency_type == "import" || !imports_show_dependencies(&dep.source_file)
-        };
-        for dep in dependencies.iter().filter(sound) {
+        for dep in dependencies {
             graph
                 .entry(&dep.source_file)
                 .or_default()
@@ -811,8 +723,8 @@ impl CrossFileAnalyzer {
             .collect()
     }
 
-    /// How strongly a file depends on one it imports, by the number of times
-    /// it names what it imports, the import included.
+    /// How strongly a file depends on another, by the number of times it names
+    /// what it takes from it, an import included.
     fn dependency_strength(uses: usize) -> f64 {
         match uses {
             0 => 0.5,
@@ -1060,15 +972,6 @@ impl CrossFileAnalyzer {
         if report.circular_dependencies.is_empty() {
             recommendations
                 .push("✅ No circular dependencies detected. Good architecture!".to_string());
-        }
-
-        if !report.dependencies.is_empty() {
-            let avg_strength: f64 = report.dependencies.iter().map(|d| d.strength).sum::<f64>()
-                / report.dependencies.len() as f64;
-            if avg_strength < 0.4 {
-                recommendations
-                    .push("📉 Dependencies are generally weak. Good for modularity.".to_string());
-            }
         }
 
         recommendations
@@ -1320,24 +1223,6 @@ mod tests {
             circular(&[("a", "b"), ("b", "a"), ("b", "c"), ("c", "d"), ("d", "a")]),
             ["ab", "ba", "bc", "cd", "da"]
         );
-        // By name, a Python or JavaScript file proves nothing; a Rust one,
-        // whose imports name no file, does.
-        let named = |source: &str, target: &str| FileDependency {
-            source_file: source.to_string(),
-            target_file: target.to_string(),
-            dependency_type: "entity_reference".to_string(),
-            strength: 0.3,
-            entities: Vec::new(),
-            metadata: HashMap::new(),
-        };
-        let cycle = |a: &str, b: &str| {
-            CrossFileAnalyzer::new()
-                .detect_circular_dependencies(&[named(a, b), named(b, a)])
-                .len()
-        };
-        assert_eq!(cycle("/app/a.py", "/app/b.py"), 0);
-        assert_eq!(cycle("/app/a.ts", "/app/b.js"), 0);
-        assert_eq!(cycle("/app/a.rs", "/app/b.rs"), 2);
         // Two apart.
         assert_eq!(
             circular(&[("a", "b"), ("b", "a"), ("x", "y"), ("y", "x"), ("b", "x")]),
@@ -1345,34 +1230,45 @@ mod tests {
         );
     }
 
-    /// Coupling is to files: one both imported and referred to counts once.
+    /// A file that another both imports and refers to is one dependency, as
+    /// strong as the stronger of the two; coupling counts files.
     #[test]
-    fn coupling_counts_files() {
-        let dependency = |target: usize, kind: &str| FileDependency {
-            source_file: "/app/main.py".to_string(),
-            target_file: format!("/app/m{target}.py"),
+    fn a_file_imported_and_referred_to_is_one_dependency() {
+        let dependency = |target: usize, kind: &str, strength: f64| FileDependency {
+            source_file: "/app/main.c".to_string(),
+            target_file: format!("/app/m{target}.h"),
             dependency_type: kind.to_string(),
-            strength: 0.5,
-            entities: Vec::new(),
+            strength,
+            entities: vec![kind.to_string()],
             metadata: HashMap::new(),
         };
-        let coupled = |files: usize| {
-            let mut report = CrossFileReport::new();
-            for target in 0..files {
-                report.add_dependency(dependency(target, "import"));
-                report.add_dependency(dependency(target, "entity_reference"));
-            }
-            let messages: Vec<String> = report
-                .to_findings()
-                .into_iter()
-                .map(|finding| finding.message)
+        let analyze = |files: usize| {
+            let dependencies = (0..files)
+                .flat_map(|target| {
+                    [
+                        dependency(target, "import", 0.5),
+                        dependency(target, "entity_reference", 0.8),
+                    ]
+                })
                 .collect();
-            messages
+            CrossFileAnalyzer::new()
+                .analyze(&[], &[], &HashMap::new(), dependencies)
+                .unwrap()
         };
-        assert!(coupled(10).is_empty());
-        assert_eq!(
-            coupled(11),
-            ["High coupling: /app/main.py has 11 dependencies"]
-        );
+        let report = analyze(1);
+        let [only] = report.dependencies.as_slice() else {
+            panic!("{:?}", report.dependencies);
+        };
+        assert_eq!(only.dependency_type, "import");
+        assert!((only.strength - 0.8).abs() < f64::EPSILON);
+        assert_eq!(only.entities, ["import", "entity_reference"]);
+
+        assert!(analyze(10).to_findings().is_empty());
+        let messages: Vec<String> = analyze(11)
+            .to_findings()
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect();
+        assert_eq!(messages, ["High coupling: /app/main.c has 11 dependencies"]);
     }
 }

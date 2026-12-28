@@ -648,46 +648,19 @@ impl SymbolTable {
     }
 
     /// The definitions of `name` in the module `module` names, imported by
-    /// `current_file`: for a path next to it (`./b.js`, `../api/orders`), the
-    /// file the path names, with or without its extension, or its
-    /// directory's `index`; for Python's `.` and `..`, the files of its
-    /// package or of the package's parent; for any other, a file or directory
-    /// named after the module's last segment ([`module_stem`]). A path's last
-    /// dotted segment is its extension, `js`, which every JavaScript file
-    /// holds; and a file's path merely holding the segment made `re` and `os`
-    /// modules of most files.
+    /// `current_file` ([`ModuleFiles`]).
     fn in_module(&self, name: &str, module: &str, current_file: &Path) -> Vec<usize> {
         let Some(indices) = self.by_name.get(name) else {
             return Vec::new();
         };
-        let named_file = module_file(module, current_file);
-        let package = (!module.is_empty() && module.chars().all(|c| c == '.'))
-            .then(|| {
-                // `.` is the importing file's package, each further dot a parent.
-                (1..module.len()).try_fold(current_file.parent()?, |dir, _| dir.parent())
-            })
-            .flatten();
-        let stem = module_stem(module);
+        let files = ModuleFiles::of(module, current_file);
         indices
             .iter()
             .copied()
             .filter(|&idx| {
-                self.entries.get(idx).is_some_and(|entry| {
-                    if let Some(file) = &named_file {
-                        return is_the_module_file(&entry.file_path, file);
-                    }
-                    if let Some(dir) = package {
-                        return entry.file_path.parent() == Some(dir);
-                    }
-                    !stem.is_empty()
-                        && (names_module(&entry.file_path, stem)
-                            || entry
-                                .file_path
-                                .parent()
-                                .and_then(Path::file_name)
-                                .and_then(|dir| dir.to_str())
-                                .is_some_and(|dir| same_type_name(dir, stem)))
-                })
+                self.entries
+                    .get(idx)
+                    .is_some_and(|entry| files.hold(&entry.file_path))
             })
             .collect()
     }
@@ -1255,6 +1228,59 @@ fn module_file(module: &str, importing_file: &Path) -> Option<std::path::PathBuf
         }
     }
     Some(file)
+}
+
+/// The files that may be the module an import names: for a path next to the
+/// importing file (`./b.js`, `../api/orders`), the file the path names, with or
+/// without its extension, or its directory's `index`; for Python's `.` and
+/// `..`, the files of its package or of the package's parent; for any other, a
+/// file or directory named after the module's last segment ([`module_stem`]). A
+/// path's last dotted segment is its extension, `js`, which every JavaScript
+/// file holds; and a file's path merely holding the segment made `re` and `os`
+/// modules of most files.
+pub(crate) enum ModuleFiles<'a> {
+    /// The file at this path ([`is_the_module_file`]).
+    File(PathBuf),
+    /// The files of this directory.
+    Package(PathBuf),
+    /// A file, or the files of a directory, of this name.
+    Named(&'a str),
+}
+
+impl<'a> ModuleFiles<'a> {
+    /// Those of `module`, as `importing_file` names it.
+    pub(crate) fn of(module: &'a str, importing_file: &Path) -> Self {
+        if let Some(file) = module_file(module, importing_file) {
+            return Self::File(file);
+        }
+        let package = (!module.is_empty() && module.chars().all(|c| c == '.'))
+            .then(|| {
+                // `.` is the importing file's package, each further dot a parent.
+                (1..module.len()).try_fold(importing_file.parent()?, |dir, _| dir.parent())
+            })
+            .flatten();
+        match package {
+            Some(directory) => Self::Package(directory.to_path_buf()),
+            None => Self::Named(module_stem(module)),
+        }
+    }
+
+    /// Whether `file` is one of them.
+    pub(crate) fn hold(&self, file: &Path) -> bool {
+        match self {
+            Self::File(module) => is_the_module_file(file, module),
+            Self::Package(directory) => file.parent() == Some(directory),
+            Self::Named("") => false,
+            Self::Named(name) => {
+                names_module(file, name)
+                    || file
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|dir| dir.to_str())
+                        .is_some_and(|dir| same_type_name(dir, name))
+            }
+        }
+    }
 }
 
 /// The last segment of a module's name, which names its file or directory:

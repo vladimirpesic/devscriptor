@@ -69,6 +69,45 @@ pub struct StoredRef {
     pub language: String,
 }
 
+/// A name an entity refers to, resolved to definitions in other files
+/// ([`Database::get_cross_file_references`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrossFileReference {
+    /// The file it is made in, as stored.
+    pub file_path: String,
+    /// The language of that file.
+    pub language: String,
+    /// The type the entity making it is a member of, which `self` and `this`
+    /// name.
+    pub owner: Option<String>,
+    /// The name, as the file writes it.
+    pub name: String,
+    /// What the name is qualified with at each place, as
+    /// [`SymbolRef::qualifier`] holds it.
+    pub qualifiers: Vec<Option<String>>,
+    /// The lines it is made on.
+    pub lines: Vec<u32>,
+    /// How many definitions the name resolved to equally well: 1 when it is
+    /// certain which it means. More than `definitions` holds when they exceed
+    /// the ones a reference is linked to.
+    pub candidates: usize,
+    /// The definitions it is linked to.
+    pub definitions: Vec<Arc<ReferencedDefinition>>,
+}
+
+/// A definition a [`CrossFileReference`] is linked to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReferencedDefinition {
+    /// The file it is in, as stored.
+    pub file_path: String,
+    /// Its name.
+    pub name: String,
+    /// Its kind (`function`, `class`, …).
+    pub entity_type: String,
+    /// The type it is a member of.
+    pub owner: Option<String>,
+}
+
 /// An entity's identity without its data: what a relationship's endpoint is
 /// named by ([`Database::get_entity_names_by_ids`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +588,18 @@ impl Database {
         limit: usize,
     ) -> Result<ConnectedFiles> {
         operations::get_connected_files(&self.pool, file_path, limit).await
+    }
+
+    /// The references the entities of `paths` make to definitions in other
+    /// files, as the scan resolved them: calls, supertypes, types and values.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn get_cross_file_references(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<CrossFileReference>> {
+        operations::get_cross_file_references(&self.pool, paths).await
     }
 
     /// The imports of each of `paths` that has any, as the parser extracted

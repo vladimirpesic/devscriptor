@@ -12,6 +12,7 @@ decision here is a change of design, not a fix.
   - [One shared model, concurrent runs](#one-shared-model-concurrent-runs)
 - [The index](#the-index)
   - [Edges are derived from stored references](#edges-are-derived-from-stored-references)
+  - [A file's dependencies need more than a name](#a-files-dependencies-need-more-than-a-name)
   - [The index keeps itself current](#the-index-keeps-itself-current)
   - [The scan manifest is written on every scan](#the-scan-manifest-is-written-on-every-scan)
   - [An index of another schema version is rebuilt](#an-index-of-another-schema-version-is-rebuilt)
@@ -158,6 +159,27 @@ resolution order, not just their names, because a second definition, or a functi
 becoming a class, changes how unchanged callers resolve while the name stays. The
 definitions a chunk resolves against are read per chunk rather than held for the
 whole project, so memory stays bounded ([Performance](performance.md#phase-3-edges-from-references)).
+
+### A file's dependencies need more than a name
+
+The cross-file analysis (cycles, coupling, clusters and their scores) works on one
+list of dependencies, each of which the depending file shows. For Python,
+JavaScript and TypeScript they are its imports alone
+(`analysis::import_target`). For the other languages, whose imports mostly name
+packages and module paths, they are also the edges the scan derived, but only those
+whose reference says where its target is: a path, an import, a value named after
+its type, or a bare name as far as the language lets one reach without an import
+(`analysis::reference_target`).
+
+**Why:** the graph links a name nothing else explains to the only definition of it
+in the project. For a function that is useful, as a possible caller is worth
+seeing. For a file it is not: a `collect()` at the end of a chain ties it to
+whichever file defines a `collect`, and a few dozen of those make any file look
+coupled to half the project. In Rust code about one in five names resolved that way
+is right, and nineteen in twenty of those a path or an import explains. The price is
+that some real dependencies are missed, so the analysis reports too few files
+rather than files with nothing wrong. An import shows all of a Python or JavaScript
+file's dependencies, so an edge would add only guesses there.
 
 ### The index keeps itself current
 

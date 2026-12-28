@@ -94,7 +94,9 @@ crates/core/src/
 │   ├── change_impact.rs        # What a git change touches, its dependents and tests
 │   ├── code_smells.rs
 │   ├── cross_reference.rs
-│   ├── cross_file.rs
+│   ├── cross_file.rs           # Which files depend on which: cycles, coupling, clusters
+│   ├── import_target.rs        # The file an import names
+│   ├── reference_target.rs     # The files a file's resolved references show it to depend on
 │   ├── architectural_patterns.rs
 │   ├── refactoring.rs
 │   └── test_code.rs            # Whether code is a test, by its file, name or decorator
