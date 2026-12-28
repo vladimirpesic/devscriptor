@@ -615,6 +615,9 @@ pub(super) fn member_owner_name(
 /// `module.exports = { send() {} }`), which is named through the module, and for an
 /// object that has no name.
 pub(crate) fn js_object_name(node: Node, content: &str) -> Option<String> {
+    if node.kind() != "method_definition" && !is_js_function_expression(node.kind()) {
+        return None;
+    }
     let text = |part: Node| node_text(part, content).to_string();
     // What the expression `left` names, as the one that members are put in.
     let object = |left: Node| -> Option<String> {

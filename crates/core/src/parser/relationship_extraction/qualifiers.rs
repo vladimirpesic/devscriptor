@@ -77,9 +77,8 @@ const LITERAL: &str = "\"\"";
 /// `template_method`), when it is a member of something: `total` in
 /// `cart.total`, `create` in the nested `shop::Cart::create`.
 fn name_part(node: Node) -> Option<Node> {
-    let &(_, fields) = MEMBER_ACCESSES
-        .iter()
-        .find(|(kind, _)| *kind == node.kind())?;
+    let kind = node.kind();
+    let &(_, fields) = MEMBER_ACCESSES.iter().find(|(member, _)| *member == kind)?;
     let mut part = fields
         .iter()
         .find_map(|field| node.child_by_field_name(field))

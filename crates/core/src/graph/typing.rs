@@ -99,6 +99,8 @@ impl Fact {
 #[derive(Debug, Default)]
 pub(super) struct Facts {
     by_name: HashMap<String, Vec<Fact>>,
+    /// Which of the facts of [`DEFAULT`] are of a module at each path.
+    defaults: HashMap<PathBuf, Vec<usize>>,
     files: Vec<(PathBuf, String)>,
     file_ids: HashMap<String, FileId>,
     /// The names read, whether or not anything is said of them.
@@ -127,15 +129,20 @@ impl Facts {
         self.held += facts.len();
         for stored in facts {
             let file = self.file(&stored.file_path, &stored.language);
-            self.by_name
-                .entry(stored.fact.name)
-                .or_default()
-                .push(Fact {
-                    owner: stored.fact.owner,
-                    kind: stored.fact.kind,
-                    gives: stored.fact.gives,
-                    file,
-                });
+            let is_default = stored.fact.name == DEFAULT;
+            let of_name = self.by_name.entry(stored.fact.name).or_default();
+            of_name.push(Fact {
+                owner: stored.fact.owner,
+                kind: stored.fact.kind,
+                gives: stored.fact.gives,
+                file,
+            });
+            if is_default {
+                let at = of_name.len() - 1;
+                for module in modules_of(Path::new(&stored.file_path)) {
+                    self.defaults.entry(module).or_default().push(at);
+                }
+            }
         }
     }
 
@@ -1581,10 +1588,18 @@ impl<'a> Types<'a> {
         let ModuleFiles::File(is) = ModuleFiles::of(module, self.facts.path(file)) else {
             return None;
         };
-        self.nearest(DEFAULT, file, Some(module), |fact| {
+        let all = self.said(DEFAULT);
+        // `./cart.js` is `cart.ts` too, and `./cart.min` is `cart.min.js`.
+        let bare = is.extension().map(|_| is.with_extension(""));
+        let its = [Some(&is), bare.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|module| self.facts.defaults.get(module))
+            .flatten()
+            .filter_map(|&at| all.get(at));
+        self.nearest_of(its, file, Some(module), |fact| {
             let of = self.facts.path(fact.file);
-            let is_its = is_the_module_file(of, &is)
-                || (of.parent() == Some(&is) && of.file_stem() == is.file_name());
+            let is_its = is_the_module_file(of, &is) || is_called_like_its_folder(of, &is);
             is_its && fits(fact)
         })
     }
@@ -1695,11 +1710,20 @@ impl<'a> Types<'a> {
         module: Option<&str>,
         fits: impl Fn(&Fact) -> bool,
     ) -> Option<&'a Fact> {
+        self.nearest_of(self.said(name).iter(), file, module, fits)
+    }
+
+    /// [`Self::nearest`], of `said`, what is said of the name.
+    fn nearest_of(
+        &self,
+        said: impl Iterator<Item = &'a Fact>,
+        file: FileId,
+        module: Option<&str>,
+        fits: impl Fn(&Fact) -> bool,
+    ) -> Option<&'a Fact> {
         let (path, language) = &self.facts.files[file];
         let family = language_family(language);
-        let candidates: Vec<&Fact> = self
-            .said(name)
-            .iter()
+        let candidates: Vec<&Fact> = said
             .filter(|fact| fits(fact) && language_family(self.language(fact.file)) == family)
             .collect();
         if candidates.is_empty() {
@@ -2663,6 +2687,24 @@ fn same_package(a: &Path, b: &Path) -> bool {
         return false;
     };
     a == b || package_of(a).is_some_and(|package| Some(package) == package_of(b))
+}
+
+/// Whether the file `of` is called like the folder `module` it is in:
+/// `Button/Button.js`.
+fn is_called_like_its_folder(of: &Path, module: &Path) -> bool {
+    of.parent() == Some(module) && of.file_stem() == module.file_name()
+}
+
+/// The paths a JavaScript module is imported by when the file `file` is it:
+/// without its extension, and its folder's when it is what that stands for.
+fn modules_of(file: &Path) -> Vec<PathBuf> {
+    let mut modules = vec![file.with_extension("")];
+    if let Some(folder) = file.parent()
+        && (is_the_module_file(file, folder) || is_called_like_its_folder(file, folder))
+    {
+        modules.push(folder.to_path_buf());
+    }
+    modules
 }
 
 /// Whether the package of the file `a` is in that of the file `b`, or is it:
