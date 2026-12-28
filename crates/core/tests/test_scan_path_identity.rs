@@ -20,6 +20,10 @@ use devscriptor_core::{
 use std::{path::Path, sync::Arc};
 use tempfile::TempDir;
 
+/// Held by a test while the process is in its directory: tests run at once,
+/// and another would take that directory, soon deleted, for the one to return to.
+static WORKING_DIRECTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn make_pipeline(db_path: &Path, incremental: bool) -> CodebasePipeline {
     let config = PipelineConfig {
         database: DatabaseConfig {
@@ -93,12 +97,14 @@ async fn rescanning_by_a_different_root_spelling_does_not_duplicate() {
     let db = dir.path().join("index.db");
 
     // As the CLI does: relative root, with the project as the working directory.
+    let in_directory = WORKING_DIRECTORY.lock().await;
     let previous = std::env::current_dir().expect("cwd");
     std::env::set_current_dir(dir.path()).expect("chdir");
     let relative_scan = make_pipeline(&db, false)
         .analyze_directory(Path::new("."))
         .await;
     std::env::set_current_dir(&previous).expect("restore cwd");
+    drop(in_directory);
     relative_scan.expect("relative scan");
 
     let after_first = total_entities(&db);
@@ -136,12 +142,14 @@ async fn the_order_of_the_two_spellings_does_not_matter() {
         .expect("absolute scan");
     let after_first = total_entities(&db);
 
+    let in_directory = WORKING_DIRECTORY.lock().await;
     let previous = std::env::current_dir().expect("cwd");
     std::env::set_current_dir(dir.path()).expect("chdir");
     let relative_scan = make_pipeline(&db, false)
         .analyze_directory(Path::new("."))
         .await;
     std::env::set_current_dir(&previous).expect("restore cwd");
+    drop(in_directory);
     relative_scan.expect("relative scan");
 
     assert_eq!(total_entities(&db), after_first, "still one copy");
