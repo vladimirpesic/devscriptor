@@ -17,17 +17,14 @@ pub(super) fn extract_function(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     let parent_class = member_owner_name(node, content, language, config);
     let parent_function = enclosing_function_name(node, content, language, config);
     let implements = implemented_supertype(node, content, language);
 
-    // Try to extract parameters
-    let parameters = extract_parameters(node, content, language);
-
-    // Try to extract return type
-    let return_type = extract_return_type(node, content, language);
+    let parameters = signatures::parameters(node, content, language);
+    let return_type = signatures::return_type(node, content, language);
 
     // Extract modifiers and access modifiers
     let (modifiers_vec, access_mods_vec) = extract_modifiers(node, content, language);
@@ -58,101 +55,6 @@ pub(super) fn extract_function(
     };
 
     Ok(Some(Entity::Function(function)))
-}
-
-/// Extract parameters from a function node
-pub(super) fn extract_parameters(node: Node, content: &str, language: &str) -> Option<String> {
-    // Try "parameters" field
-    if let Some(params) = node.child_by_field_name("parameters") {
-        return Some(node_text(params, content).to_string());
-    }
-
-    // Try "arguments" field
-    if let Some(args) = node.child_by_field_name("arguments") {
-        return Some(node_text(args, content).to_string());
-    }
-
-    // Try "formal_parameters" field
-    if let Some(formal) = node.child_by_field_name("formal_parameters") {
-        return Some(node_text(formal, content).to_string());
-    }
-
-    // Try "signature" field and extract from there
-    if let Some(sig) = node.child_by_field_name("signature") {
-        return extract_parameters(sig, content, language);
-    }
-
-    // Language-specific extraction
-    match language {
-        "python" => {
-            // Python parameters are in a parameters node
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "parameters" {
-                    return Some(node_text(child, content).to_string());
-                }
-            }
-        }
-        _ if c_declarators::declares_as_c(language) => {
-            return c_declarators::parameters(node, content);
-        }
-        _ => {}
-    }
-
-    None
-}
-
-/// Extract return type from a function node
-pub(super) fn extract_return_type(node: Node, content: &str, language: &str) -> Option<String> {
-    if c_declarators::declares_as_c(language)
-        && matches!(node.kind(), "function_definition" | "field_declaration")
-    {
-        return c_declarators::return_type(node, content);
-    }
-
-    // Try "return_type" field
-    if let Some(ret_type) = node.child_by_field_name("return_type") {
-        return Some(node_text(ret_type, content).to_string());
-    }
-
-    // Try "type" field
-    if let Some(type_node) = node.child_by_field_name("type") {
-        return Some(node_text(type_node, content).to_string());
-    }
-
-    // Try "result" field
-    if let Some(result) = node.child_by_field_name("result") {
-        return Some(node_text(result, content).to_string());
-    }
-
-    // Language-specific extraction
-    match language {
-        "rust" => {
-            // Rust return type comes after ->
-            let text = node_text(node, content);
-            if let Some(arrow_pos) = text.find("->") {
-                let after_arrow = &text[arrow_pos + 2..];
-                // Find the opening brace or semicolon
-                if let Some(end_pos) = after_arrow.find(['{', ';', '\n']) {
-                    let ret_type = after_arrow[..end_pos].trim();
-                    if !ret_type.is_empty() {
-                        return Some(ret_type.to_string());
-                    }
-                }
-            }
-        }
-        "go" => {
-            // Go return types are in the signature
-            if let Some(sig) = node.child_by_field_name("signature")
-                && let Some(result) = sig.child_by_field_name("result")
-            {
-                return Some(node_text(result, content).to_string());
-            }
-        }
-        _ => {}
-    }
-
-    None
 }
 
 /// Check whether `token` appears as a standalone word in `line`.

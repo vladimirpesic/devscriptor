@@ -35,7 +35,6 @@ ruby/main.rb:14: no calls Order.clear
 rust/src/main.rs:18: no calls Order.checkout, as one of several
 scala/Main.scala:12: no calls Order.checkout, as one of several
 scala/Main.scala:13: no calls Order.validate, as one of several
-scala/Main.scala:21: no calls Main.fromFile
 solidity/Main.sol:12: no calls Order.checkout, as one of several
 solidity/Main.sol:13: no calls Order.validate, as one of several
 solidity/Main.sol:15: no calls Cart.pay, as one of several

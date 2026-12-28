@@ -1,0 +1,47 @@
+3: import Foundation from Foundation
+1-368: module test_swift
+6-35: struct User
+7-7: constant User.id
+8-8: constant User.username
+9-9: constant User.email
+10-10: constant User.age
+11-11: constant User.isActive
+13-19: function User.init (id: Int, username: String, email: String, age: Int, isActive: Bool = true)
+25-34: function User.formatInfo () -> String
+38-43: enum Status
+46-48: function isAdult (_ age: Int) -> Bool
+50-52: function findUser (_ users: [User], id: Int) -> User?
+54-56: function filterActiveUsers (_ users: [User]) -> [User]
+58-60: function mapUserNames (_ users: [User]) -> [String]
+62-64: function sumAges (_ users: [User]) -> Int
+66-69: function averageAge (_ users: [User]) -> Double
+72-75: interface Shape
+73-73: function Shape.area () -> Double
+74-74: function Shape.describe () -> String
+77-87: struct Circle inherits Shape
+78-78: constant Circle.radius
+80-82: function Circle.area () -> Double
+84-86: function Circle.describe () -> String
+89-100: struct Rectangle inherits Shape
+90-90: constant Rectangle.width
+91-91: constant Rectangle.height
+93-95: function Rectangle.area () -> Double
+97-99: function Rectangle.describe () -> String
+102-114: struct Triangle inherits Shape
+103-103: constant Triangle.base
+104-104: constant Triangle.height
+105-105: constant Triangle.side3
+107-109: function Triangle.area () -> Double
+111-113: function Triangle.describe () -> String
+117-119: function factorial (_ n: Int) -> Int
+121-123: function fibonacci (_ n: Int) -> Int
+126-128: function mapList (_ list: [T], _ fn: (T) -> U) -> [U]
+130-132: function filterList (_ list: [T], _ predicate: (T) -> Bool) -> [T]
+134-136: function reduceList (_ list: [T], _ initial: T, _ fn: (T, T) -> T) -> T
+139-141: enum DivisionError inherits Error
+143-148: function safeDivide (_ numerator: Double, _ denominator: Double) -> Result<Double, DivisionError>
+151-159: extension String
+152-154: function String.capitalized () -> String
+156-158: function String.reversed () -> String
+162-365: function main ()
+336-341: function processAge (_ age: Int) -> String

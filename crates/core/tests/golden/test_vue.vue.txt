@@ -1,0 +1,42 @@
+256: import ref from vue
+256: import computed from vue
+256: import watch from vue
+256: import onMounted from vue
+256: import onUnmounted from vue
+257: import useStore from vuex
+258: import useRoute from vue-router
+258: import useRouter from vue-router
+1-378: component test_vue
+99-99: function Card ()
+100-100: function ChildComponent ()
+120-132: function data ()
+136-138: function doubled ()
+140-149: function filteredTodos ()
+151-153: function completedCount ()
+155-157: function remainingCount ()
+162-165: function increment ()
+167-169: function decrement ()
+171-173: function reset ()
+175-184: function addTodo ()
+186-188: function removeTodo (id)
+190-197: function loadUser ()
+199-201: function handleChildUpdate (value)
+203-205: function handleChildSubmit (data)
+209-211: function created ()
+213-216: function mounted ()
+218-220: function updated ()
+222-224: function beforeDestroy ()
+228-230: function count (newVal, oldVal)
+234-236: function handler (newVal)
+246-248: function inserted (el)
+261-261: constant count
+262-262: constant name
+263-263: constant items
+266-266: constant doubled
+267-267: constant isEven
+270-272: function increment ()
+274-276: function addItem (item)
+293-293: constant store
+294-294: constant route
+295-295: constant router
+298-302: function fetchData ()

@@ -119,11 +119,13 @@ fn is_import_kind(kind: &str, language: &str) -> bool {
                 | "require_once_expression"
                 | "include_expression"
                 | "include_once_expression"
-                | "use_declaration"
         ),
         "ruby" => matches!(kind, "call" | "require"),
         "swift" => matches!(kind, "import_declaration"),
         "dart" => matches!(kind, "import_or_export"),
+        "scala" => kind == "import_declaration",
+        "fsharp" => kind == "import_decl",
+        "vb_net" => kind == "imports_statement",
         _ => false,
     }
 }
@@ -174,6 +176,12 @@ fn extract_single_node(node: Node, content: &str, language: &str, out: &mut Vec<
         "dart" => {
             out.extend(parse_dart_import(node, content));
         }
+        "scala" => {
+            out.extend(parse_scala_import(node, content));
+        }
+        "fsharp" | "vb_net" => {
+            out.extend(parse_namespace_import(node, content));
+        }
         _ => {}
     }
 }
@@ -215,6 +223,97 @@ fn parse_kotlin_import(node: Node, content: &str) -> Option<ImportInfo> {
         is_wildcard: false,
         line: line_of(node),
     })
+}
+
+/// Parse a Scala `import`: `import a.b.C`, `import a.b.{C, D => E}`, and all
+/// that `import a.b._` and Scala 3's `import a.b.*` bring in. A name's module
+/// is its whole path, as Kotlin's is.
+fn parse_scala_import(node: Node, content: &str) -> Vec<ImportInfo> {
+    if node.kind() != "import_declaration" {
+        return Vec::new();
+    }
+    let text = |part: Node| part.utf8_text(content.as_bytes()).unwrap_or_default();
+    let mut cursor = node.walk();
+    let path = node
+        .children_by_field_name("path", &mut cursor)
+        .map(text)
+        .collect::<String>();
+    let all = |line| ImportInfo {
+        local_name: "*".to_string(),
+        source_module: path.clone(),
+        original_name: None,
+        is_wildcard: true,
+        line,
+    };
+    let one = |name: &str, alias: Option<&str>, line| ImportInfo {
+        local_name: alias.unwrap_or(name).to_string(),
+        source_module: format!("{path}.{name}"),
+        original_name: alias.map(|_| name.to_string()),
+        is_wildcard: false,
+        line,
+    };
+    let mut cursor = node.walk();
+    let selected = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind().starts_with("namespace_"));
+    match selected {
+        Some(names) if names.kind() == "namespace_selectors" => {
+            let mut cursor = names.walk();
+            names
+                .named_children(&mut cursor)
+                .filter_map(|name| match name.kind() {
+                    "identifier" => Some(one(text(name), None, line_of(name))),
+                    // `C => _` keeps a name out.
+                    kind if kind.ends_with("renamed_identifier") => {
+                        let original = text(name.child_by_field_name("name")?);
+                        let alias = text(name.child_by_field_name("alias")?);
+                        (alias != "_").then(|| one(original, Some(alias), line_of(name)))
+                    }
+                    "namespace_wildcard" => Some(all(line_of(name))),
+                    _ => None,
+                })
+                .collect()
+        }
+        Some(_) => vec![all(line_of(node))],
+        None if path.is_empty() => Vec::new(),
+        None => vec![ImportInfo {
+            local_name: path.rsplit('.').next().unwrap_or(&path).to_string(),
+            source_module: path.clone(),
+            original_name: None,
+            is_wildcard: false,
+            line: line_of(node),
+        }],
+    }
+}
+
+/// Parse F#'s `open Shop.Orders` and VB.NET's `Imports Shop.Orders`, which
+/// bring in what a namespace or a module declares, and VB.NET's `Imports O =
+/// Shop.Orders`, which names it. VB.NET's grammar reads the name as an error.
+fn parse_namespace_import(node: Node, content: &str) -> Vec<ImportInfo> {
+    if !matches!(node.kind(), "import_decl" | "imports_statement") {
+        return Vec::new();
+    }
+    let text = node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let named = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, named)| named);
+    named
+        .split(',')
+        .filter_map(|import| {
+            let (alias, module) = match import.split_once('=') {
+                Some((alias, module)) => (Some(alias.trim().to_string()), module.trim()),
+                None => (None, import.trim()),
+            };
+            (!module.is_empty()).then(|| ImportInfo {
+                local_name: alias.clone().unwrap_or_else(|| "*".to_string()),
+                source_module: module.to_string(),
+                original_name: None,
+                is_wildcard: alias.is_none(),
+                line: line_of(node),
+            })
+        })
+        .collect()
 }
 
 /// Parse a Solidity `import`: `import "./A.sol";`, every name the file
@@ -805,11 +904,16 @@ fn parse_csharp_import(node: Node, content: &str) -> Vec<ImportInfo> {
     if node_type == "using_statement" || node_type == "using_directive" {
         let mut cursor = node.walk();
         let mut name = String::new();
-        let mut alias = String::new();
+        // `using Orders = Shop.Orders;`
+        let named = node.child_by_field_name("name");
+        let mut alias = named
+            .and_then(|named| named.utf8_text(content.as_bytes()).ok())
+            .unwrap_or_default()
+            .to_string();
 
         for child in node.children(&mut cursor) {
             match child.kind() {
-                "identifier" | "qualified_name" => {
+                "identifier" | "qualified_name" if Some(child) != named => {
                     if name.is_empty() {
                         name = child
                             .utf8_text(content.as_bytes())
@@ -861,8 +965,8 @@ fn parse_csharp_import(node: Node, content: &str) -> Vec<ImportInfo> {
 
 /// Parse PHP imports: `use App\Http\Pagination;` and `use App\{A, B as C};`
 /// (each name of the group, under its prefix), each bound to its alias or
-/// its last name, as Kotlin's are; a trait's `use` in a class; and the file an
-/// `include` or `require` names. The grammar keeps the names of a namespace
+/// its last name, as Kotlin's are; and the file an `include` or `require`
+/// names. A trait's `use` in a class is one of its supertypes. The grammar keeps the names of a namespace
 /// `use` in `namespace_use_clause`s, not among the declaration's own children,
 /// and a `require`'s file in its child, not an `argument` field.
 fn parse_php_import(node: Node, content: &str) -> Vec<ImportInfo> {
@@ -911,23 +1015,6 @@ fn parse_php_import(node: Node, content: &str) -> Vec<ImportInfo> {
                     source_module: path,
                     is_wildcard: false,
                     line: line_of(clause),
-                });
-            }
-        }
-        "use_declaration" => {
-            let mut cursor = node.walk();
-            let trait_name = node
-                .children(&mut cursor)
-                .filter(|child| matches!(child.kind(), "name" | "qualified_name"))
-                .last()
-                .map(text);
-            if let Some(path) = trait_name {
-                results.push(ImportInfo {
-                    local_name: path.rsplit('\\').next().unwrap_or(&path).to_string(),
-                    source_module: path.clone(),
-                    original_name: Some(path),
-                    is_wildcard: false,
-                    line: line_of(node),
                 });
             }
         }

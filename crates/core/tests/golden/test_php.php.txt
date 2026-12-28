@@ -1,0 +1,69 @@
+9: import Services from App\Services
+10: import Closure from Closure
+1-386: module test_php
+7-7: namespace App\Models
+13-16: interface Shape
+14-14: function Shape.area () -> float
+15-15: function Shape.perimeter () -> float
+18-20: interface Drawable
+19-19: function Drawable.draw () -> void
+23-27: trait Loggable
+24-26: function Loggable.log (string $message) -> void
+30-44: class AbstractShape implements Shape
+33-35: function AbstractShape.__construct (string $name)
+37-39: function AbstractShape.getName () -> string
+41-43: function AbstractShape.describe () -> void
+47-69: class Circle inherits AbstractShape, Loggable implements Drawable
+52-55: function Circle.__construct (string $name, float $radius)
+57-59: function Circle.area () -> float
+61-63: function Circle.perimeter () -> float
+65-68: function Circle.draw () -> void
+72-80: enum Color
+77-79: function Color.description () -> string
+82-86: enum Priority
+89-101: enum Status
+94-100: function Status.label () -> string
+104-118: class Container
+107-109: function Container.add ($item) -> void
+111-113: function Container.get (int $index) -> mixed
+115-117: function Container.count () -> int
+121-153: class Person
+127-132: function Person.__construct (string $name, int $age, string $email)
+134-136: function Person.greet () -> void
+138-140: function Person.getEmail () -> string
+142-144: function Person.setEmail (string $email) -> void
+146-148: function Person.createDefault () -> self
+150-152: function Person.getCount () -> int
+156-162: function createAnonymous ()
+158-160: function sayHello ()
+175-177: function processValue (int|float|string $value) -> string
+180-183: function processShape (Shape&Drawable $shape) -> void
+186-191: function findUser (?int $id) -> ?Person
+194-201: function matchPattern (mixed $value) -> string
+204-210: class CustomAttribute
+206-209: function CustomAttribute.__construct ( public string $description = '', public int $priority = 0 )
+212-218: class AnnotatedPerson
+214-217: function AnnotatedPerson.greet () -> void
+221-225: function numberGenerator (int $count) -> Generator
+228-248: class Promise
+231-233: function Promise.__construct (callable $callback)
+235-239: function Promise.then (callable $callback) -> self
+241-243: function Promise.resolve ()
+245-247: function Promise.await ()
+251-254: interface Constants
+252-252: constant Constants.MAX_SIZE
+253-253: constant Constants.MIN_SIZE
+257-261: class FinalClass
+258-260: function FinalClass.doSomething () -> void
+264-272: class ReadonlyData
+268-271: function ReadonlyData.__construct (string $name, int $value)
+275-303: class MagicMethods
+278-280: function MagicMethods.__get (string $name) -> mixed
+282-284: function MagicMethods.__set (string $name, mixed $value) -> void
+286-289: function MagicMethods.__call (string $name, array $arguments) -> mixed
+291-294: function MagicMethods.__callStatic (string $name, array $arguments) -> mixed
+296-298: function MagicMethods.__toString () -> string
+300-302: function MagicMethods.__invoke () -> void
+306-306: class CustomException
+308-310: function riskyOperation () -> void
+313-384: function main () -> void

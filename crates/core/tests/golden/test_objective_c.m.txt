@@ -1,0 +1,78 @@
+3: import Foundation/Foundation.h from Foundation/Foundation.h
+6-11: interface Printable
+8-8: function Printable.printDescription -> NSString *
+10-10: function Printable.printDetails -> void
+13-17: interface DataSource
+15-15: function DataSource.numberOfItems -> NSInteger
+16-16: function DataSource.itemAtIndex :(NSInteger)index -> id
+20-25: enum Color
+27-32: enum Options
+35-35: type_alias CompletionBlock
+36-36: type_alias CalculationBlock
+37-37: type_alias StringBlock
+40-43: extension NSString(Utilities)
+46-49: extension TestObject
+52-74: class TestObject inherits NSObject implements DataSource, Printable
+77-189: class TestObject
+86-94: function TestObject.init -> instancetype
+96-103: function TestObject.initWithName :(NSString *)name -> instancetype
+107-114: function TestObject.performAction -> void
+116-118: function TestObject.calculateSum :(NSInteger)a with:(NSInteger)b -> NSInteger
+120-134: function TestObject.executeWithCompletion :(CompletionBlock)completion -> void
+136-139: function TestObject.description -> NSString *
+143-145: function TestObject.printDescription -> NSString *
+147-149: function TestObject.printDetails -> void
+153-155: function TestObject.numberOfItems -> NSInteger
+157-162: function TestObject.itemAtIndex :(NSInteger)index -> id
+166-168: function TestObject.privateMethod -> void
+172-179: function TestObject.sharedInstance -> instancetype
+181-183: function TestObject.classProperty -> NSString *
+185-187: function TestObject.objectWithName :(NSString *)name -> TestObject *
+192-208: extension NSString(Utilities)
+194-196: function NSString.isUppercase -> BOOL
+198-206: function NSString.reverseString -> NSString *
+211-219: class SpecialTestObject inherits TestObject
+221-245: class SpecialTestObject
+223-229: function SpecialTestObject.init -> instancetype
+231-233: function SpecialTestObject.addItem :(id)item -> void
+235-239: function SpecialTestObject.removeItemAtIndex :(NSInteger)index -> void
+241-243: function SpecialTestObject.allItems -> NSArray *
+248-254: class BlockTester inherits NSObject
+256-307: class BlockTester
+258-280: function BlockTester.testBlocks -> void
+282-287: function BlockTester.performCalculation :(CalculationBlock)block withA:(NSInteger)a andB:(NSInteger)b -> NSInteger
+289-305: function BlockTester.chainBlocksWithCompletion :(CompletionBlock)completion -> void
+310-316: class KVOTester inherits NSObject
+318-340: class KVOTester
+320-326: function KVOTester.init -> instancetype
+328-330: function KVOTester.observeValue :(NSString *)keyPath -> void
+332-334: function KVOTester.observeValueForKeyPath :(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context -> void
+336-338: function KVOTester.dealloc -> void
+343-348: class ExceptionTester inherits NSObject
+350-368: class ExceptionTester
+352-360: function ExceptionTester.testExceptionHandling -> void
+362-366: function ExceptionTester.riskyOperation -> void
+371-379: class MemoryTester inherits NSObject
+381-411: class MemoryTester
+383-389: function MemoryTester.init -> instancetype
+391-409: function MemoryTester.demonstrateMemoryManagement -> void
+414-419: class NotificationTester inherits NSObject
+421-445: class NotificationTester
+423-428: function NotificationTester.registerForNotifications -> void
+430-432: function NotificationTester.handleNotification :(NSNotification *)notification -> void
+434-439: function NotificationTester.postNotification -> void
+441-443: function NotificationTester.dealloc -> void
+448-454: class GCDTester inherits NSObject
+456-510: class GCDTester
+458-474: function GCDTester.testDispatchQueue -> void
+476-494: function GCDTester.testDispatchGroup -> void
+496-508: function GCDTester.testDispatchSemaphore -> void
+513-519: interface OptionalProtocol
+515-515: function OptionalProtocol.requiredMethod -> void
+517-517: function OptionalProtocol.optionalMethod -> void
+518-518: function OptionalProtocol.anotherOptionalMethod -> void
+522-524: class OptionalProtocolTester inherits NSObject implements OptionalProtocol
+526-536: class OptionalProtocolTester
+528-530: function OptionalProtocolTester.requiredMethod -> void
+532-534: function OptionalProtocolTester.optionalMethod -> void
+539-578: function main (int argc, const char * argv[]) -> int

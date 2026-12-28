@@ -59,9 +59,9 @@ The workspace's tests embed with `MockEmbeddingProvider`, which needs no model.
 The tests of the scripts run the Linux ones on Linux only; on macOS, the macOS
 downloader's need Homebrew's bash (`brew install bash`), as the script itself
 does, and each macOS `install-dependencies.sh` installs it.
-They include the golden corpus — each grammar's entity counts on the fixtures in
-`crates/core/tests/test_files/`, within a tolerance of the sidecars in
-`crates/core/tests/golden/` — a labeled precision/recall fixture for call edges
+They include the golden corpus — every import and entity of the fixtures in
+`crates/core/tests/test_files/`, one or more per grammar, with its lines, signature and
+supertypes, exactly as the listings in `crates/core/tests/golden/` say — a labeled precision/recall fixture for call edges
 (`crates/core/tests/labeled/`), and the same small program in every language, each line
 labeled with what it declares, calls, extends and reads (`crates/core/tests/accuracy/`).
 What the index gets wrong of those programs is listed in `accuracy/gaps.txt`: an error
@@ -81,8 +81,9 @@ cargo test -p devscriptor-mcp --features slow-tests --release
 **Ignored tests** need the network or change checked-in files:
 
 ```bash
-# Regenerate the golden sidecars after an intentional extraction change
-cargo test -p devscriptor-core --test golden_corpus -- --ignored generate_golden_sidecars
+# Write the golden listings again after an intentional extraction change; their diff is
+# the change's effect
+cargo test -p devscriptor-core --test golden_corpus -- --ignored write_the_listings
 
 # List the errors of the labeled programs again after a change in what is extracted or
 # resolved; the diff of gaps.txt is the change's effect

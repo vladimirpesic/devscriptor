@@ -1,0 +1,87 @@
+3: import mutable from scala.collection.mutable
+4: import Try from scala.util.Try
+4: import Success from scala.util.Success
+4: import Failure from scala.util.Failure
+7-13: class User
+16-16: interface Status
+17-17: class Pending inherits Status
+18-18: class Processing inherits Status
+19-19: class Completed inherits Status
+20-20: class Cancelled inherits Status
+23-28: class User
+24-27: function User.apply (username: String, email: String, age: Int) -> User
+31-33: interface Describable
+32-32: function Describable.describe -> String
+35-37: class Shape inherits Describable
+36-36: function Shape.describe -> String
+39-42: class Circle inherits Describable
+40-40: function Circle.area -> Double
+41-41: function Circle.describe -> String
+44-47: class Rectangle inherits Describable
+45-45: function Rectangle.area -> Double
+46-46: function Rectangle.describe -> String
+49-52: class Triangle inherits Describable
+50-50: function Triangle.area -> Double
+51-51: function Triangle.describe -> String
+55-59: class Container
+56-56: function Container.get -> A
+57-57: function Container.map (f: A => B) -> Container[B]
+58-58: function Container.flatMap (f: A => Container[B]) -> Container[B]
+62-66: class Maybe
+63-63: function Maybe.map (f: A => B) -> Maybe[B]
+64-64: function Maybe.flatMap (f: A => Maybe[B]) -> Maybe[B]
+65-65: function Maybe.getOrElse (default: A) -> A
+69-92: class Utils
+70-70: function Utils.isAdult (age: Int) -> Boolean
+72-74: function Utils.findUser (users: List[User], id: Int) -> Option[User]
+76-78: function Utils.filterActiveUsers (users: List[User]) -> List[User]
+80-82: function Utils.mapUserNames (users: List[User]) -> List[String]
+84-86: function Utils.sumAges (users: List[User]) -> Int
+88-91: function Utils.averageAge (users: List[User]) -> Double
+95-98: interface Animal
+96-96: function Animal.sound -> String
+97-97: function Animal.speak -> String
+100-104: class Dog inherits Animal
+101-101: function Dog.sound -> String
+103-103: function Dog.speak -> String
+106-108: class Cat inherits Animal
+107-107: function Cat.sound -> String
+111-131: class PatternMatching
+112-117: function PatternMatching.matchStatus (status: Status) -> String
+119-123: function PatternMatching.matchUser (user: User) -> String
+125-130: function PatternMatching.describeShape (shape: Describable) -> String
+134-152: class Recursion
+135-138: function Recursion.factorial (n: Int) -> Int
+140-143: function Recursion.fibonacci (n: Int) -> Int
+145-147: function Recursion.sumList (list: List[Int]) -> Int
+149-151: function Recursion.reverseList (list: List[Any]) -> List[Any]
+155-167: class HigherOrder
+156-158: function HigherOrder.map (list: List[A])(f: A => B) -> List[B]
+160-162: function HigherOrder.filter (list: List[A])(predicate: A => Boolean) -> List[A]
+164-166: function HigherOrder.reduce (list: List[A])(op: (A, A) => A) -> A
+170-179: class ErrorHandling
+171-173: function ErrorHandling.divide (numerator: Double, denominator: Double) -> Try[Double]
+175-178: function ErrorHandling.safeDivide (numerator: Double, denominator: Double) -> Either[String, Double]
+182-198: class Collections
+183-183: constant Collections.list
+184-184: constant Collections.set
+185-189: constant Collections.map
+191-193: function Collections.transformList (list: List[Int]) -> List[Int]
+195-197: function Collections.groupByAge (users: List[User]) -> Map[Int, List[User]]
+201-207: class LazyEvaluation
+202-206: constant LazyEvaluation.expensiveValue
+210-223: class Strings
+211-213: function Strings.greet (name: String) -> String
+215-222: function Strings.formatUserInfo (user: User) -> String
+226-337: class Main inherits App
+230-234: constant Main.users
+268-268: constant Main.circle
+269-269: constant Main.rectangle
+270-270: constant Main.triangle
+308-308: constant Main.container
+314-314: constant Main.maybe1
+315-315: constant Main.maybe2
+321-321: constant Main.dog
+322-322: constant Main.cat
+328-328: constant Main.newUser
+333-333: constant Main.grouped

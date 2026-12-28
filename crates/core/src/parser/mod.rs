@@ -45,6 +45,7 @@ pub mod relationship_extraction;
 pub mod standard_methods;
 pub mod symbol_table;
 pub mod validation;
+mod vb_source;
 
 // Re-export cross-file analysis types
 pub use cross_file::{CrossFileMode, ExternalSymbol, SymbolResolution};
@@ -511,11 +512,13 @@ impl TreeSitterParser {
         let (tree, macros_called) = match without_macros {
             None => {
                 // F#'s are read with a comment at the end of a line taken for
-                // code (`fsharp_comments`).
-                let without_comments = (language == "fsharp")
-                    .then(|| fsharp_comments::blanked(content))
-                    .flatten();
-                let tree = parse(without_comments.as_deref().unwrap_or(content))?;
+                // code, and VB.NET's with parts taken for errors.
+                let without = match language {
+                    "fsharp" => fsharp_comments::blanked(content),
+                    "vb_net" => vb_source::blanked(content),
+                    _ => None,
+                };
+                let tree = parse(without.as_deref().unwrap_or(content))?;
                 (tree, Vec::new())
             }
             Some(without) => {
@@ -536,6 +539,9 @@ impl TreeSitterParser {
             language,
             path.to_string_lossy().as_ref(),
         )?;
+        if language == "vb_net" {
+            entities.extend(vb_source::enums(content, path.to_string_lossy().as_ref()));
+        }
 
         // Discard standalone Decorator entities unless the caller
         // explicitly opted in.  The decorated function/class is still extracted

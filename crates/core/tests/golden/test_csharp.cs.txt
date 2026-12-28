@@ -1,0 +1,67 @@
+5: import System from System
+6: import System.Collections.Generic as Generic from System.Collections.Generic
+7: import System.Threading.Tasks as Tasks from System.Threading.Tasks
+8: import System.Linq as Linq from System.Linq
+11-24: namespace Geometry
+13-23: struct Point
+18-22: function Point.Point (double x, double y)
+27-32: enum Color
+35-40: enum Priority
+43-47: interface IShape
+45-45: function IShape.Area () -> double
+46-46: function IShape.Perimeter () -> double
+49-52: interface IDrawable
+51-51: function IDrawable.Draw () -> void
+55-71: class Shape inherits IShape
+59-62: function Shape.Shape (string name)
+64-64: function Shape.Area () -> double
+65-65: function Shape.Perimeter () -> double
+67-70: function Shape.Describe () -> void
+74-97: class Circle inherits IDrawable, Shape
+78-81: function Circle.Circle (string name, double radius)
+83-86: function Circle.Area () -> double
+88-91: function Circle.Perimeter () -> double
+93-96: function Circle.Draw () -> void
+100-120: class Container
+104-107: function Container.Container ()
+109-112: function Container.Add (T item) -> void
+114-117: function Container.Get (int index) -> T
+123-141: class Dictionary
+127-130: function Dictionary.Dictionary ()
+132-135: function Dictionary.Add (TKey key, TValue value) -> void
+137-140: function Dictionary.TryGetValue (TKey key, out TValue value) -> bool
+144-168: class Person
+150-155: function Person.Person (string name, int age, string email)
+158-161: function Person.Greet () -> void
+164-167: function Person.CreateDefault () -> Person
+171-184: class DataLoader
+173-177: function DataLoader.FetchDataAsync (string url) -> Task<string>
+179-183: function DataLoader.ProcessMultipleAsync (List<string> urls) -> Task
+187-211: class PatternMatcher
+189-199: function PatternMatcher.Match (object obj) -> string
+201-210: function PatternMatcher.MatchWithWhen (object obj) -> string
+214-223: class CustomAttribute inherits Attribute
+219-222: function CustomAttribute.CustomAttribute (string description)
+225-233: class AnnotatedClass
+228-232: function AnnotatedClass.AnnotatedMethod () -> void
+236-236: type_alias MathOperation
+238-247: class DelegateExample
+240-240: function DelegateExample.Add (int a, int b) -> int
+241-241: function DelegateExample.Multiply (int a, int b) -> int
+243-246: function DelegateExample.Execute (MathOperation operation, int a, int b) -> int
+250-264: class EventPublisher
+254-258: function EventPublisher.DoSomething () -> void
+260-263: function EventPublisher.OnSomethingHappened () -> void
+266-277: class EventSubscriber
+268-271: function EventSubscriber.Subscribe (EventPublisher publisher) -> void
+273-276: function EventSubscriber.HandleEvent (object sender, EventArgs e) -> void
+280-280: class PersonRecord
+283-289: class PartialClass
+285-288: function PartialClass.Method1 () -> void
+291-297: class PartialClass
+293-296: function PartialClass.Method2 () -> void
+300-308: class StringExtensions
+302-307: function StringExtensions.Reverse (this string str) -> string
+311-320: class IndexerExample
+323-385: class Program
+325-384: function Program.Main (string[] args) -> void

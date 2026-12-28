@@ -1,294 +1,187 @@
-//! Golden corpus regression gate.
+//! Golden corpus: everything the parser reads from the fixture of each
+//! language, exactly.
 //!
-//! ## Purpose
-//! Each fixture in `tests/test_files/` has a sidecar
-//! `tests/golden/<file>.expected.json` that records **minimum** entity counts.
-//! This test reads every sidecar, parses the matching fixture with the real
-//! tree-sitter parser, and asserts that counts meet or exceed the thresholds.
+//! `tests/golden/<fixture>.txt` lists what `tests/test_files/<fixture>` holds:
+//! its imports, then every entity with its lines, its signature and its
+//! supertypes. A difference either way fails, so an entity gained, lost,
+//! renamed or read with another signature is seen in review, as a changed line.
 //!
-//! ## Regenerating sidecars
-//! After intentional extraction improvements, re-run:
+//! After an intended change, write the listings again and review their diff:
 //! ```text
 //! cargo test --package devscriptor-core --test golden_corpus \
-//!     generate_golden_sidecars -- --ignored --nocapture
+//!     write_the_listings -- --ignored
 //! ```
-//! Then commit the updated JSON files.
-//!
-//! ## CI use
-//! The regular (non-ignored) tests run in < 30 s with no model required.
-//! Wire them into the per-PR CI job alongside unit tests.
 
-use devscriptor_core::{
-    entities::Entity,
-    parser::{ParserConfig, TreeSitterParser},
-};
-use serde::{Deserialize, Serialize};
+use devscriptor_core::entities::{Entity, RelationshipType};
+use devscriptor_core::parser::{ParserConfig, TreeSitterParser};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-// ── Sidecar schema ────────────────────────────────────────────────────────────
+/// The fixtures, one or more of each language.
+const FIXTURES: &[&str] = &[
+    "test_bash.sh",
+    "test_c.c",
+    "test_cpp.cpp",
+    "test_csharp.cs",
+    "test_cuda.cu",
+    "test_dart.dart",
+    "test_fsharp.fs",
+    "test_go.go",
+    "test_graphql.gql",
+    "test_html.html",
+    "test_java.java",
+    "test_javascript.js",
+    "test_kotlin.kt",
+    "test_objective_c.m",
+    "test_php.php",
+    "test_python.py",
+    "test_ruby.rb",
+    "test_rust.rs",
+    "test_scala.scala",
+    "test_solidity.sol",
+    "test_sql.sql",
+    "test_svelte.svelte",
+    "test_swift.swift",
+    "test_tsx.tsx",
+    "test_typescript.ts",
+    "test_vb.vb",
+    "test_vue.vue",
+];
 
-/// Minimum thresholds for one fixture file.
-/// Using minimums (not exact counts) means improvements never break the gate;
-/// only regressions do.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GoldenExpected {
-    pub file: String,
-    pub language: String,
-    pub min_functions: usize,
-    pub min_classes: usize,
-    pub min_enums: usize,
-    pub min_interfaces: usize,
-    pub min_type_aliases: usize,
-    pub min_total_entities: usize,
-    /// Observed counts at generation time — informational only, not asserted.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observed: Option<ObservedCounts>,
+fn tests_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ObservedCounts {
-    pub functions: usize,
-    pub classes: usize,
-    pub enums: usize,
-    pub interfaces: usize,
-    pub type_aliases: usize,
-    pub total: usize,
+fn golden_path(fixture: &str) -> PathBuf {
+    tests_dir().join("golden").join(format!("{fixture}.txt"))
 }
 
-// ── Paths ─────────────────────────────────────────────────────────────────────
-
-fn test_files_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("test_files")
+/// `text` on one line.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn golden_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("golden")
-}
-
-fn sidecar_path(fixture_name: &str) -> PathBuf {
-    golden_dir().join(format!("{fixture_name}.expected.json"))
-}
-
-// ── Parser helper ─────────────────────────────────────────────────────────────
-
-struct Counts {
-    functions: usize,
-    classes: usize,
-    enums: usize,
-    interfaces: usize,
-    type_aliases: usize,
-    total: usize,
-}
-
-async fn parse_counts(fixture: &Path) -> Counts {
+/// What `fixture` holds, a line each.
+fn listing(fixture: &str) -> String {
     let parser = TreeSitterParser::new(ParserConfig::default()).expect("parser");
-    let parsed = parser.parse_file(fixture).await.expect("parse_file");
+    let path = tests_dir().join("test_files").join(fixture);
+    let parsed = parser.parse_file_sync(&path).expect("parse");
+    let mut out = String::new();
 
-    let mut c = Counts {
-        functions: 0,
-        classes: 0,
-        enums: 0,
-        interfaces: 0,
-        type_aliases: 0,
-        total: 0,
-    };
-    for e in &parsed.entities {
-        c.total += 1;
-        match e {
-            Entity::Function(_) => c.functions += 1,
-            Entity::Class(_) => c.classes += 1,
-            Entity::Enum(_) => c.enums += 1,
-            Entity::Interface(_) => c.interfaces += 1,
-            Entity::TypeAlias(_) => c.type_aliases += 1,
-            _ => {}
-        }
+    let mut imports: Vec<_> = parsed.imports.iter().collect();
+    imports.sort_by_key(|import| import.line);
+    for import in imports {
+        let named = import
+            .original_name
+            .as_deref()
+            .filter(|original| *original != import.local_name)
+            .map(|original| format!("{original} as "))
+            .unwrap_or_default();
+        let (line, local, module) = (import.line, &import.local_name, &import.source_module);
+        writeln!(out, "{line}: import {named}{local} from {module}").expect("write");
     }
-    c
-}
 
-// ── Generator (ignored — run explicitly to refresh sidecars) ──────────────────
-
-/// Generate / refresh all sidecar JSON files.
-///
-/// `CREATE TRIGGER` and `CREATE PROCEDURE` yield no entity in `test_sql.sql`:
-/// the SQL grammar cannot parse them and emits `ERROR` nodes instead.
-///
-/// Thresholds are set to `floor(observed * 0.85)` so minor fluctuations
-/// (e.g. from grammar updates) do not immediately break CI, but meaningful
-/// regressions (>15% drop) do.
-#[ignore = "run explicitly to regenerate golden sidecars after intentional changes"]
-#[tokio::test]
-async fn generate_golden_sidecars() {
-    std::fs::create_dir_all(golden_dir()).unwrap();
-
-    // Map from fixture filename → language key used in language_config.rs
-    let fixtures: &[(&str, &str)] = &[
-        ("test_bash.sh", "bash"),
-        ("test_c.c", "c"),
-        ("test_cpp.cpp", "cpp"),
-        ("test_csharp.cs", "c_sharp"),
-        ("test_cuda.cu", "cuda"),
-        ("test_dart.dart", "dart"),
-        ("test_fsharp.fs", "fsharp"),
-        ("test_go.go", "go"),
-        ("test_graphql.gql", "graphql"),
-        ("test_html.html", "html"),
-        ("test_java.java", "java"),
-        ("test_javascript.js", "javascript"),
-        ("test_kotlin.kt", "kotlin"),
-        ("test_objective_c.m", "objc"),
-        ("test_php.php", "php"),
-        ("test_python.py", "python"),
-        ("test_ruby.rb", "ruby"),
-        ("test_rust.rs", "rust"),
-        ("test_scala.scala", "scala"),
-        ("test_solidity.sol", "solidity"),
-        ("test_sql.sql", "sql"),
-        ("test_svelte.svelte", "svelte"),
-        ("test_swift.swift", "swift"),
-        ("test_tsx.tsx", "tsx"),
-        ("test_typescript.ts", "typescript"),
-        ("test_vb.vb", "vb_net"),
-        ("test_vue.vue", "vue"),
-    ];
-
-    let mut generated = 0usize;
-    for (filename, language) in fixtures {
-        let fixture = test_files_dir().join(filename);
-        if !fixture.exists() {
-            eprintln!("SKIP {filename}: fixture not found");
-            continue;
-        }
-
-        let c = parse_counts(&fixture).await;
-
-        // Threshold = 85% of observed, minimum 0.
-        let floor = |n: usize| (n as f64 * 0.85).floor() as usize;
-
-        let expected = GoldenExpected {
-            file: filename.to_string(),
-            language: language.to_string(),
-            min_functions: floor(c.functions),
-            min_classes: floor(c.classes),
-            min_enums: floor(c.enums),
-            min_interfaces: floor(c.interfaces),
-            min_type_aliases: floor(c.type_aliases),
-            min_total_entities: floor(c.total),
-            observed: Some(ObservedCounts {
-                functions: c.functions,
-                classes: c.classes,
-                enums: c.enums,
-                interfaces: c.interfaces,
-                type_aliases: c.type_aliases,
-                total: c.total,
-            }),
+    let mut entities: Vec<&Entity> = parsed.entities.iter().collect();
+    entities.sort_by_key(|entity| {
+        let at = entity.location();
+        (
+            at.start_line,
+            at.start_column,
+            std::cmp::Reverse(at.end_line),
+        )
+    });
+    for entity in entities {
+        let at = entity.location();
+        write!(
+            out,
+            "{}-{}: {} ",
+            at.start_line,
+            at.end_line,
+            entity.entity_type()
+        )
+        .expect("write");
+        let owner = match entity {
+            Entity::Function(function) => function.parent_class.as_deref(),
+            Entity::Constant(constant) => constant.parent_class.as_deref(),
+            _ => None,
         };
-
-        let json = serde_json::to_string_pretty(&expected).unwrap();
-        std::fs::write(sidecar_path(filename), &json).unwrap();
-
-        println!(
-            "  {filename} [{language}]: total={}, fn={}, class={}, enum={}, iface={}, alias={}",
-            c.total, c.functions, c.classes, c.enums, c.interfaces, c.type_aliases
-        );
-        generated += 1;
+        if let Some(owner) = owner {
+            write!(out, "{owner}.").expect("write");
+        }
+        out.push_str(&flat(entity.name()));
+        if let Entity::Function(function) = entity {
+            if let Some(parameters) = &function.parameters {
+                write!(out, " {}", flat(parameters)).expect("write");
+            }
+            if let Some(gives) = &function.return_type {
+                write!(out, " -> {}", flat(gives)).expect("write");
+            }
+        }
+        for (kind, word) in [
+            (RelationshipType::Inherits, "inherits"),
+            (RelationshipType::Implements, "implements"),
+        ] {
+            let mut supertypes: Vec<&str> = parsed
+                .refs
+                .iter()
+                .filter(|r| r.source_id == entity.id() && r.kind == kind)
+                .map(|r| r.target_name.as_str())
+                .collect();
+            supertypes.sort_unstable();
+            supertypes.dedup();
+            if !supertypes.is_empty() {
+                write!(out, " {word} {}", supertypes.join(", ")).expect("write");
+            }
+        }
+        out.push('\n');
     }
-
-    println!(
-        "\nGenerated {generated} sidecar files in {}",
-        golden_dir().display()
-    );
+    out
 }
 
-// ── Regression gate (runs in CI without --ignored) ───────────────────────────
-
-/// Assert that every sidecar's thresholds are met by the current parser.
-/// Skipped gracefully when no sidecar exists (first run before generation).
-#[tokio::test]
-async fn golden_corpus_regression_gate() {
-    let sidecars: Vec<_> = std::fs::read_dir(golden_dir())
-        .expect("golden/ dir must exist")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .collect();
-
-    if sidecars.is_empty() {
-        println!("No sidecar files found — run generate_golden_sidecars first.");
-        return;
+#[ignore = "writes the listings; run it after an intended change of extraction"]
+#[test]
+fn write_the_listings() {
+    for fixture in FIXTURES {
+        std::fs::write(golden_path(fixture), listing(fixture)).expect("write the listing");
     }
+}
 
-    let mut failures = Vec::new();
-
-    for entry in &sidecars {
-        let sidecar_bytes = std::fs::read(entry.path()).unwrap();
-        let expected: GoldenExpected = serde_json::from_slice(&sidecar_bytes)
-            .unwrap_or_else(|e| panic!("Failed to parse sidecar {}: {e}", entry.path().display()));
-
-        let fixture = test_files_dir().join(&expected.file);
-        if !fixture.exists() {
-            println!("SKIP {}: fixture not found", expected.file);
+/// Each fixture holds exactly what its listing says.
+#[test]
+fn every_fixture_reads_as_its_listing_says() {
+    let mut changed = String::new();
+    for fixture in FIXTURES {
+        let expected = std::fs::read_to_string(golden_path(fixture))
+            .unwrap_or_default()
+            .replace('\r', "");
+        let found = listing(fixture);
+        if found == expected {
             continue;
         }
-
-        let c = parse_counts(&fixture).await;
-
-        let mut errs = Vec::new();
-        check(&mut errs, "functions", c.functions, expected.min_functions);
-        check(&mut errs, "classes", c.classes, expected.min_classes);
-        check(&mut errs, "enums", c.enums, expected.min_enums);
-        check(
-            &mut errs,
-            "interfaces",
-            c.interfaces,
-            expected.min_interfaces,
-        );
-        check(
-            &mut errs,
-            "type_aliases",
-            c.type_aliases,
-            expected.min_type_aliases,
-        );
-        check(&mut errs, "total", c.total, expected.min_total_entities);
-
-        if errs.is_empty() {
-            println!(
-                "  OK  {} [{}]: total={} fn={} class={} enum={} iface={} alias={}",
-                expected.file,
-                expected.language,
-                c.total,
-                c.functions,
-                c.classes,
-                c.enums,
-                c.interfaces,
-                c.type_aliases,
-            );
-        } else {
-            let msg = format!(
-                "{} [{}]: {}",
-                expected.file,
-                expected.language,
-                errs.join(", ")
-            );
-            println!("  FAIL {msg}");
-            failures.push(msg);
+        writeln!(changed, "{fixture}:").expect("write");
+        for line in expected.lines().filter(|l| !found.lines().any(|f| f == *l)) {
+            writeln!(changed, "  - {line}").expect("write");
+        }
+        for line in found.lines().filter(|l| !expected.lines().any(|e| e == *l)) {
+            writeln!(changed, "  + {line}").expect("write");
         }
     }
-
     assert!(
-        failures.is_empty(),
-        "\nGolden corpus regression(s) detected:\n{}",
-        failures.join("\n")
+        changed.is_empty(),
+        "what the parser reads has changed (- expected, + found):\n{changed}"
     );
-
-    println!("\nAll {} golden fixtures pass.", sidecars.len());
 }
 
-fn check(errs: &mut Vec<String>, name: &str, got: usize, min: usize) {
-    if got < min {
-        errs.push(format!("{name}: got {got} < min {min}"));
-    }
+/// Every fixture has a listing, and every listing a fixture.
+#[test]
+fn every_listing_has_a_fixture() {
+    let mut listed: Vec<String> = std::fs::read_dir(tests_dir().join("golden"))
+        .expect("the listings")
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.to_string_lossy().trim_end_matches(".txt").to_string()
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(listed, FIXTURES);
 }

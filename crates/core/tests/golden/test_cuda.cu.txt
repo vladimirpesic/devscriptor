@@ -1,0 +1,56 @@
+6: import stdio.h from stdio.h
+7: import stdlib.h from stdlib.h
+8: import math.h from math.h
+11-11: macro BLOCK_SIZE
+12-12: macro GRID_SIZE
+13-13: macro N
+16-16: macro cudaCheckError
+17-22: function gpuAssert (cudaError_t code, const char *file, int line, bool abort=true) -> void
+29-34: function simpleKernel (float *data, int n) -> void
+37-59: function sharedMemoryKernel (float *input, float *output, int n) -> void
+62-73: function matrixMultiplyKernel (float *A, float *B, float *C, int width) -> void
+76-81: function atomicKernel (int *counter, int n) -> void
+84-89: function vectorAddKernel (float *a, float *b, float *c, int n) -> void
+92-100: function textureKernel (float *output, int width, int height) -> void
+103-109: function cooperativeKernel (float *data, int n) -> void
+116-118: function deviceAdd (float a, float b) -> float
+121-123: function deviceNormalize (float x, float min, float max) -> float
+126-128: function deviceFastSqrt (float x) -> float
+131-133: function inlineMax (float a, float b) -> float
+136-140: function deviceClamp (float value, float min, float max) -> float
+147-151: function allocateDeviceMemory (size_t size) -> float*
+154-156: function copyToDevice (void *dst, const void *src, size_t size) -> void
+158-160: function copyToHost (void *dst, const void *src, size_t size) -> void
+163-167: function initializeArray (float *arr, int n, float value) -> void
+170-177: function verifyResults (float *data, int n, float expected) -> bool
+180-198: function measureKernelTime (void (*kernel)(float*, int), float *d_data, int n, dim3 gridSize, dim3 blockSize) -> float
+205-237: class CudaStream
+211-213: function CudaStream.CudaStream ()
+215-215: function CudaStream.CudaStream (cudaStream_t existing)
+217-221: function CudaStream.~CudaStream ()
+224-224: function CudaStream.CudaStream (const CudaStream&)
+225-225: function CudaStream.operator= (const CudaStream&) -> CudaStream&
+228-230: function CudaStream.CudaStream (CudaStream&& other)
+232-232: function CudaStream.get () -> cudaStream_t
+234-236: function CudaStream.synchronize () -> void
+241-282: class DeviceBuffer
+247-249: function DeviceBuffer.DeviceBuffer (size_t n)
+251-253: function DeviceBuffer.~DeviceBuffer ()
+256-256: function DeviceBuffer.DeviceBuffer (const DeviceBuffer&)
+257-257: function DeviceBuffer.operator= (const DeviceBuffer&) -> DeviceBuffer&
+260-264: function DeviceBuffer.DeviceBuffer (DeviceBuffer&& other)
+266-266: function DeviceBuffer.get () -> T*
+267-267: function DeviceBuffer.getSize () -> size_t
+269-272: function DeviceBuffer.upload (const T *hostData) -> void
+274-277: function DeviceBuffer.download (T *hostData) -> void
+279-281: function DeviceBuffer.memset (int value) -> void
+285-309: class GpuDevice
+291-293: function GpuDevice.GpuDevice (int id = 0)
+295-297: function GpuDevice.setDevice () -> void
+299-305: function GpuDevice.printInfo () -> void
+307-307: function GpuDevice.getId () -> int
+308-308: function GpuDevice.getProperties () -> const cudaDeviceProp&
+312-352: class VectorOperations
+315-335: function VectorOperations.add (const float *a, const float *b, float *c, int n) -> void
+338-351: function VectorOperations.scale (float *data, float factor, int n) -> void
+358-474: function main (int argc, char **argv) -> int

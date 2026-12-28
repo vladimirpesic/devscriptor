@@ -1,0 +1,37 @@
+8: import fmt from fmt
+9: import math from math
+13-16: interface Shape
+14-14: function Shape.Area () -> float64
+15-15: function Shape.Perimeter () -> float64
+19-22: struct Circle
+25-27: function Circle.Area () -> float64
+29-31: function Circle.Perimeter () -> float64
+34-36: function Circle.String () -> string
+39-42: interface Writer
+40-40: function Writer.Write (data []byte) -> (int, error)
+41-41: function Writer.Flush () -> error
+45-48: struct File
+50-53: function File.Write (data []byte) -> (int, error)
+55-59: function File.Flush () -> error
+62-64: struct Animal
+66-68: function Animal.Speak () -> string
+70-73: struct Dog
+75-77: function Dog.Bark () -> string
+80-82: function add (a, b int) -> int
+84-86: function multiply (a, b int) -> int
+89-94: function divide (a, b int) -> (int, error)
+97-103: function sum (numbers ...int) -> int
+106-108: function applyOperation (a, b int, op func(int, int) int) -> int
+111-115: function makeAdder (x int) -> func(int) int
+118-120: function processShape (s Shape)
+123-126: function demonstrateAnonymous ()
+124-124: function add (a, b int) -> int
+129-131: function asyncTask (result chan int)
+134-138: function demonstrateDefer ()
+141-141: type_alias ID
+142-142: type_alias Age
+145-149: struct Person
+152-158: function NewPerson (name string, age int, email string) -> *Person
+161-163: function Person.Greet () -> string
+166-175: function processChannels ()
+178-232: function main ()

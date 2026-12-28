@@ -246,7 +246,7 @@ pub(super) fn extract_constant(
     }
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Try to extract value
     let value = node
@@ -300,7 +300,7 @@ pub(super) fn ruby_constant(
         name: node_text(name, content).trim().to_string(),
         file_path: file_path.to_string(),
         body: extract_body_text(assignment, content),
-        location: get_source_location(assignment),
+        location: get_source_location(assignment, content),
         language: "ruby".to_string(),
         value: assignment
             .child_by_field_name("right")
@@ -369,7 +369,7 @@ pub(super) fn module_constant(
         name: node_text(name, content).to_string(),
         file_path: file_path.to_string(),
         body: extract_body_text(statement, content),
-        location: get_source_location(statement),
+        location: get_source_location(statement, content),
         language: language.to_string(),
         value: value.map(|value| node_text(value, content).to_string()),
         constant_type,

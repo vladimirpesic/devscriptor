@@ -1,0 +1,101 @@
+6-16: interface IERC20
+7-7: function IERC20.totalSupply () -> (uint256)
+8-8: function IERC20.balanceOf (address account) -> (uint256)
+9-9: function IERC20.transfer (address to, uint256 amount) -> (bool)
+10-10: function IERC20.allowance (address owner, address spender) -> (uint256)
+11-11: function IERC20.approve (address spender, uint256 amount) -> (bool)
+12-12: function IERC20.transferFrom (address from, address to, uint256 amount) -> (bool)
+18-31: interface IERC721
+19-19: function IERC721.balanceOf (address owner) -> (uint256)
+20-20: function IERC721.ownerOf (uint256 tokenId) -> (address)
+21-21: function IERC721.safeTransferFrom (address from, address to, uint256 tokenId)
+22-22: function IERC721.transferFrom (address from, address to, uint256 tokenId)
+23-23: function IERC721.approve (address to, uint256 tokenId)
+24-24: function IERC721.getApproved (uint256 tokenId) -> (address)
+25-25: function IERC721.setApprovalForAll (address operator, bool approved)
+26-26: function IERC721.isApprovedForAll (address owner, address operator) -> (bool)
+33-35: interface IOracle
+34-34: function IOracle.getPrice (address token) -> (uint256)
+39-69: class SafeMath
+40-44: function SafeMath.add (uint256 a, uint256 b) -> (uint256)
+46-49: function SafeMath.sub (uint256 a, uint256 b) -> (uint256)
+51-58: function SafeMath.mul (uint256 a, uint256 b) -> (uint256)
+60-63: function SafeMath.div (uint256 a, uint256 b) -> (uint256)
+65-68: function SafeMath.mod (uint256 a, uint256 b) -> (uint256)
+71-97: class Counters
+72-74: struct Counter
+76-78: function Counters.current (Counter storage counter) -> (uint256)
+80-84: function Counters.increment (Counter storage counter)
+86-92: function Counters.decrement (Counter storage counter)
+94-96: function Counters.reset (Counter storage counter)
+101-107: enum Status
+109-114: enum AccessLevel
+118-126: struct User
+128-136: struct Transaction
+138-145: struct Proposal
+149-157: class Context
+150-152: function Context._msgSender () -> (address)
+154-156: function Context._msgData () -> (bytes calldata)
+161-197: class Ownable inherits Context
+170-173: function Ownable.onlyOwner ()
+175-177: function Ownable.owner () -> (address)
+179-181: function Ownable._checkOwner ()
+183-185: function Ownable.renounceOwnership ()
+187-190: function Ownable.transferOwnership (address newOwner)
+192-196: function Ownable._transferOwnership (address newOwner)
+201-242: class Pausable inherits Context
+211-214: function Pausable.whenNotPaused ()
+216-219: function Pausable.whenPaused ()
+221-223: function Pausable.paused () -> (bool)
+225-227: function Pausable._requireNotPaused ()
+229-231: function Pausable._requirePaused ()
+233-236: function Pausable._pause ()
+238-241: function Pausable._unpause ()
+246-261: class ReentrancyGuard
+247-247: constant ReentrancyGuard._NOT_ENTERED
+248-248: constant ReentrancyGuard._ENTERED
+255-260: function ReentrancyGuard.nonReentrant ()
+265-396: class ERC20 inherits Context, IERC20, Ownable
+283-285: function ERC20.name () -> (string memory)
+287-289: function ERC20.symbol () -> (string memory)
+291-293: function ERC20.decimals () -> (uint8)
+295-297: function ERC20.totalSupply () -> (uint256)
+299-301: function ERC20.balanceOf (address account) -> (uint256)
+303-306: function ERC20.transfer (address to, uint256 amount) -> (bool)
+308-310: function ERC20.allowance (address owner, address spender) -> (uint256)
+312-315: function ERC20.approve (address spender, uint256 amount) -> (bool)
+317-325: function ERC20.transferFrom (address from, address to, uint256 amount) -> (bool)
+327-333: function ERC20.increaseAllowance (address spender, uint256 addedValue) -> (bool)
+335-343: function ERC20.decreaseAllowance (address spender, uint256 subtractedValue) -> (bool)
+345-347: function ERC20.mint (address to, uint256 amount)
+349-351: function ERC20.burn (address from, uint256 amount)
+353-365: function ERC20._transfer (address from, address to, uint256 amount)
+367-374: function ERC20._mint (address account, uint256 amount)
+376-387: function ERC20._burn (address account, uint256 amount)
+389-395: function ERC20._approve (address owner, address spender, uint256 amount)
+400-588: class MultiSigWallet inherits Ownable, ReentrancyGuard
+409-414: struct TransactionStruct
+429-432: function MultiSigWallet.onlyWallet ()
+434-437: function MultiSigWallet.ownerDoesNotExist (address owner)
+439-442: function MultiSigWallet.ownerExists (address owner)
+444-447: function MultiSigWallet.transactionExists (uint256 transactionId)
+449-452: function MultiSigWallet.confirmed (uint256 transactionId, address owner)
+454-457: function MultiSigWallet.notConfirmed (uint256 transactionId, address owner)
+459-462: function MultiSigWallet.notExecuted (uint256 transactionId)
+479-487: function MultiSigWallet.addOwner (address owner)
+489-506: function MultiSigWallet.removeOwner (address owner)
+508-515: function MultiSigWallet.changeRequirement (uint256 _required)
+517-530: function MultiSigWallet.submitTransaction (address to, uint256 value, bytes memory data) -> (uint256 transactionId)
+532-540: function MultiSigWallet.confirmTransaction (uint256 transactionId)
+542-549: function MultiSigWallet.revokeConfirmation (uint256 transactionId)
+551-570: function MultiSigWallet.executeTransaction (uint256 transactionId)
+572-583: function MultiSigWallet.isConfirmed (uint256 transactionId) -> (bool)
+585-587: function MultiSigWallet.receive ()
+592-673: class Voting inherits Ownable
+593-598: struct Voter
+600-603: struct ProposalStruct
+621-625: function Voting.giveRightToVote (address voter)
+627-648: function Voting.delegate (address to)
+650-658: function Voting.vote (uint256 proposalId)
+660-668: function Voting.winningProposal () -> (uint256 winningProposalId)
+670-672: function Voting.winnerName () -> (string memory winnerName_)

@@ -1,0 +1,35 @@
+3: import * from System
+6-14: struct User
+15-21: union Status
+22-23: function createUser id username email age isActive
+25-28: function defaultUser id username email age
+29-29: function isAdult age
+31-32: function findUser users id
+34-35: function filterActiveUsers users
+37-38: function mapUserNames users
+40-41: function sumAges users
+43-48: function averageAge users
+49-52: union Shape
+54-58: function area shape
+60-66: function describe shape
+67-69: function factorial n
+71-73: function fibonacci n
+75-80: function sumList list
+81-82: function mapList list fn
+84-85: function filterList list predicate
+87-90: function reduceList list initial fn
+91-93: union Result
+95-101: function safeDivide numerator denominator
+106-106: function greet name
+108-118: function formatUserInfo user
+119-125: class MaybeBuilder
+120-123: function MaybeBuilder.Bind (opt, f)
+124-124: function MaybeBuilder.Return (x)
+125-125: function MaybeBuilder.ReturnFrom (x)
+127-129: constant maybe
+130-134: function divideSafe numerator denominator
+136-338: function main argv
+293-297: function classifyUser user
+304-309: function matchStatus status
+317-317: function addOne x
+318-318: function multiplyByTwo x

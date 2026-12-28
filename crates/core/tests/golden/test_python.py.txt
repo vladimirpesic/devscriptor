@@ -1,0 +1,78 @@
+6: import os from os
+7: import sys from sys
+8: import List from typing
+8: import Dict from typing
+8: import Optional from typing
+8: import Union from typing
+8: import TypeVar from typing
+8: import Generic from typing
+8: import Protocol from typing
+8: import runtime_checkable from typing
+9: import Enum from enum
+9: import IntEnum from enum
+9: import Flag from enum
+9: import IntFlag from enum
+10: import dataclass from dataclasses
+10: import field from dataclasses
+11: import ABC from abc
+11: import abstractmethod from abc
+11: import ABCMeta from abc
+197: import asyncio from asyncio
+1-426: module test_python
+19-26: function my_decorator (func)
+22-24: function wrapper (*args, **kwargs)
+30-40: function class_decorator (cls)
+35-37: function custom_new (cls, *args, **kwargs)
+44-53: class Color inherits Enum
+51-53: function Color.description (self) -> str
+56-61: class Priority inherits IntEnum
+65-70: class Permission inherits Flag
+74-79: class FileMode inherits IntFlag
+84-89: class Drawable inherits Protocol
+87-89: function Drawable.draw (self) -> None
+93-111: class Shape inherits ABC
+96-97: function Shape.__init__ (self, name: str)
+100-102: function Shape.area (self) -> float
+105-107: function Shape.perimeter (self) -> float
+109-111: function Shape.describe (self) -> str
+115-128: class Circle inherits Shape
+118-120: function Circle.__init__ (self, name: str, radius: float)
+122-124: function Circle.area (self) -> float
+126-128: function Circle.perimeter (self) -> float
+132-141: class ColoredCircle inherits Circle
+135-137: function ColoredCircle.__init__ (self, name: str, radius: float, color: Color)
+139-141: function ColoredCircle.area (self) -> float
+146-152: class Person
+157-166: class Container
+163-166: function Container.add (self, item: T) -> None
+170-172: function greet (name: str) -> str
+176-186: function calculate (a: int, b: int, operation: str = "add") -> float
+190-193: function flexible_function (*args, **kwargs) -> Dict[str, any]
+200-203: function async_fetch (url: str) -> str
+207-211: function async_process_multiple (urls: List[str]) -> List[str]
+215-218: function number_generator (n: int)
+226-233: function outer_function (x: int) -> int
+229-231: function inner_function (y: int) -> int
+237-247: function match_pattern (value) -> str
+251-271: class Calculator
+254-255: function Calculator.__init__ (self)
+257-261: function Calculator.add (self, a: float, b: float) -> float
+263-267: function Calculator.subtract (self, a: float, b: float) -> float
+269-271: function Calculator.get_history (self) -> List[str]
+275-291: class Utility
+280-281: function Utility.__init__ (self)
+284-286: function Utility.get_count (cls) -> int
+289-291: function Utility.is_even (n: int) -> bool
+295-319: class Temperature
+298-299: function Temperature.__init__ (self, celsius: float = 0.0)
+302-304: function Temperature.celsius (self) -> float
+307-309: function Temperature.celsius (self, value: float)
+312-314: function Temperature.fahrenheit (self) -> float
+317-319: function Temperature.fahrenheit (self, value: float)
+323-340: class FileManager
+326-329: function FileManager.__init__ (self, filename: str, mode: str = "r")
+331-334: function FileManager.__enter__ (self)
+336-340: function FileManager.__exit__ (self, exc_type, exc_val, exc_tb)
+344-346: function process_value (value: Union[int, str, float]) -> str
+350-354: function find_user (user_id: int) -> Optional[Person]
+358-422: function main ()

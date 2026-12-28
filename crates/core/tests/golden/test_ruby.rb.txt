@@ -1,0 +1,79 @@
+1-508: module test_ruby
+6-15: module Geometry
+7-14: class Point
+10-13: function Point.initialize (x, y)
+18-22: module Loggable
+19-21: function log (message)
+25-37: class Shape inherits Loggable
+30-32: function Shape.initialize (name)
+34-36: function Shape.describe
+40-60: class Circle inherits Shape
+43-46: function Circle.initialize (name, radius)
+48-50: function Circle.area
+52-54: function Circle.perimeter
+56-59: function Circle.draw
+63-77: class Singleton inherits Singleton
+66-68: function Singleton.initialize
+70-72: function Singleton.increment
+74-76: function Singleton.count
+80-113: class Person
+86-92: function Person.initialize (name, age, email)
+94-96: function Person.greet
+98-100: function Person.create_default
+102-104: function Person.count
+106-108: function Person.to_s
+110-112: function Person.inspect
+116-120: module Constants
+117-117: constant MAX_SIZE
+118-118: constant MIN_SIZE
+119-119: constant VERSION
+123-133: class Counter
+126-128: function Counter.total
+130-132: function Counter.initialize
+136-138: function greet (name, greeting = 'Hello')
+141-143: function sum (*numbers)
+146-148: function create_object (**attributes)
+151-154: function flexible (*args, **kwargs)
+157-159: function with_block
+169-171: function create_multiplier (factor)
+174-189: class Rectangle
+177-180: function Rectangle.initialize (width, height)
+182-184: function Rectangle.square (side)
+186-188: function Rectangle.area
+192-196: class CustomError inherits StandardError
+193-195: function CustomError.initialize (message = 'Something went wrong')
+198-205: function risky_operation
+208-223: function match_pattern (value)
+226-234: class DynamicObject
+227-229: function DynamicObject.method_missing (method_name, *args, &block)
+231-233: function DynamicObject.respond_to_missing? (method_name, include_private = false)
+237-241: class MetaProgramming
+244-250: constant Point2D
+245-249: function distance_to (other)
+253-272: class Card
+256-259: function Card.initialize (suit, rank)
+261-263: function Card.== (other)
+265-267: function Card.hash
+269-271: function Card.eql? (other)
+275-293: class Version inherits Comparable
+280-284: function Version.initialize (major, minor = 0, patch = 0)
+286-288: function Version.<=> (other)
+290-292: function Version.to_s
+296-311: class NumberSequence inherits Enumerable
+299-302: function NumberSequence.initialize (start, stop)
+304-310: function NumberSequence.each
+314-329: class Iterator
+315-318: function Iterator.initialize (collection)
+320-322: function Iterator.next?
+324-328: function Iterator.next
+332-346: class Config
+338-340: function Config.set (key, value)
+342-344: function Config.get (key)
+349-353: function parse_email (email)
+356-364: class Wrapper
+357-359: function Wrapper.initialize (target)
+361-363: function Wrapper.method_missing (method, *args, &block)
+367-374: class Immutable
+370-373: function Immutable.initialize (value)
+377-391: function concurrent_task
+394-406: function fiber_example

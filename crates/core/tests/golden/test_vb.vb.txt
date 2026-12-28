@@ -1,0 +1,74 @@
+3: import * from System
+4: import * from System.Collections.Generic
+5: import * from System.Linq
+6: import * from System.Threading.Tasks
+7: import * from System.IO
+8: import * from System.Text
+14-46: module GlobalConstants
+15-15: constant PI
+16-16: constant MAX_SIZE
+17-17: constant DEFAULT_TIMEOUT
+20-26: enum Color
+29-34: enum Priority
+37-45: enum Permissions
+52-87: struct Point
+57-60: function Point.New (x As Double, y As Double)
+63-65: function Point.DistanceTo (other As Point) -> Double
+84-86: function Point.ToString () -> String
+89-120: struct Rectangle
+93-96: function Rectangle.New (topLeft As Point, bottomRight As Point)
+116-119: function Rectangle.Contains (p As Point) -> Boolean
+126-131: interface IShape
+128-128: function IShape.CalculateArea () -> Double
+129-129: function IShape.CalculatePerimeter () -> Double
+130-130: function IShape.Draw ()
+133-136: interface IDrawable
+134-134: function IDrawable.Render ()
+138-141: interface ISerializable
+139-139: function ISerializable.Serialize () -> String
+140-140: function ISerializable.Deserialize (data As String)
+143-146: interface IGeneric
+145-145: function IGeneric.Process (data As T) -> T
+152-193: class ShapeBase implements IShape
+158-161: function ShapeBase.New (name As String)
+179-179: function ShapeBase.CalculateArea () -> Double
+180-180: function ShapeBase.CalculatePerimeter () -> Double
+183-185: function ShapeBase.Draw ()
+188-192: function ShapeBase.PrintInfo ()
+199-253: class Circle inherits ShapeBase implements IDrawable, ISerializable
+205-208: function Circle.New (radius As Double)
+221-223: function Circle.CalculateArea () -> Double
+225-227: function Circle.CalculatePerimeter () -> Double
+229-231: function Circle.Draw ()
+233-235: function Circle.Render ()
+246-248: function Circle.Serialize () -> String
+250-252: function Circle.Deserialize (data As String)
+255-306: class RectangleShape inherits ShapeBase implements IDrawable
+262-266: function RectangleShape.New (width As Double, height As Double)
+286-288: function RectangleShape.CalculateArea () -> Double
+290-292: function RectangleShape.CalculatePerimeter () -> Double
+294-296: function RectangleShape.Render ()
+309-335: class Container
+312-314: function Container.Add (item As T)
+316-318: function Container.GetItem (index As Integer) -> T
+326-328: function Container.GetAll () -> List(Of T)
+341-362: class EventPublisher
+359-361: function EventPublisher.TriggerEvent ()
+365-375: class CustomEventArgs inherits EventArgs
+371-374: function CustomEventArgs.New (message As String)
+381-393: module StringExtensions
+382-387: function ReverseString (str As String) -> String
+389-392: function WordCount (str As String) -> Integer
+399-554: module TestModule
+401-403: function Add (a As Integer, b As Integer) -> Integer
+406-408: function Greet (name As String, Optional greeting As String = "Hello") -> String
+411-415: function Swap (ByRef a As T, ByRef b As T)
+418-424: function Factorial (n As Integer) -> Integer
+427-430: function FetchDataAsync (url As String) -> Task(Of String)
+433-437: function DivideWithRemainder (dividend As Integer, divisor As Integer) -> (quotient As Integer, remainder As Integer)
+440-442: function GetEvenNumbers (numbers As List(Of Integer)) -> List(Of Integer)
+445-453: function FindMax (items As List(Of T)) -> T
+456-460: function WriteToFile (filename As String, content As String)
+463-475: function SafeDivide (a As Double, b As Double) -> Double
+478-480: function CreateMultiplier (factor As Integer) -> Func(Of Integer, Integer)
+483-553: function Main ()

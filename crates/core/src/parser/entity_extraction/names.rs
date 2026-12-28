@@ -70,7 +70,7 @@ pub(super) fn extract_node_name(node: Node, content: &str, language: &str) -> Op
     {
         return Some(name);
     }
-    if (node.kind() == "function_definition"
+    if (matches!(node.kind(), "function_definition" | "type_definition")
         || (node.kind() == "field_declaration"
             && c_declarators::function_declarator(node).is_some()))
         && c_declarators::declares_as_c(language)
@@ -562,6 +562,16 @@ pub(super) fn member_owner_name(
             return Some(base_type_name(ty, content)).filter(|name| !name.is_empty());
         }
         "cpp" | "cuda" => qualified_definition_scope(node, content),
+        // `fun Cart.total()` is called as the `Cart`'s own.
+        "kotlin" if node.kind() == "function_declaration" => {
+            let name = node.child_by_field_name("name");
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .take_while(|child| Some(*child) != name)
+                .find(|child| child.kind().ends_with("_type"))
+                .map(|receiver| base_type_name(receiver, content))
+                .filter(|receiver| !receiver.is_empty())
+        }
         _ => None,
     };
     if owner.is_some() {
@@ -652,10 +662,9 @@ pub(super) fn function_name(node: Node, content: &str, language: &str) -> Option
 /// The interface or trait a method implements a member of, where its
 /// definition says so (see [`Function::implements`](crate::entities::Function::implements)):
 /// Rust's `impl Display for Order`, C#'s `void IDisposable.Dispose()`, F#'s
-/// `interface IDisposable with`, VB.NET's `Implements IDisposable.Dispose` —
-/// which the grammar does not parse, and reads as an error. By its last
-/// segment, without type arguments: `fmt::Display` is `Display`, `From<T>`
-/// `From`.
+/// `interface IDisposable with`, VB.NET's `Implements IDisposable.Dispose`.
+/// By its last segment, without type arguments: `fmt::Display` is `Display`,
+/// `From<T>` `From`.
 pub(super) fn implemented_supertype(node: Node, content: &str, language: &str) -> Option<String> {
     let last_segment = |text: &str| -> String {
         let text = text.split('<').next().unwrap_or(text).trim();
@@ -687,13 +696,8 @@ pub(super) fn implemented_supertype(node: Node, content: &str, language: &str) -
             last_segment(node_text(ty, content))
         }
         "vb_net" => {
-            let mut cursor = node.walk();
-            let clause = node.children(&mut cursor).find_map(|child| {
-                let text = node_text(child, content).trim();
-                text.get(..10)
-                    .filter(|keyword| keyword.eq_ignore_ascii_case("implements"))
-                    .map(|_| text[10..].trim())
-            })?;
+            let after = signatures::after_name(node, content)?;
+            let clause = crate::parser::vb_source::header(after).implements?;
             let member = clause.split(',').next().unwrap_or(clause).trim();
             last_segment(member.rsplit_once('.')?.0)
         }

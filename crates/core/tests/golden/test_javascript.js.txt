@@ -1,0 +1,54 @@
+6: import utilityFunction from ./utils.js
+7: import MathUtils from ./math.js
+1-337: module test_javascript
+10-12: function greet (name)
+15-17: function add (a, b)
+20-20: function subtract (a, b)
+21-23: function multiply (a, b)
+25-25: function divide (a, b)
+28-36: function calculate (a, b, operation = 'add')
+39-41: function sumAll (...numbers)
+44-46: function createUser ({ name, age, email = 'default@example.com' })
+49-58: function fetchData (url)
+61-64: function fetchMultiple (urls)
+67-85: class Person
+68-72: function Person.constructor (name, age, email)
+74-76: function Person.greet ()
+78-80: function Person.getDetails ()
+82-84: function Person.createDefault ()
+88-102: class Employee inherits Person
+89-93: function Employee.constructor (name, age, email, position, salary)
+95-97: function Employee.getDetails ()
+99-101: function Employee.getAnnualSalary ()
+105-113: constant Logger
+106-108: function log (message)
+110-112: function error (message)
+115-124: class LoggerPerson inherits Person
+116-118: function LoggerPerson.constructor (name, age, email)
+120-123: function LoggerPerson.greet ()
+132-150: class Shape
+133-135: function Shape.constructor (name)
+140-142: function Shape.area ()
+147-149: function Shape.perimeter ()
+152-165: class Circle inherits Shape
+153-156: function Circle.constructor (name, radius)
+158-160: function Circle.area ()
+162-164: function Circle.perimeter ()
+168-190: class BankAccount
+171-173: function BankAccount.constructor (initialBalance = 0)
+175-179: function BankAccount.deposit (amount)
+181-185: function BankAccount.withdraw (amount)
+187-189: function BankAccount.getBalance ()
+193-215: class Temperature
+196-198: function Temperature.constructor (celsius = 0)
+200-202: function Temperature.celsius ()
+204-206: function Temperature.celsius (value)
+208-210: function Temperature.fahrenheit ()
+212-214: function Temperature.fahrenheit (value)
+233-240: function withLogging (fn)
+243-299: function demonstrateAll ()
+307-322: constant Module
+310-312: function privateFunction ()
+315-317: function publicMethod ()
+318-320: function getVar ()
+335-337: function main ()

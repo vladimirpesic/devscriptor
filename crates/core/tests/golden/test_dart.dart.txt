@@ -1,0 +1,55 @@
+3-22: class User
+10-16: function User.User ({ required this.id, required this.username, required this.email, required this.age, this.isActive = true, })
+18-21: function User.toString () -> String
+25-25: enum Status
+28-31: class Shape
+29-29: function Shape.area () -> double
+30-30: function Shape.describe () -> String
+33-43: class Circle inherits Shape
+36-36: function Circle.Circle (this.radius)
+38-39: function Circle.area () -> double
+41-42: function Circle.describe () -> String
+45-56: class Rectangle inherits Shape
+49-49: function Rectangle.Rectangle (this.width, this.height)
+51-52: function Rectangle.area () -> double
+54-55: function Rectangle.describe () -> String
+58-70: class Triangle inherits Shape
+63-63: function Triangle.Triangle (this.base, this.height, this.side3)
+65-66: function Triangle.area () -> double
+68-69: function Triangle.describe () -> String
+73-83: class Container
+76-76: function Container.Container (this.value)
+78-78: function Container.get () -> T
+80-80: function Container.map (R Function(T) fn) -> Container<R>
+82-82: function Container.flatMap (Container<R> Function(T) fn) -> Container<R>
+86-86: function isAdult (int age) -> bool
+88-93: function findUser (List<User> users, int id) -> User?
+95-97: function filterActiveUsers (List<User> users) -> List<User>
+99-101: function mapUserNames (List<User> users) -> List<String>
+103-105: function sumAges (List<User> users) -> int
+107-110: function averageAge (List<User> users) -> double
+113-116: function factorial (int n) -> int
+118-121: function fibonacci (int n) -> int
+124-126: function mapList (List<T> list, R Function(T) fn) -> List<R>
+128-130: function filterList (List<T> list, bool Function(T) predicate) -> List<T>
+132-134: function reduceList (List<T> list, T Function(T, T) fn, T initial) -> T
+137-142: function safeDivide (double numerator, double denominator) -> Result<double>
+144-157: class Result
+149-149: function Result.Result.success (this.value)
+151-151: function Result.Result.error (this.error)
+153-156: function Result.fold (R Function(T) onSuccess, R Function(String) onError) -> R
+160-169: extension StringExtension
+161-164: function StringExtension.capitalize () -> String
+166-168: function StringExtension.reverse () -> String
+171-178: extension ListExtension
+172-177: function ListExtension.firstWhereOrNull (bool Function(T) predicate) -> T?
+181-184: function fetchData () -> Future<String>
+187-192: function countStream (int max) -> Stream<int>
+195-199: class Logger
+196-198: function Logger.log (String message) -> void
+201-205: class UserService inherits Logger
+202-204: function UserService.createUser (String name) -> void
+208-391: function main () -> void
+394-402: class StringBuilder
+397-399: function StringBuilder.write (String text) -> void
+401-401: function StringBuilder.toString () -> String

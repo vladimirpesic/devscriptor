@@ -575,7 +575,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             module_nodes: vec![],
             namespace_nodes: vec!["namespace_declaration", "file_scoped_namespace_declaration"],
             struct_nodes: vec!["struct_declaration"],
-            type_alias_nodes: vec!["using_directive", "using_statement"],
+            type_alias_nodes: vec!["using_directive", "delegate_declaration"],
             constant_nodes: vec!["field_declaration"],
             macro_nodes: vec![],
             import_nodes: vec!["using_directive"],
@@ -601,7 +601,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             type_alias_nodes: vec![],
             constant_nodes: vec!["const_declaration"],
             macro_nodes: vec![],
-            import_nodes: vec!["use_declaration", "namespace_use_declaration"],
+            import_nodes: vec!["namespace_use_declaration"],
             call_nodes: vec![
                 "function_call_expression",
                 "member_call_expression",

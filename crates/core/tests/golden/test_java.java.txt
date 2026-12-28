@@ -1,0 +1,81 @@
+7: import * from java.util
+8: import * from java.util.function
+11-17: interface Shape
+12-12: function Shape.area () -> double
+13-13: function Shape.perimeter () -> double
+14-16: function Shape.describe () -> void
+19-21: interface Drawable
+20-20: function Drawable.draw () -> void
+24-48: enum Color
+29-29: constant Color.name
+30-30: constant Color.rgb
+32-35: function Color.Color (String name, int rgb)
+37-39: function Color.getName () -> String
+41-43: function Color.getRgb () -> int
+45-47: function Color.description () -> String
+51-58: enum Operation
+52-52: function Operation.apply (double x, double y) -> double
+53-53: function Operation.apply (double x, double y) -> double
+54-54: function Operation.apply (double x, double y) -> double
+55-55: function Operation.apply (double x, double y) -> double
+57-57: function Operation.apply (double x, double y) -> double
+61-72: class AbstractShape implements Shape
+64-66: function AbstractShape.AbstractShape (String name)
+68-71: function AbstractShape.describe () -> void
+75-97: class Circle inherits AbstractShape implements Drawable
+78-81: function Circle.Circle (String name, double radius)
+83-86: function Circle.area () -> double
+88-91: function Circle.perimeter () -> double
+93-96: function Circle.draw () -> void
+100-118: class Container
+103-105: function Container.Container ()
+107-109: function Container.add (T item) -> void
+111-113: function Container.get (int index) -> T
+115-117: function Container.size () -> int
+121-139: class NumberContainer
+124-126: function NumberContainer.NumberContainer ()
+128-130: function NumberContainer.add (T number) -> void
+132-138: function NumberContainer.sum () -> double
+142-152: class Utils
+143-147: function Utils.swap (T[] arr, int i, int j) -> void
+149-151: function Utils.max (T a, T b) -> T
+155-173: class LambdaExample
+156-172: function LambdaExample.demonstrateLambdas () -> void
+158-158: function isEven n
+159-159: function stringLength s
+160-160: function printer s
+161-161: function random ()
+176-199: class StreamExample
+177-198: function StreamExample.demonstrateStreams () -> void
+202-207: interface MyAnnotation
+209-234: class Person
+215-219: function Person.Person (String name, int age, String email)
+221-224: function Person.greet () -> void
+226-228: function Person.createDefault () -> Person
+231-231: function Person.getName () -> String
+232-232: function Person.getAge () -> int
+233-233: function Person.getEmail () -> String
+237-241: class CustomException
+238-240: function CustomException.CustomException (String message)
+243-257: class ExceptionExample
+244-246: function ExceptionExample.riskyOperation () -> void
+248-256: function ExceptionExample.handleException () -> void
+260-287: class OuterClass
+264-268: class InnerClass
+265-267: function InnerClass.display () -> void
+271-275: class StaticNestedClass
+272-274: function StaticNestedClass.display () -> void
+278-286: function OuterClass.methodWithLocalClass () -> void
+279-283: class LocalClass
+280-282: function LocalClass.display () -> void
+290-293: interface MathOperation
+292-292: function MathOperation.operate (int a, int b) -> int
+296-314: class ThreadExample
+297-313: function ThreadExample.demonstrateThreads () -> void
+299-303: function task ()
+317-323: class Point
+318-322: function Point.distanceTo (Point other) -> double
+326-400: class TestJava
+327-399: function TestJava.main (String[] args) -> void
+395-395: function add (a, b)
+396-396: function multiply (a, b)

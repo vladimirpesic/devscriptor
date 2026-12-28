@@ -38,7 +38,7 @@ pub(super) fn extract_macro(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     let macro_entity = Macro {
         id: Uuid::new_v4(),
@@ -85,7 +85,7 @@ pub(super) fn extract_component(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // The attributes written on the node itself are its props.
     let properties: Vec<String> = {
@@ -140,7 +140,7 @@ pub(super) fn extract_union(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     let union_entity = Union {
         id: Uuid::new_v4(),
@@ -172,7 +172,7 @@ pub(super) fn extract_contract(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     let contract = Contract {
         id: Uuid::new_v4(),
@@ -207,7 +207,7 @@ pub(super) fn extract_extension(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
     // What it extends: a Dart extension's `on` type; the others are named
     // after it. A SQL extension extends no type.
     let extended_type = match language {
@@ -249,7 +249,7 @@ pub(super) fn extract_decorator(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     let decorator = Decorator {
         id: Uuid::new_v4(),

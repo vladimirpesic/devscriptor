@@ -40,6 +40,7 @@ fn is_name(node: Node) -> bool {
             | "operator_cast"
             | "template_function"
             | "template_method"
+            | "primitive_type"
     )
 }
 

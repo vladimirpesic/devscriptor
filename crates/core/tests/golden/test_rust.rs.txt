@@ -1,0 +1,42 @@
+5: import HashMap from std::collections
+8-13: enum Color
+16-20: enum Priority
+23-29: function divide (a: f64, b: f64) -> Option<f64>
+32-34: function parse_number (s: &str) -> Result<i32, std::num::ParseIntError>
+37-41: struct Person
+44-46: function Person.new (name: String, age: u32, email: String) -> Self
+48-50: function Person.greet (&self) -> String
+54-54: struct Point
+57-57: struct Marker
+60-63: interface Shape
+61-61: function Shape.area (&self) -> f64
+62-62: function Shape.perimeter (&self) -> f64
+66-70: interface Drawable
+67-69: function Drawable.draw (&self)
+73-75: struct Circle implements Drawable, Shape
+78-80: function Circle.area (&self) -> f64
+82-84: function Circle.perimeter (&self) -> f64
+88-90: function Circle.draw (&self)
+94-96: function Circle.new (radius: f64) -> Self
+100-102: struct Container
+105-107: function Container.new () -> Self
+109-111: function Container.add (&mut self, item: T)
+113-115: function Container.get (&self, index: usize) -> Option<&T>
+117-119: function Container.len (&self) -> usize
+123-125: function add (a: T, b: T) -> T
+128-134: function longest (x: &'a str, y: &'a str) -> &'a str
+137-156: function demonstrate_closures ()
+159-174: function demonstrate_iterators ()
+177-182: function apply_operation (a: i32, b: i32, op: F) -> i32
+185-187: struct Counter
+190-192: function Counter.new () -> Self
+195-197: function Counter.into_inner (self) -> u32
+200-202: function Counter.get (&self) -> u32
+205-207: function Counter.increment (&mut self)
+211-214: interface MathConstants
+212-212: constant MathConstants.PI
+213-213: constant MathConstants.E
+216-216: struct Calculator implements MathConstants
+220-224: macro greet
+228-230: struct Debuggable
+233-300: function main ()

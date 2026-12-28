@@ -28,9 +28,7 @@ mod value_uses;
 
 use calls::*;
 use hierarchy::*;
-pub(crate) use hierarchy::{
-    Supertype, base_type_name, collect_supertypes, extended_kind, vb_heritage_statement,
-};
+pub(crate) use hierarchy::{Supertype, base_type_name, collect_supertypes, extended_kind};
 use imports::*;
 pub(crate) use nesting::generate_reverse_relationships;
 use nesting::*;
@@ -184,18 +182,11 @@ fn provisional_module(
     file_path: &str,
 ) -> Option<Entity> {
     let root = tree.root_node();
-    let column = |column: usize| u32::try_from(column).unwrap_or(0);
-    let start = (start_line(root), column(root.start_position().column));
-    let end = (
-        u32::try_from(root.end_position().row)
-            .unwrap_or(0)
-            .saturating_add(1),
-        column(root.end_position().column),
-    );
+    let file = crate::parser::entity_extraction::get_source_location(root, content);
     let spans = |entity: &Entity| {
         let location = entity.location();
-        (location.start_line, location.start_column) <= start
-            && end <= (location.end_line, location.end_column)
+        (location.start_line, location.start_column) <= (file.start_line, file.start_column)
+            && (file.end_line, file.end_column) <= (location.end_line, location.end_column)
     };
     if entities.iter().any(spans) {
         return None;

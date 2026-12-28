@@ -318,13 +318,19 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
     {
         push_supertypes(superclass, content, false, &mut out);
     }
+    if matches!(
+        class_node.kind(),
+        "class_block" | "structure_block" | "interface_block"
+    ) {
+        let heritage = crate::parser::vb_source::heritage(node_text(class_node, content));
+        out.extend(heritage.map(|(name, implemented)| Supertype {
+            name: name.to_string(),
+            implemented,
+        }));
+    }
     let mut cursor = class_node.walk();
     let children: Vec<Node> = class_node.children(&mut cursor).collect();
-    for (at, &child) in children.iter().enumerate() {
-        if let Some(clause) = vb_heritage_statement(child, children.get(at + 1).copied(), content) {
-            out.extend(clause);
-            continue;
-        }
+    for child in children {
         match child.kind() {
             // A Java or TypeScript interface's `extends`.
             "extends_interfaces" | "extends_type_clause" => {
@@ -367,6 +373,36 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
             "delegation_specifiers" | "delegation_specifier" => {
                 push_supertypes(child, content, false, &mut out);
             }
+            // PHP's `use Loggable;` and Ruby's `include Loggable` among the
+            // members: a trait's or a module's become the type's own.
+            "declaration_list" | "enum_declaration_list" | "body_statement" => {
+                let mut c2 = child.walk();
+                for member in child.children(&mut c2) {
+                    let mixed_in = match member.kind() {
+                        "use_declaration" => Some(member),
+                        "call" => member.child_by_field_name("arguments").filter(|_| {
+                            member.child_by_field_name("receiver").is_none()
+                                && member.child_by_field_name("method").is_some_and(|method| {
+                                    matches!(
+                                        node_text(method, content),
+                                        "include" | "extend" | "prepend"
+                                    )
+                                })
+                        }),
+                        _ => None,
+                    };
+                    let Some(mixed_in) = mixed_in else { continue };
+                    let mut names = mixed_in.walk();
+                    for name in mixed_in.named_children(&mut names) {
+                        if matches!(
+                            name.kind(),
+                            "name" | "qualified_name" | "constant" | "scope_resolution"
+                        ) {
+                            push_supertypes(name, content, false, &mut out);
+                        }
+                    }
+                }
+            }
             // F# `inherit Base(args)`, and `interface IFoo with …` among the
             // type's members: the type each names, not its arguments or members.
             "class_inherits_decl" => push_fsharp_supertype(child, content, false, &mut out),
@@ -398,50 +434,6 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
         }
     }
     out
-}
-
-/// The supertypes of a VB.NET `Inherits` or `Implements` statement. The
-/// grammar reads the clauses only on the `Class` line itself, where VB.NET
-/// does not put them, and parses the statement on the line below as a field
-/// declaration with an error in it, or as the keyword alone — an error or a
-/// field of its own — with the types the field `next` declares; so it is read
-/// from its text: the keyword, then the types, each named by its last
-/// segment, without type arguments. Both words are reserved, so no field is
-/// named either. An `Implements` the grammar splits in two is read from both
-/// parts.
-pub(crate) fn vb_heritage_statement(
-    node: Node,
-    next: Option<Node>,
-    content: &str,
-) -> Option<Vec<Supertype>> {
-    if !matches!(node.kind(), "field_declaration" | "ERROR") {
-        return None;
-    }
-    let text = node_text(node, content).trim();
-    let (keyword, types) = match text.split_once(char::is_whitespace) {
-        Some(statement) => statement,
-        None => (text, node_text(next?, content).trim()),
-    };
-    let implemented = if keyword.eq_ignore_ascii_case("Inherits") {
-        false
-    } else if keyword.eq_ignore_ascii_case("Implements") {
-        true
-    } else {
-        return None;
-    };
-    Some(
-        types
-            .split(',')
-            .filter_map(|ty| {
-                let ty = ty.split('(').next().unwrap_or(ty).trim();
-                let name = ty.rsplit('.').next().unwrap_or(ty).trim();
-                (!name.is_empty()).then(|| Supertype {
-                    name: name.to_string(),
-                    implemented,
-                })
-            })
-            .collect(),
-    )
 }
 
 /// The supertype an F# `inherit` or `interface … with` names: its type, the
@@ -487,6 +479,7 @@ pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String
         "value_arguments"
         | "arguments"
         | "argument_list"
+        | "tuple_type_arguments"
         | "type_arguments"
         | "type_parameters"
         | "type_argument_list"
@@ -505,6 +498,33 @@ pub(super) fn collect_type_names(node: Node, content: &str, out: &mut Vec<String
                 .or_else(|| node.named_child(node.named_child_count().saturating_sub(1) as u32));
             if let Some(last) = last {
                 collect_type_names(last, content, out);
+            }
+        }
+        // As do those a grammar gives no name: Kotlin's `shop.Base`, Swift's
+        // `Shop.Base`, Scala's, Solidity's; and `React.Component`.
+        "user_type"
+        | "stable_type_identifier"
+        | "user_defined_type"
+        | "nested_type_identifier"
+        | "member_expression" => {
+            let mut cursor = node.walk();
+            let last = node
+                .named_children(&mut cursor)
+                .filter(|part| part.kind().ends_with("identifier"))
+                .last();
+            match last {
+                Some(last) => {
+                    let name = node_text(last, content).trim();
+                    if !name.is_empty() {
+                        out.push(name.to_string());
+                    }
+                }
+                None => {
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        collect_type_names(child, content, out);
+                    }
+                }
             }
         }
         // PHP's and GraphQL's names are `name`s, Ruby's `constant`s.

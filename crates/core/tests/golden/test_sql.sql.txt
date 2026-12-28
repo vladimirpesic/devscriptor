@@ -1,0 +1,10 @@
+12-18: table categories
+21-32: table products
+35-46: table users
+49-53: table roles
+56-63: table user_roles
+66-74: table orders
+236-237: table active_users
+250-250: index idx_products_category
+251-251: index idx_products_price
+252-252: index idx_users_email

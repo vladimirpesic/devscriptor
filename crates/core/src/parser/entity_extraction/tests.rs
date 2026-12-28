@@ -118,7 +118,7 @@ fn test_get_source_location() {
         return;
     };
     let func = tree.root_node().child(0).unwrap();
-    let loc = get_source_location(func);
+    let loc = get_source_location(func, content);
     assert_eq!(loc.start_line, 1);
     assert_eq!(loc.start_column, 0);
 }

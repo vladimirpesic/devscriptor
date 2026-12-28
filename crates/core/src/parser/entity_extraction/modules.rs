@@ -57,7 +57,7 @@ pub(super) fn module_entity(
     now: OffsetDateTime,
 ) -> Entity {
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Extract imports/exports
     let config = get_language_config(language);
@@ -104,7 +104,7 @@ pub(super) fn extract_namespace(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // For C# and other languages that use namespaces
     let namespace = Namespace {
@@ -135,7 +135,7 @@ pub(super) fn extract_type_alias(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Try to extract the aliased type
     let aliased_type = node

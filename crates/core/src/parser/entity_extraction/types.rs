@@ -113,27 +113,7 @@ pub(super) fn declared_fields(
             });
         }
     };
-    let mut after_keyword = false;
-    for (at, &member) in members.iter().enumerate() {
-        // A VB.NET `Inherits` or `Implements` statement, which the grammar
-        // reads as fields — the keyword and its types, or the keyword alone
-        // and its types the next — names the class's supertypes.
-        if std::mem::take(&mut after_keyword) {
-            continue;
-        }
-        if language == "vb_net"
-            && crate::parser::relationship_extraction::vb_heritage_statement(
-                member,
-                members.get(at + 1).copied(),
-                content,
-            )
-            .is_some()
-        {
-            after_keyword = !node_text(member, content)
-                .trim()
-                .contains(char::is_whitespace);
-            continue;
-        }
+    for member in members {
         // A member the grammar could not read, or one beside such, is none:
         // VB.NET's operators leave errors and fields made of their parts.
         let unreadable = member.has_error()
@@ -347,7 +327,7 @@ pub(super) fn extract_class(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // The types it extends and implements, as its references name them, not the
     // clause's text, keyword and all (`implements Runnable`).
@@ -547,7 +527,7 @@ pub(super) fn objc_category(
         name,
         file_path: file_path.to_string(),
         body: extract_body_text(node, content),
-        location: get_source_location(node),
+        location: get_source_location(node, content),
         language: language.to_string(),
         extended_type: Some(class),
         methods: None,
@@ -591,7 +571,7 @@ pub(super) fn extract_struct(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Its methods are attached once the file's functions are extracted.
     let struct_entity = Struct {
@@ -625,14 +605,15 @@ pub(super) fn extract_enum(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Extract variants: children of the enum, or of the body that most
     // grammars put them in (Dart and Java `enum_body`, Rust
     // `enum_variant_list`, C `enumerator_list`).
     let variants: Vec<String> = {
         let mut variants = Vec::new();
-        for holder in std::iter::once(node).chain(node.child_by_field_name("body")) {
+        let defined = node.child_by_field_name("type").unwrap_or(node);
+        for holder in std::iter::once(node).chain(defined.child_by_field_name("body")) {
             let mut cursor = holder.walk();
             for child in holder.children(&mut cursor) {
                 let kind = child.kind();
@@ -687,7 +668,7 @@ pub(super) fn extract_interface(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // The interfaces it extends, as its references name them.
     let (mut extends, implemented) = declared_supertypes(node, content);
@@ -735,7 +716,7 @@ pub(super) fn extract_trait(
     };
 
     let body = extract_body_text(node, content);
-    let location = get_source_location(node);
+    let location = get_source_location(node, content);
 
     // Its methods are attached once the file's functions are extracted.
     let trait_entity = Trait {

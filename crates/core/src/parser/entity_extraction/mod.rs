@@ -21,6 +21,7 @@ mod modules;
 mod names;
 mod nodes;
 mod other_kinds;
+mod signatures;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -30,6 +31,7 @@ use functions::*;
 pub(crate) use modules::file_module;
 use modules::*;
 use names::*;
+pub(crate) use nodes::get_source_location;
 use nodes::*;
 use other_kinds::*;
 use types::*;
@@ -342,8 +344,28 @@ fn try_extract_entity(
         return extract_namespace(node, content, language, file_path, now);
     }
 
+    // `typedef struct { … } Cart;`: the struct, named by its typedef.
+    if node_type == "type_definition"
+        && c_declarators::declares_as_c(language)
+        && let Some(defined) = node.child_by_field_name("type").filter(|ty| {
+            ty.child_by_field_name("body").is_some() && ty.child_by_field_name("name").is_none()
+        })
+    {
+        return match defined.kind() {
+            "struct_specifier" => extract_struct(node, content, language, file_path, now),
+            "union_specifier" => extract_union(node, content, language, file_path, now),
+            "enum_specifier" => extract_enum(node, content, language, file_path, now),
+            _ => extract_type_alias(node, content, language, file_path, now),
+        };
+    }
+
     // Check type alias nodes
     if matches_node_type(node_type, &config.type_alias_nodes) {
+        // `using Shop = My.Shop;` names a type or a namespace, `using Shop;`
+        // nothing.
+        if node_type == "using_directive" && node.child_by_field_name("name").is_none() {
+            return Ok(None);
+        }
         if language == "sql"
             && let Some(labels) = sql_enum_labels(node, content)
         {

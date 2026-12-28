@@ -1,0 +1,52 @@
+22: import onMount from svelte
+22: import onDestroy from svelte
+22: import beforeUpdate from svelte
+22: import afterUpdate from svelte
+22: import tick from svelte
+23: import writable from svelte/store
+23: import readable from svelte/store
+23: import derived from svelte/store
+24: import fade from svelte/transition
+24: import fly from svelte/transition
+24: import slide from svelte/transition
+24: import scale from svelte/transition
+25: import flip from svelte/animate
+26: import spring from svelte/motion
+26: import tweened from svelte/motion
+27: import ComponentA from ./ComponentA.svelte
+28: import ComponentB from ./ComponentB.svelte
+29: import userStore from ../stores/user.js
+30: import formatDate from ../utils/helpers.js
+30: import formatCurrency from ../utils/helpers.js
+274: import setContext from svelte
+274: import getContext from svelte
+1-593: component test_svelte
+7-11: function preload ()
+14-14: constant APP_NAME
+15-15: constant VERSION
+39-39: function onSubmit ()
+40-40: function onCancel ()
+82-82: constant countStore
+85-91: constant timeStore
+94-94: constant doubledStore
+97-106: function createCounter (initial = 0)
+102-102: function increment ()
+103-103: function decrement ()
+104-104: function reset ()
+108-108: constant counter
+114-117: constant progress
+116-116: function easing t
+120-123: constant coords
+154-157: function handleClick (event)
+159-161: function handleInput (event)
+163-179: function handleSubmit (event)
+181-185: function handleKeyDown (event)
+187-189: function handleMouseMove (event)
+194-205: function loadData ()
+207-215: function addTodo (text)
+217-221: function toggleTodo (id)
+223-225: function removeTodo (id)
+227-229: function clearCompleted ()
+267-269: function bindElement (element)
+287-289: function addItem ()
+291-293: function removeItem (item)

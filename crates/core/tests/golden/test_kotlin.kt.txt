@@ -1,0 +1,85 @@
+7: import * from kotlinx.coroutines
+8: import Delegates from kotlin.properties.Delegates
+11-14: interface Shape
+12-12: function Shape.area () -> Double
+13-13: function Shape.perimeter () -> Double
+16-18: interface Drawable
+17-17: function Drawable.draw ()
+21-25: class Result
+22-22: class Success inherits Result
+23-23: class Error inherits Result
+24-24: class Loading inherits Result
+28-34: enum Color
+33-33: function Color.description () -> String
+36-38: enum Priority
+41-47: class Point
+42-46: function Point.distanceTo (other: Point) -> Double
+50-58: class Singleton
+53-55: function Singleton.increment ()
+57-57: function Singleton.count () -> Int
+61-68: class AbstractShape inherits Shape
+62-62: function AbstractShape.area () -> Double
+63-63: function AbstractShape.perimeter () -> Double
+65-67: function AbstractShape.describe ()
+71-77: class Circle inherits AbstractShape, Drawable
+72-72: function Circle.area () -> Double
+73-73: function Circle.perimeter () -> Double
+74-76: function Circle.draw ()
+80-89: class Container
+81-81: constant Container.items
+83-85: function Container.add (item: T)
+87-87: function Container.get (index: Int) -> T
+88-88: function Container.count () -> Int
+92-92: class Pair
+95-103: class NumberContainer
+96-96: constant NumberContainer.numbers
+98-100: function NumberContainer.add (number: T)
+102-102: function NumberContainer.sum () -> Double
+106-110: function swap (list: MutableList<T>, i: Int, j: Int)
+112-112: function max (a: T, b: T) -> T
+115-142: class Person
+125-126: constant Person.isAdult
+131-131: function Person.createDefault () -> Person
+132-132: function Person.count () -> Int
+139-141: function Person.greet ()
+145-145: class User
+148-155: function matchPattern (value: Any?) -> String
+158-158: function String.reverse () -> String
+161-162: constant isValidEmail
+165-165: function operate (a: Int, b: Int, operation: (Int, Int) -> Int) -> Int
+168-176: class DelegatedProperties
+179-182: function fetchData (url: String) -> String
+184-188: function processMultiple (urls: List<String>)
+191-205: class ComplexNumber
+192-193: function ComplexNumber.plus (other: ComplexNumber) -> ComplexNumber
+195-196: function ComplexNumber.minus (other: ComplexNumber) -> ComplexNumber
+198-202: function ComplexNumber.times (other: ComplexNumber) -> ComplexNumber
+204-204: function ComplexNumber.toString () -> String
+208-209: class UserId
+212-213: function factorial (n: Int, accumulator: Int = 1) -> Int
+216-218: function findUser (id: Int) -> Person?
+220-220: function getUserNameLength (user: Person?) -> Int
+223-225: function getFullName (firstName: String?, lastName: String?) -> String
+228-236: function ranges ()
+239-256: function collectionOperations ()
+259-261: function greet (name: String, greeting: String = "Hello")
+264-264: function sum (vararg numbers: Int) -> Int
+267-267: class Rectangle
+269-272: function destructure (rectangle: Rectangle)
+275-282: class LazyInitialization
+276-279: constant LazyInitialization.heavyObject
+281-281: function LazyInitialization.getObject () -> String
+285-293: class LateInitialization
+288-290: function LateInitialization.init (value: String)
+292-292: function LateInitialization.getValue () -> String
+296-301: class CustomAnnotation
+303-309: class AnnotatedPerson
+305-308: function AnnotatedPerson.greet ()
+312-316: interface State
+313-313: class Ready inherits State
+314-314: class Error inherits State
+315-315: class Loading inherits State
+319-319: class CustomException
+321-323: function riskyOperation ()
+325-333: function handleException ()
+336-427: function main ()

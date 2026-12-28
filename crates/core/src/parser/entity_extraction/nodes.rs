@@ -47,9 +47,17 @@ pub(super) fn node_text<'a>(node: Node, content: &'a str) -> &'a str {
 }
 
 /// Get source location from a node
-pub(super) fn get_source_location(node: Node) -> SourceLocation {
+pub(crate) fn get_source_location(node: Node, content: &str) -> SourceLocation {
     let start = node.start_position();
-    let end = node.end_position();
+    let mut end = node.end_position();
+    // A node that takes in its last line's end (C's `#define`, VB.NET's
+    // statements, a whole file) ends on that line.
+    if end.column == 0 && end.row > start.row {
+        let text = content.get(..node.end_byte()).unwrap_or_default();
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        end.row -= 1;
+        end.column = text.len() - text.rfind('\n').map_or(0, |newline| newline + 1);
+    }
 
     SourceLocation {
         start_line: u32::try_from(start.row).unwrap_or(0).saturating_add(1),

@@ -1,0 +1,94 @@
+6: import utilityFunction from ./utils
+7: import MathUtils from ./math
+1-520: module test_typescript
+10-10: type_alias Name
+11-11: type_alias Age
+12-12: type_alias ID
+15-19: interface Person
+22-25: interface Drawable
+23-23: function Drawable.draw () -> void
+24-24: function Drawable.getArea () -> number
+28-31: interface Shape inherits Drawable
+30-30: function Shape.perimeter () -> number
+34-39: interface Repository
+35-35: function Repository.findById (id: ID) -> Promise<T | null>
+36-36: function Repository.findAll () -> Promise<T[]>
+37-37: function Repository.save (entity: T) -> Promise<T>
+38-38: function Repository.delete (id: ID) -> Promise<boolean>
+42-46: enum Color
+48-52: enum Priority
+55-60: enum Direction
+63-63: type_alias StringOrNumber
+64-66: type_alias Result
+69-72: type_alias Employee
+75-77: function isString (value: unknown) -> value is string
+80-80: constant someValue
+81-81: constant strLength
+84-88: type_alias TreeNode
+91-93: function greet (name: string) -> string
+96-99: function parseInput (input: string) -> number | string
+102-104: function identity (arg: T) -> T
+107-109: function pair (first: T, second: U) -> [T, U]
+112-124: function calculate ( a: number, b: number, operation: string = 'add' ) -> number
+127-129: function sumAll (...numbers: number[]) -> number
+132-134: function createUser ({ name, age, email = 'default@example.com' }: Person) -> Person
+137-140: function fetchData (url: string) -> Promise<any>
+143-146: function fetchUser (id: ID) -> Promise<Person | null>
+152-154: function format (value: string | number | boolean) -> string
+157-157: function add (a: number, b: number) -> number
+158-158: function multiply (a: number, b: number) -> number
+161-181: class Circle implements Shape
+165-168: function Circle.constructor (name: string, radius: number)
+170-172: function Circle.draw () -> void
+174-176: function Circle.getArea () -> number
+178-180: function Circle.perimeter () -> number
+184-196: class Animal
+187-189: function Animal.constructor (name: string)
+193-195: function Animal.move () -> void
+199-214: class Dog inherits Animal
+202-205: function Dog.constructor (name: string, breed: string)
+207-209: function Dog.makeSound () -> void
+211-213: function Dog.getBreed () -> string
+217-231: class Box
+220-222: function Box.constructor (content: T)
+224-226: function Box.getContent () -> T
+228-230: function Box.setContent (content: T) -> void
+234-264: class BankAccount
+239-243: function BankAccount.constructor (owner: string, accountNumber: string, initialBalance: number = 0)
+245-249: function BankAccount.deposit (amount: number) -> void
+251-255: function BankAccount.withdraw (amount: number) -> void
+257-259: function BankAccount.getBalance () -> number
+261-263: function BankAccount.getOwner () -> string
+267-284: class SavingsAccount inherits BankAccount
+270-273: function SavingsAccount.constructor (owner: string, accountNumber: string, interestRate: number)
+275-279: function SavingsAccount.applyInterest () -> void
+281-283: function SavingsAccount.getInterestRate () -> number
+287-290: interface ReadonlyUser
+293-305: class Config
+294-294: constant Config.apiUrl
+297-300: function Config.constructor (apiUrl: string, apiKey: string)
+302-304: function Config.getKey () -> string
+308-330: class Temperature
+311-313: function Temperature.constructor (celsius: number = 0)
+315-317: function Temperature.celsius () -> number
+319-321: function Temperature.celsius (value: number)
+323-325: function Temperature.fahrenheit () -> number
+327-329: function Temperature.fahrenheit (value: number)
+333-347: class Utility
+336-338: function Utility.constructor ()
+340-342: function Utility.getInstanceCount () -> number
+344-346: function Utility.isEven (n: number) -> boolean
+350-353: function sealed (constructor: Function)
+355-360: class SealedClass
+357-359: function SealedClass.constructor ()
+363-372: function log (target: any, propertyKey: string, descriptor: PropertyDescriptor)
+366-371: function value (...args: any[])
+374-379: class Logger
+376-378: function Logger.logMessage (message: string) -> void
+397-416: namespace Geometry
+398-401: interface Point
+403-405: function distance (p1: Point, p2: Point) -> number
+407-413: class Circle
+408-408: function Circle.constructor (public center: Point, public radius: number)
+410-412: function Circle.getArea () -> number
+427-495: function demonstrateAll () -> void

@@ -1,0 +1,25 @@
+5: import stdio.h from stdio.h
+6: import stdlib.h from stdlib.h
+7: import string.h from string.h
+10-10: macro MAX_SIZE
+11-11: macro PI
+12-12: macro SQUARE
+15-15: macro MAX
+19-19: macro LOG
+21-21: macro LOG
+25-29: enum Color
+31-35: enum Priority
+38-42: struct Person
+44-47: struct Circle
+50-50: type_alias CompareFunc
+61-63: function add (int a, int b) -> int
+65-67: function multiply (int a, int b) -> int
+69-71: function calculate_area (double radius) -> double
+73-75: function print_person (Person* p) -> void
+78-82: function swap (int* a, int* b) -> void
+85-92: function create_person (const char* name, int age) -> Person*
+95-97: function compare_ints (const void* a, const void* b) -> int
+99-101: function sort_array (int* arr, int size, CompareFunc compare) -> void
+104-112: function demonstrate_nested () -> void
+107-109: function inner (int x) -> int
+115-150: function main () -> int
