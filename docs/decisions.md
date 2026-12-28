@@ -263,12 +263,42 @@ An index records the schema version it was written with (`schema_version` in
 `metadata`). When a database written with another version is opened, its index
 tables — files, entities, relationships, references, imports, the manifest, the
 vectors, the embedding cache and the index's metadata — are dropped and made again,
-empty, and the next scan fills them. The Context Graph's notes are kept.
+empty, and the next scan fills them. The Context Graph's notes, and what says with whom
+they are shared, are kept.
 
 **Why:** the index is derived data: a scan rebuilds it exactly. Upgrading it in
 place would need a migration per change, and a partial upgrade risks rows that this
 build reads differently from the build that wrote them. Notes are what a user or
 an agent wrote, so they are never dropped with the index.
+
+### Notes are shared through a folder
+
+`devscriptor context share` shares the Context Graph notes of a project, and only
+those, through a folder, as files of changes that
+[sqlite-sync](https://github.com/sqliteai/sqlite-sync) merges
+(`crates/core/src/context_graph/sharing/`).
+
+**Why notes only:** the rest of the index is derived from a checkout, and a scan makes
+it anew in seconds. Two people's indexes differ because their code does; merged, they
+would describe a tree nobody has. Notes are the one part that is written, not derived,
+and that is worth having from others.
+
+**Why a folder:** sqlite-sync's own transport needs a hosted backend and an account.
+Devscriptor makes no network calls with a user's data, and a folder gives a team the
+same: it already has a drive, a synchronizer or a repository with the right people in
+it. The files are append-only, one directory for each writer, so any of these carries
+them without a conflict.
+
+**Why a copy:** the extension needs tables with text keys and default values, puts
+triggers on them, and every connection that writes to them must have it loaded. In the
+index that would exclude older versions of Devscriptor and every other tool. So the
+tables it replicates are in a database of their own beside the index, and a
+synchronization carries differences from one to the other. It compares both with what
+they held at the end of the last one, so that a change on either side is told from a
+change on the other, and one that was interrupted is made good by the next.
+
+**Why no tool:** what leaves the machine is the user's to decide, not that of an agent
+that may have read something that asks for it.
 
 ### Relationship types are canonical
 

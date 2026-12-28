@@ -1,11 +1,12 @@
 //! Context graph command implementation
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use devscriptor_core::context_graph::{
-    ContextConfig, ContextGraphManager, ContextNote, EntityLinkSpec, PruneStatistics,
+    ContextConfig, ContextGraphManager, ContextNote, EntityLinkSpec, PruneStatistics, Synced,
 };
 use devscriptor_core::database::Database;
 
@@ -77,12 +78,190 @@ pub enum ContextCommands {
         /// Concept name
         concept: String,
     },
+    /// Share a project's notes with others through a folder
+    Share {
+        /// A new or empty folder that the others reach, too, or one that notes
+        /// are shared through already
+        folder: PathBuf,
+        /// The project whose notes are shared [default: the one in the current
+        /// directory]
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        /// Share the notes that do not say which project they are of, too
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop sharing notes; every one stays where it is
+    Unshare {
+        /// The folder they are shared through, or the project they are of
+        /// [default: the project in the current directory]
+        path: Option<PathBuf>,
+    },
+    /// Exchange notes with those who share them
+    Sync,
+}
+
+/// The exchange of shared notes that a command begins or ends with: what goes
+/// wrong is a warning, and the notes here are there all the same.
+async fn exchange(manager: &ContextGraphManager) -> Result<()> {
+    for (share, synced) in manager.sharing().sync().await? {
+        let problems = match synced {
+            Ok(synced) => synced.problems,
+            Err(e) => vec![e.to_string()],
+        };
+        warn(&share.folder, &problems);
+    }
+    Ok(())
+}
+
+fn warn(folder: &Path, problems: &[String]) {
+    for problem in problems {
+        eprintln!(
+            "Warning: notes shared through {}: {problem}",
+            folder.display()
+        );
+    }
+}
+
+/// What an exchange did, in words.
+fn exchanged(synced: &Synced) -> String {
+    let received: Vec<String> = [
+        (synced.added, "new"),
+        (synced.changed, "changed"),
+        (synced.deleted, "deleted"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    let received = if received.is_empty() {
+        "nothing new".to_string()
+    } else {
+        received.join(", ")
+    };
+    format!("{} sent; from the others {received}", synced.sent)
+}
+
+/// Exchange the notes shared through `folder`, or through every one, and say
+/// what that did.
+async fn sync(manager: &ContextGraphManager, folder: Option<&Path>) -> Result<()> {
+    let mut failed = Vec::new();
+    for (share, synced) in manager.sharing().sync().await? {
+        if folder.is_some_and(|folder| folder != share.folder) {
+            continue;
+        }
+        match synced {
+            Ok(synced) => {
+                println!("{}: {}", share.folder.display(), exchanged(&synced));
+                warn(&share.folder, &synced.problems);
+            }
+            Err(e) => {
+                warn(&share.folder, &[e.to_string()]);
+                failed.push(share.folder.display().to_string());
+            }
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!("no notes were exchanged through {}", failed.join(", "))
+}
+
+async fn share(
+    db: &Database,
+    manager: &ContextGraphManager,
+    folder: &Path,
+    project: Option<PathBuf>,
+    all: bool,
+) -> Result<()> {
+    let sharing = manager.sharing();
+    let project = match project {
+        Some(project) => dunce::canonicalize(&project)
+            .with_context(|| format!("no project at {}", project.display()))?,
+        None => sharing.project_at(&std::env::current_dir()?).await?,
+    };
+    let (share, left) = sharing.share(folder, &project, all).await?;
+    println!(
+        "The notes of {} in {} are shared through {}",
+        project.display(),
+        dunce::canonicalize(db.path())
+            .unwrap_or_else(|_| PathBuf::from(db.path()))
+            .display(),
+        share.folder.display()
+    );
+    if left > 0 {
+        println!(
+            "Not shared, as they do not say which project they are of: {left} of the notes. With \
+             `--all` they are, too."
+        );
+    }
+    #[cfg(feature = "mcp")]
+    hint_at_the_servers_database(db);
+    sync(manager, Some(&share.folder)).await
+}
+
+/// Say where the MCP server keeps the notes of agents, when that is not `db`.
+#[cfg(feature = "mcp")]
+fn hint_at_the_servers_database(db: &Database) {
+    let of_servers = devscriptor_mcp::DevscriptorServerState::default_db_path();
+    if of_servers.exists()
+        && dunce::canonicalize(&of_servers).ok() != dunce::canonicalize(db.path()).ok()
+    {
+        println!(
+            "The MCP server keeps the notes of agents in {0} unless it is given another database; \
+             `devscriptor --database {0} context share` shares those",
+            of_servers.display()
+        );
+    }
+}
+
+async fn unshare(manager: &ContextGraphManager, path: Option<PathBuf>) -> Result<()> {
+    let sharing = manager.sharing();
+    let path = match path {
+        Some(path) => path,
+        None => sharing.project_at(&std::env::current_dir()?).await?,
+    };
+    let ended = sharing.unshare(&path).await?;
+    if ended.is_empty() {
+        println!("No notes are shared through, or of, {}.", path.display());
+    }
+    for share in ended {
+        for project in share.projects {
+            println!(
+                "The notes of {} are no longer shared through {}",
+                project.display(),
+                share.folder.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Execute context graph commands
 pub async fn execute(db: Arc<Database>, command: ContextCommands) -> Result<()> {
     let config = ContextConfig::default();
-    let manager = ContextGraphManager::new(db, config);
+    let directory = std::env::current_dir().and_then(dunce::canonicalize).ok();
+    let manager =
+        ContextGraphManager::new(Arc::clone(&db), config).in_workspace(directory.as_deref());
+    let writes = match command {
+        ContextCommands::Share {
+            folder,
+            project,
+            all,
+        } => return share(&db, &manager, &folder, project, all).await,
+        ContextCommands::Unshare { path } => return unshare(&manager, path).await,
+        ContextCommands::Sync => {
+            if manager.sharing().shares().await?.is_empty() {
+                println!("No notes are shared; `devscriptor context share <FOLDER>` shares them.");
+            }
+            return sync(&manager, None).await;
+        }
+        ContextCommands::Add { .. }
+        | ContextCommands::Delete { .. }
+        | ContextCommands::Prune { dry_run: false, .. } => true,
+        _ => false,
+    };
+    exchange(&manager).await?;
 
     match command {
         ContextCommands::Add {
@@ -221,6 +400,11 @@ pub async fn execute(db: Arc<Database>, command: ContextCommands) -> Result<()> 
                 }
             }
         }
+        ContextCommands::Share { .. } | ContextCommands::Unshare { .. } | ContextCommands::Sync => {
+        }
+    }
+    if writes {
+        exchange(&manager).await?;
     }
 
     Ok(())

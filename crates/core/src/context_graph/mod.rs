@@ -8,6 +8,7 @@ mod linker;
 mod manager;
 mod operations;
 mod search;
+mod sharing;
 
 pub use entities::{
     ConceptLink, ConceptLinkSpec, ContextNote, ContextSearchResult, EntityLink, EntityLinkSpec,
@@ -15,8 +16,9 @@ pub use entities::{
 };
 pub use linker::NoteLinker;
 pub use manager::ContextGraphManager;
-pub use operations::{ContextOperations, PruneStatistics};
+pub use operations::{ContextOperations, NoteStatistics, PruneStatistics};
 pub use search::ContextSearch;
+pub use sharing::{NoteSharing, Share, Synced, copies_of};
 
 use crate::error::Result;
 
@@ -65,7 +67,9 @@ pub fn initialize_context_tables_on_conn(conn: &rusqlite::Connection) -> Result<
             effective_until TIMESTAMP,
             tags TEXT,
             structured_data TEXT,
-            metadata TEXT
+            metadata TEXT,
+            project TEXT,            -- the directory of the project it is of
+            uid TEXT                 -- its id where it is shared (`sharing`)
         );
 
         CREATE INDEX IF NOT EXISTS idx_context_notes_type ON context_notes(note_type);
@@ -110,6 +114,7 @@ pub fn initialize_context_tables_on_conn(conn: &rusqlite::Connection) -> Result<
             file_path TEXT,
             link_type TEXT DEFAULT 'references',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            uid TEXT,
             FOREIGN KEY (context_note_id) REFERENCES context_notes(id) ON DELETE CASCADE
         );
 
@@ -125,13 +130,59 @@ pub fn initialize_context_tables_on_conn(conn: &rusqlite::Connection) -> Result<
             concept_path TEXT,
             link_type TEXT DEFAULT 'references',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            uid TEXT,
             FOREIGN KEY (context_note_id) REFERENCES context_notes(id) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_concept_links_note ON context_concept_links(context_note_id);
         CREATE INDEX IF NOT EXISTS idx_concept_links_name ON context_concept_links(concept_name);
+
+        -- The folders notes are shared through (`sharing`): the projects whose
+        -- notes are, the id of the copy of them, and how many times what came
+        -- from others changed them.
+        CREATE TABLE IF NOT EXISTS context_shares (
+            folder TEXT PRIMARY KEY,
+            projects TEXT NOT NULL,
+            copy TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 0
+        );
         "#,
     )?;
+    add_missing_columns(conn)
+}
+
+/// The columns a database may lack that was written before they were added.
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("context_notes", "project"),
+    ("context_notes", "uid"),
+    ("context_entity_links", "uid"),
+    ("context_concept_links", "uid"),
+];
+
+fn add_missing_columns(conn: &rusqlite::Connection) -> Result<()> {
+    let missing = || -> Result<Vec<&(&str, &str)>> {
+        let mut missing = Vec::new();
+        for added in ADDED_COLUMNS {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [added.0, added.1],
+                |row| row.get(0),
+            )?;
+            if !present {
+                missing.push(added);
+            }
+        }
+        Ok(missing)
+    };
+    if missing()?.is_empty() {
+        return Ok(());
+    }
+    // Another process may be opening the database, too.
+    let tx = crate::database::operations::begin_write_transaction(conn)?;
+    for (table, column) in missing()? {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

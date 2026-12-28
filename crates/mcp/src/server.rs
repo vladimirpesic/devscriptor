@@ -307,7 +307,8 @@ impl DevscriptorServerState {
             database.clone(),
             context_config,
             embedding_service.clone(),
-        );
+        )
+        .in_workspace(project.workspace());
 
         // Enable on-demand embedding so `semantic_search` embeds BM25 candidates
         // (cache-first) that lack vectors before the dense channel runs. Without

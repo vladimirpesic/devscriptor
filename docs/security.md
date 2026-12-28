@@ -8,6 +8,7 @@ loads anything, what it reads, who may talk to its server, and where it uses
 - [SQLite extensions](#sqlite-extensions)
 - [What is verified before use](#what-is-verified-before-use)
 - [File access](#file-access)
+- [Shared notes](#shared-notes)
 - [The shared server's endpoint](#the-shared-servers-endpoint)
 - [Language servers](#language-servers)
 - [Git](#git)
@@ -25,12 +26,13 @@ what to include.
 
 ## SQLite extensions
 
-Devscriptor uses three pieces of SQLite functionality that are commonly shipped as
+Devscriptor uses four pieces of SQLite functionality that are commonly shipped as
 extensions:
 
 - **sqlite-vec** (`vec0`) — vector search, for semantic code search
 - **FTS5** — full-text search
 - **JSON1** — JSON processing
+- **sqlite-sync** (`cloudsync`) — merging the notes that are shared through a folder
 
 **Devscriptor never loads an extension from disk.** SQLite's dynamic-extension API
 is never enabled: the codebase contains no call to `enable_load_extension`,
@@ -45,6 +47,10 @@ extension binary at runtime. Instead:
    `dlopen`ed.
 2. **FTS5 and JSON1** are compiled into the SQLite that `rusqlite` bundles
    (`features = ["bundled", …]`). They are part of the binary, not separate files.
+3. **sqlite-sync** is compiled from its sources in
+   [`crates/sqlite-sync/vendor/`](../crates/sqlite-sync/vendor/README.md), without its
+   network part. It is loaded into one kind of connection only: that to a copy of the
+   shared notes, never the one to the index. Nothing uses it until notes are shared.
 
 The trust boundary is therefore the Devscriptor binary and the crates it was built
 from, the same boundary as every other dependency. There is no separate extension
@@ -103,6 +109,20 @@ outside the allow-list and never opened.
 The MCP file tools (`describe_file`, `describe_modification`,
 `validate_file_edit`) read only files under the server's working directory or the
 database's directory, or files already indexed; any other path is rejected.
+
+## Shared notes
+
+Notes that are [shared through a folder](context-graph.md#sharing-notes) are written by
+others, and agents read them. Whoever can write to the folder can give every agent of
+the team a text to read, as whoever can commit to the repository can with a comment:
+share notes only with people you trust with the code.
+
+What the folder's files can do ends at the notes. A file is read only if it begins as one
+of notes, its size and hash are right and it is no larger than 64 MiB; its contents are
+merged in the copy, a database of its own; and from there only the columns of notes and
+links are taken over, as values. A path from another machine is one relative to the
+project: one that leads out of it is not resolved. The hash finds damage, not forgery, and
+the files are not encrypted, so what protects the folder is who may use it.
 
 ## The shared server's endpoint
 

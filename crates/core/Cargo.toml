@@ -48,6 +48,8 @@ rusqlite = { workspace = true }
 sqlite-vec = { workspace = true }
 r2d2 = { workspace = true }
 r2d2_sqlite = { workspace = true }
+# Keeps the shared notes of several indexes in step (context_graph/sharing).
+devscriptor-sqlite-sync = { path = "../sqlite-sync" }
 
 # Embeddings — pure-Rust tract + tokenizers (see workspace Cargo.toml).
 tract-onnx = { workspace = true }

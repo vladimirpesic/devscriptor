@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::context_graph::{ContextConfig, ContextNote, NoteStatus};
 use crate::database::Database;
+use crate::database::operations::begin_write_transaction;
 use crate::error::Result;
 
 /// Updates that can be applied to a note
@@ -439,20 +440,21 @@ impl ContextOperations {
     ///
     /// # Errors
     /// Returns an error if database operations fail
-    /// Compute cutoff date strings for pruning.
-    ///
-    /// Returns `(archive_cutoff, delete_cutoff)` where delete_cutoff is 2× max_age_days.
-    fn compute_prune_cutoffs(max_age_days: u32) -> (String, String) {
-        let now = time::OffsetDateTime::now_utc();
-        let cutoff = now - time::Duration::days(i64::from(max_age_days));
-        let cutoff_str = cutoff
-            .format(&time::format_description::well_known::Iso8601::DEFAULT)
-            .unwrap_or_else(|_| cutoff.to_string());
-        let delete_cutoff = now - time::Duration::days(i64::from(max_age_days) * 2);
-        let delete_cutoff_str = delete_cutoff
-            .format(&time::format_description::well_known::Iso8601::DEFAULT)
-            .unwrap_or_else(|_| delete_cutoff.to_string());
-        (cutoff_str, delete_cutoff_str)
+    /// The times before which pruning archives an active note and deletes an
+    /// archived one, which is twice as long ago, as notes give theirs.
+    fn prune_cutoffs(
+        conn: &rusqlite::Connection,
+        max_age_days: u32,
+    ) -> rusqlite::Result<(String, String)> {
+        // A time further back than SQLite counts is before every note's.
+        conn.query_row(
+            "SELECT COALESCE(datetime('now', ?1), ''), COALESCE(datetime('now', ?2), '')",
+            [
+                format!("-{max_age_days} days"),
+                format!("-{} days", u64::from(max_age_days) * 2),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Prune context notes older than `max_age_days`.
@@ -483,7 +485,7 @@ impl ContextOperations {
 
         let result = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let (cutoff_str, delete_cutoff_str) = Self::compute_prune_cutoffs(max_age_days);
+            let (cutoff_str, delete_cutoff_str) = Self::prune_cutoffs(&conn, max_age_days)?;
 
             if dry_run {
                 // Count notes that would be archived by the age pass.
@@ -509,13 +511,21 @@ impl ContextOperations {
                     None => 0,
                 };
 
+                let deleted: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM context_notes
+                     WHERE updated_at < ?1 AND status = 'archived'",
+                    [&delete_cutoff_str],
+                    |row| row.get(0),
+                )?;
+
                 Ok::<(usize, usize), crate::error::Error>((
                     usize::try_from(aged + capped).unwrap_or(0),
-                    0,
+                    usize::try_from(deleted).unwrap_or(0),
                 ))
             } else {
+                let tx = begin_write_transaction(&conn)?;
                 // Archive old active notes
-                let mut archived = conn.execute(
+                let mut archived = tx.execute(
                     "UPDATE context_notes
                      SET status = 'archived', updated_at = datetime('now')
                      WHERE updated_at < ?1 AND status = 'active'",
@@ -524,7 +534,7 @@ impl ContextOperations {
 
                 // Cap the retained active notes, archiving the lowest-ranked surplus.
                 if let Some(limit) = max_notes {
-                    archived += conn.execute(
+                    archived += tx.execute(
                         "UPDATE context_notes
                          SET status = 'archived', updated_at = datetime('now')
                          WHERE id IN (
@@ -538,11 +548,12 @@ impl ContextOperations {
                 }
 
                 // Delete very old archived notes (older than 2x max_age)
-                let deleted = conn.execute(
+                let deleted = tx.execute(
                     "DELETE FROM context_notes
                      WHERE updated_at < ?1 AND status = 'archived'",
                     [&delete_cutoff_str],
                 )?;
+                tx.commit()?;
 
                 Ok((archived, deleted))
             }
@@ -569,7 +580,7 @@ impl ContextOperations {
 
         let stats = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let (cutoff_str, delete_cutoff_str) = Self::compute_prune_cutoffs(max_age_days);
+            let (cutoff_str, delete_cutoff_str) = Self::prune_cutoffs(&conn, max_age_days)?;
 
             // Total notes
             let total: i64 =
@@ -624,11 +635,53 @@ impl ContextOperations {
         Ok(stats)
     }
 
+    /// How many notes there are, of which types, and their average priority.
+    ///
+    /// # Errors
+    /// Returns an error if database operations fail
+    pub async fn statistics(&self) -> Result<NoteStatistics> {
+        let pool = self.database.conn_pool().clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            let mut types = conn.prepare(
+                "SELECT note_type, COUNT(*), TOTAL(priority) FROM context_notes GROUP BY note_type",
+            )?;
+            let mut rows = types.query([])?;
+            let mut statistics = NoteStatistics::default();
+            let mut priorities = 0.0;
+            while let Some(row) = rows.next()? {
+                let count = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+                statistics.total += count;
+                statistics.by_type.insert(row.get(0)?, count);
+                priorities += row.get::<_, f64>(2)?;
+            }
+            if statistics.total > 0 {
+                #[allow(clippy::cast_precision_loss)]
+                let total = statistics.total as f64;
+                statistics.average_priority = Some(priorities / total);
+            }
+            Ok(statistics)
+        })
+        .await
+        .map_err(|e| crate::error::Error::task_join("count notes", e))?
+    }
+
     /// Get the configuration
     #[must_use]
     pub const fn config(&self) -> &ContextConfig {
         &self.config
     }
+}
+
+/// What the notes are, counted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NoteStatistics {
+    /// How many there are.
+    pub total: usize,
+    /// How many of each type, by its name.
+    pub by_type: std::collections::BTreeMap<String, usize>,
+    /// The average of their priorities; none without a note.
+    pub average_priority: Option<f64>,
 }
 
 /// Statistics for pruning operations

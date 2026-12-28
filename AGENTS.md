@@ -1,9 +1,10 @@
 # Working on Devscriptor
 
-Devscriptor is a Cargo workspace of four crates — `devscriptor-core` (parsing, the
+Devscriptor is a Cargo workspace of five crates — `devscriptor-core` (parsing, the
 database, the pipeline, search, embeddings, analysis), `devscriptor-lsp`
 (language-server detection, installation and the LSP bridge), `devscriptor-mcp`
-(the MCP server and its tools) and `devscriptor-cli` (the `devscriptor` binary) —
+(the MCP server and its tools), `devscriptor-cli` (the `devscriptor` binary) and
+`devscriptor-sqlite-sync` (the vendored SQLite extension that merges shared notes) —
 plus a VS Code extension in `vscode-extension/`. [docs/architecture.md](docs/architecture.md)
 describes how they fit together, and [docs/decisions.md](docs/decisions.md) why.
 
@@ -31,7 +32,7 @@ ignored suites.
 - **stdout belongs to the protocol** in `devscriptor mcp`: log with `tracing`
   (stderr), never `println!`, on an MCP code path.
 - **Extraction changes** update the golden sidecars deliberately:
-  `cargo test -p devscriptor-core --test golden_corpus -- --ignored generate_golden_sidecars`,
+  `cargo test -p devscriptor-core --test golden_corpus -- --ignored write_the_listings`,
   then review the changed entity lists before committing them.
   What an extraction or resolution change does in each language shows in
   `crates/core/tests/accuracy/gaps.txt`, which
@@ -48,6 +49,7 @@ ignored suites.
 | Parsing | `tree-sitter` and one `tree-sitter-*` crate per grammar | 0.27 (26 grammar crates, 27 parsers) |
 | Database | `rusqlite`, with SQLite bundled | 0.41 |
 | Vector search | `sqlite-vec` | 0.1 |
+| Merging shared notes | sqlite-sync, built from `crates/sqlite-sync/vendor/` | 1.2.4 |
 | Embeddings | `tract-onnx`, pure-Rust ONNX inference | 0.23 |
 | Matrix threads | `tract-linalg` with `multithread-mm` (rayon) | 0.23 |
 | Async runtime | `tokio` | 1 |

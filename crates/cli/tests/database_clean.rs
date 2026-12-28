@@ -12,12 +12,14 @@ use std::path::Path;
 
 use devscriptor_cli::commands::database::clean;
 
-/// Create a database file with its SQLite `-wal` / `-shm` sidecars.
+/// Create a database file with its SQLite `-wal` / `-shm` sidecars and a copy of
+/// its shared notes.
 fn make_db(dir: &Path) -> std::path::PathBuf {
     let db = dir.join("test.db");
     std::fs::write(&db, b"not really sqlite, clean() never opens it").unwrap();
     std::fs::write(dir.join("test.db-wal"), b"wal").unwrap();
     std::fs::write(dir.join("test.db-shm"), b"shm").unwrap();
+    std::fs::write(dir.join("test.db-notes-0123456789ab"), b"a copy").unwrap();
     db
 }
 
@@ -25,6 +27,10 @@ fn assert_all_gone(dir: &Path, db: &Path) {
     assert!(!db.exists(), "database survived clean");
     assert!(!dir.join("test.db-wal").exists(), "-wal survived clean");
     assert!(!dir.join("test.db-shm").exists(), "-shm survived clean");
+    assert!(
+        !dir.join("test.db-notes-0123456789ab").exists(),
+        "a copy of the shared notes survived clean"
+    );
     assert!(
         !dir.join("test.db.lock").exists(),
         "advisory lock file was left behind"

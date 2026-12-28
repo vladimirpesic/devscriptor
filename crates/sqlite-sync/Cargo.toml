@@ -1,0 +1,25 @@
+[package]
+name = "devscriptor-sqlite-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+# This crate's own code; the sources in vendor/ keep the licenses beside them.
+license.workspace = true
+description = "The SQLite extension sqlite-sync, built from source for one connection at a time"
+repository.workspace = true
+publish = false
+
+[dependencies]
+rusqlite = { workspace = true }
+# Not used in code: its build script tells this one's where `sqlite3.h` is.
+libsqlite3-sys = { workspace = true }
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+getrandom = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[lints.rust]
+missing_docs = "warn"

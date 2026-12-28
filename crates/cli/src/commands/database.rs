@@ -147,6 +147,18 @@ pub async fn clean(database: PathBuf) -> Result<()> {
         }
     }
 
+    // The copies of the notes that were shared from it go with it. What the
+    // others have, and the folders hold, stays.
+    for (at, path) in devscriptor_core::context_graph::copies_of(&database)
+        .into_iter()
+        .enumerate()
+    {
+        let trash = trash_dir.path().join(format!("trash-notes-{at}"));
+        if let Err(e) = tokio::fs::rename(&path, trash).await {
+            tracing::warn!("Failed to remove {}: {e}", path.display());
+        }
+    }
+
     // trash_dir is automatically deleted when it goes out of scope.
     // Release the lock and remove the lock file so it doesn't accumulate.
     // The lock must be released before removal on Windows, where open

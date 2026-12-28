@@ -22,8 +22,12 @@ network, and where Devscriptor keeps its data.
   stdin and stdout.
 - **No telemetry**: no usage data is collected or transmitted.
 
-Your source code, its embeddings and your Context Graph notes never leave your
-machine.
+Your source code and its embeddings never leave your machine, and neither do your
+Context Graph notes, unless you [share them](context-graph.md#sharing-notes): then
+Devscriptor writes the notes of the project you name to the folder you name, which can
+be on a network drive or be carried to other machines by a synchronizer or by Git.
+Devscriptor itself makes no network call for it, and shares nothing until you run
+`devscriptor context share`; no MCP tool can.
 
 ## Network activity
 
@@ -83,6 +87,7 @@ carries nothing else.
 | Scanning, parsing, indexing | Never |
 | Keyword and vector search, analysis | Never |
 | Embedding inference | Never, once the model is cached |
+| Sharing notes | Never from Devscriptor (it writes files to the folder you name) |
 | LSP features | Never from Devscriptor (language servers are separate programs; see below) |
 | Model download | Once, the first time the model is needed |
 | Language server installation | Only on an explicit `lsp setup` or `lsp_arch_setup` |
@@ -133,7 +138,7 @@ and the user data directory on every platform.
 | --- | --- |
 | Analysis database (CLI) | `./devscriptor.db` in the working directory, or `--database` |
 | Analysis database (`devscriptor mcp` and `serve`) | `default.db` in the user data directory — `~/.local/share/devscriptor/` on Linux, `~/Library/Application Support/devscriptor/` on macOS, `%LOCALAPPDATA%\devscriptor\` on Windows — or `--database` |
-| Context Graph notes | Inside the analysis database |
+| Context Graph notes | Inside the analysis database; [shared](context-graph.md#sharing-notes) ones also in a copy beside it (`<database>-notes-<id>`) and, not encrypted, in the folder you share them through |
 | Embedding model | `<cache>/devscriptor/models/jina-embeddings-v2-base-code/` |
 | Installed language servers | `<cache>/devscriptor/lsp-servers/<id>/` |
 | Language servers' state | `<cache>/devscriptor/`: the compilation databases written for clangd (`clangd/`), kotlin-lsp's indexes (`kotlin-lsp/`) |

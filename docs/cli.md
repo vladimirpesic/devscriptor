@@ -494,7 +494,9 @@ Drop all data and start fresh.
 devscriptor clean
 ```
 
-Removes the database file (`--database`, default `devscriptor.db`) with its `-wal`/`-shm` files.
+Removes the database file (`--database`, default `devscriptor.db`) with its `-wal`/`-shm` files
+and its copies of [shared notes](context-graph.md#sharing-notes), and with it every note. What is
+in the folders notes are shared through stays: `context share` brings those notes back.
 Does not affect the embedding model cache.
 
 ---
@@ -534,7 +536,8 @@ standards, reflections, …) linked to code entities and concepts. See
 devscriptor context <SUBCOMMAND>
 ```
 
-Subcommands: `add`, `list`, `search`, `show`, `delete`, `prune`, `entity`, `concept`.
+Subcommands: `add`, `list`, `search`, `show`, `delete`, `prune`, `entity`, `concept`, `share`,
+`unshare`, `sync`.
 
 - `add --title <T> --content <C> [--note-type <TYPE>] [--entities <UUIDs>] [--entity-type <TYPE>]` — add a note (optionally linked to entities).
 - `list [--limit <N>] [--offset <N>]` — list notes with pagination.
@@ -545,6 +548,17 @@ Subcommands: `add`, `list`, `search`, `show`, `delete`, `prune`, `entity`, `conc
   and delete notes archived for more than twice that.
 - `entity <ENTITY_TYPE>` — list notes linked to a given entity type.
 - `concept <CONCEPT>` — list notes linked to a concept.
+- `share <FOLDER> [--project <DIR>] [--all]` — share a project's notes with others through a
+  folder that all of them reach. `--project` defaults to the scanned project that holds the
+  working directory, else that directory; `--all` also shares notes that do not say which
+  project they are of.
+- `unshare [<FOLDER or DIR>]` — stop sharing notes through a folder, or those of a project
+  (default: the one in the working directory). Every note stays where it is.
+- `sync` — exchange shared notes and say what that did; fails if a folder cannot be used.
+
+Once notes are shared, the other subcommands exchange them, too: before they read, and after
+they write. What goes wrong with that is a warning on stderr. See
+[Sharing Notes](context-graph.md#sharing-notes).
 
 ---
 

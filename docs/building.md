@@ -14,7 +14,7 @@
 ## Building from source
 
 Devscriptor needs Rust 1.95 or newer (edition 2024) and a C compiler, for the
-tree-sitter grammars and the bundled SQLite: `build-essential` on Linux, the Xcode
+tree-sitter grammars, the bundled SQLite and sqlite-sync: `build-essential` on Linux, the Xcode
 Command Line Tools on macOS, the Visual Studio C++ Build Tools on Windows. TLS is
 rustls, so no OpenSSL headers are needed.
 

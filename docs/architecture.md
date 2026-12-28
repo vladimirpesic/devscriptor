@@ -71,7 +71,8 @@ devscriptor/
 │   ├── core/        # Library: parsing, DB, pipeline, search
 │   ├── cli/         # devscriptor binary
 │   ├── mcp/         # Model Context Protocol server
-│   └── lsp/         # Language Server Protocol integration
+│   ├── lsp/         # Language Server Protocol integration
+│   └── sqlite-sync/ # The sqlite-sync extension, built into the binary
 └── vscode-extension/  # VS Code extension (TypeScript)
 ```
 
@@ -102,6 +103,7 @@ crates/core/src/
 │   └── test_code.rs            # Whether code is a test, by its file, name or decorator
 ├── config/                     # The project configuration (devscriptor.yaml), templates, stack detection
 ├── context_graph/              # Notes, entity/concept links, note search
+│   └── sharing/                # Notes shared through a folder: its files, and the copy they are merged in
 ├── graph/
 │   ├── resolve.rs              # Edges derived from stored references (rebuild_edges_for_sources)
 │   ├── typing.rs               # The type of what a call or use is made on, and which definition a type's name is of, followed through the files' type facts
@@ -721,6 +723,7 @@ the `devscriptor.yaml` at its scanned root (`DevscriptorServerState::pipeline_fo
 | `context_notes` / `context_notes_fts` | Context Graph notes and their FTS5 index |
 | `context_entity_links` / `context_concept_links` | Note→entity and note→concept links |
 | `note_vectors` | `vec0` table of the notes' embeddings |
+| `context_shares` | The folders notes are shared through, with the projects and the copy of each |
 
 ### Key Indexes
 

@@ -1,14 +1,20 @@
 //! Main orchestrator for Context Graph operations
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::context_graph::{
     ConceptLinkSpec, ContextConfig, ContextNote, ContextSearchResult, EntityLinkSpec,
     linker::NoteLinker,
     operations::{ContextOperations, NoteUpdates},
     search::ContextSearch,
+    sharing::{self, NoteSharing},
 };
+use rusqlite::{OptionalExtension, params};
+
 use crate::database::Database;
+use crate::database::operations::begin_write_transaction;
 use crate::embeddings::EmbeddingService;
 use crate::error::Result;
 
@@ -23,7 +29,50 @@ pub struct ContextGraphManager {
     search: ContextSearch,
     /// Link management
     linker: NoteLinker,
+    /// The folders notes are shared through
+    sharing: NoteSharing,
+    /// The directory the notes added are written in
+    workspace: Option<PathBuf>,
+    /// The last exchange through those folders, locked while there is one
+    exchanged: Arc<tokio::sync::Mutex<Option<Exchange>>>,
 }
+
+/// An exchange of notes with those who share them.
+struct Exchange {
+    ended: Instant,
+    /// What went wrong, by folder.
+    problems: Vec<(PathBuf, String)>,
+}
+
+/// `spec` with the name and the file of the entity whose id it gives, when it
+/// does not give them itself: by them the note is found once the entity's id is
+/// another's, and by those it is shared with, whose index has ids of its own.
+fn named(conn: &rusqlite::Connection, mut spec: EntityLinkSpec) -> Result<EntityLinkSpec> {
+    if let Some(id) = spec.entity_id.as_deref()
+        && (spec.entity_name.is_none() || spec.file_path.is_none())
+    {
+        let entity: Option<(String, String)> = conn
+            .query_row(
+                "SELECT name, file_path FROM entities WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((name, file)) = entity {
+            spec.entity_name.get_or_insert(name);
+            spec.file_path.get_or_insert(file);
+        }
+    }
+    Ok(spec)
+}
+
+/// How long a read of the notes takes those of others as they were exchanged
+/// last, before they are exchanged again.
+const EXCHANGE_EVERY: Duration = Duration::from_secs(10);
+
+/// How long a read or a write of notes waits for an exchange, which a folder on
+/// a slow drive can make long; it goes on without it then.
+const EXCHANGE_WAIT: Duration = Duration::from_secs(2);
 
 impl ContextGraphManager {
     /// Get a reference to the underlying database
@@ -46,6 +95,9 @@ impl ContextGraphManager {
             operations,
             search,
             linker,
+            sharing: NoteSharing::new(database),
+            workspace: None,
+            exchanged: Arc::default(),
         }
     }
 
@@ -70,7 +122,88 @@ impl ContextGraphManager {
             operations,
             search,
             linker,
+            sharing: NoteSharing::new(database),
+            workspace: None,
+            exchanged: Arc::default(),
         }
+    }
+
+    /// The manager, adding the notes that are written in the directory
+    /// `workspace`: they are of the project that holds it.
+    #[must_use]
+    pub fn in_workspace(mut self, workspace: Option<&Path>) -> Self {
+        self.workspace = workspace.map(Path::to_path_buf);
+        self
+    }
+
+    /// The folders notes are shared through.
+    #[must_use]
+    pub const fn sharing(&self) -> &NoteSharing {
+        &self.sharing
+    }
+
+    /// Before notes are read: exchange them with those who share them, unless
+    /// that was done a moment ago.
+    pub async fn exchange_before_reading(&self) {
+        self.exchange(EXCHANGE_EVERY).await;
+    }
+
+    /// After notes were written: exchange them with those who share them.
+    pub async fn exchange_after_writing(&self) {
+        self.exchange(Duration::ZERO).await;
+    }
+
+    /// Exchange notes through every folder, unless the last exchange ended less
+    /// than `within` ago. What goes wrong is logged and kept for
+    /// [`Self::exchange_problems`]: the notes here are there all the same.
+    async fn exchange(&self, within: Duration) {
+        let sharing = self.sharing.clone();
+        let exchanged = Arc::clone(&self.exchanged);
+        let exchange = tokio::spawn(async move {
+            let mut last = exchanged.lock().await;
+            if last
+                .as_ref()
+                .is_some_and(|last| last.ended.elapsed() < within)
+            {
+                return;
+            }
+            let mut problems = Vec::new();
+            match sharing.sync().await {
+                Ok(folders) => {
+                    for (share, synced) in folders {
+                        match synced {
+                            Ok(synced) => problems.extend(
+                                synced
+                                    .problems
+                                    .into_iter()
+                                    .map(|problem| (share.folder.clone(), problem)),
+                            ),
+                            Err(e) => problems.push((share.folder, e.to_string())),
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("Shared notes could not be exchanged: {e}"),
+            }
+            for (folder, problem) in &problems {
+                tracing::warn!("Notes shared through {}: {problem}", folder.display());
+            }
+            *last = Some(Exchange {
+                ended: Instant::now(),
+                problems,
+            });
+        });
+        if tokio::time::timeout(EXCHANGE_WAIT, exchange).await.is_err() {
+            tracing::debug!("Shared notes are still being exchanged");
+        }
+    }
+
+    /// What went wrong in the last exchange of shared notes, by folder.
+    pub async fn exchange_problems(&self) -> Vec<(PathBuf, String)> {
+        let exchanged = tokio::time::timeout(EXCHANGE_WAIT, self.exchanged.lock()).await;
+        exchanged
+            .ok()
+            .and_then(|last| last.as_ref().map(|last| last.problems.clone()))
+            .unwrap_or_default()
     }
 
     /// Add a new context note with optional links — **transactional**.
@@ -110,86 +243,75 @@ impl ContextGraphManager {
         let metadata = serde_json::to_string(&note.metadata)?;
         let related_entities = related_entities.unwrap_or_default();
         let related_concepts = related_concepts.unwrap_or_default();
+        let workspace = self.workspace.clone();
 
         let (note_id, entity_links, concept_links) =
             tokio::task::spawn_blocking(move || {
                 let conn = pool.get()?;
 
-                // BEGIN TRANSACTION
-                conn.execute("BEGIN", [])?;
+                let tx = begin_write_transaction(&conn)?;
+                let related_entities = related_entities
+                    .into_iter()
+                    .map(|spec| named(&tx, spec))
+                    .collect::<Result<Vec<_>>>()?;
+                let project = sharing::project_of(
+                    &tx,
+                    workspace.as_deref(),
+                    related_entities.iter().filter_map(|spec| spec.file_path.as_deref()),
+                )?;
+                tx.execute(
+                    "INSERT INTO context_notes (note_type, title, content, summary, author, priority, status, tags, structured_data, metadata, project)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        note_type,
+                        title,
+                        content,
+                        summary.unwrap_or_default(),
+                        author,
+                        priority,
+                        status,
+                        tags,
+                        structured,
+                        metadata,
+                        project,
+                    ],
+                )?;
+                let note_id = tx.last_insert_rowid();
 
-                let result: std::result::Result<(i64, Vec<i64>, Vec<i64>), crate::error::Error> = (|| {
-                    // Insert the note
-                    conn.execute(
-                        "INSERT INTO context_notes (note_type, title, content, summary, author, priority, status, tags, structured_data, metadata)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        [
-                            &note_type,
-                            &title,
-                            &content,
-                            &summary.unwrap_or_default(),
-                            &author,
-                            &priority.to_string(),
-                            &status,
-                            &tags,
-                            &structured,
-                            &metadata,
+                let mut entity_links = Vec::new();
+                for spec in related_entities {
+                    tx.execute(
+                        "INSERT INTO context_entity_links (context_note_id, entity_type, entity_id, entity_name, file_path, link_type)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            note_id,
+                            spec.entity_type,
+                            spec.entity_id.unwrap_or_default(),
+                            spec.entity_name.unwrap_or_default(),
+                            spec.file_path.unwrap_or_default(),
+                            spec.link_type,
                         ],
                     )?;
-
-                    let note_id = conn.last_insert_rowid();
-
-                    // Insert entity links
-                    let mut entity_links = Vec::new();
-                    for spec in related_entities {
-                        conn.execute(
-                            "INSERT INTO context_entity_links (context_note_id, entity_type, entity_id, entity_name, file_path, link_type)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            [
-                                &note_id.to_string(),
-                                &spec.entity_type,
-                                &spec.entity_id.unwrap_or_default(),
-                                &spec.entity_name.unwrap_or_default(),
-                                &spec.file_path.unwrap_or_default(),
-                                &spec.link_type,
-                            ],
-                        )?;
-                        entity_links.push(conn.last_insert_rowid());
-                    }
-
-                    // Insert concept links
-                    let mut concept_links = Vec::new();
-                    for spec in related_concepts {
-                        conn.execute(
-                            "INSERT INTO context_concept_links (context_note_id, concept_type, concept_name, concept_path, link_type)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            [
-                                &note_id.to_string(),
-                                &spec.concept_type,
-                                &spec.concept_name,
-                                &spec.concept_path.unwrap_or_default(),
-                                &spec.link_type,
-                            ],
-                        )?;
-                        concept_links.push(conn.last_insert_rowid());
-                    }
-
-                    Ok((note_id, entity_links, concept_links))
-                })();
-
-                // Commit or roll back based on result.
-                match result {
-                    Ok(vals) => {
-                        conn.execute("COMMIT", [])?;
-                        Ok(vals)
-                    }
-                    Err(e) => {
-                        if let Err(rollback_err) = conn.execute("ROLLBACK", []) {
-                            return Err(crate::error::Error::Database(rollback_err));
-                        }
-                        Err(e)
-                    }
+                    entity_links.push(tx.last_insert_rowid());
                 }
+
+                let mut concept_links = Vec::new();
+                for spec in related_concepts {
+                    tx.execute(
+                        "INSERT INTO context_concept_links (context_note_id, concept_type, concept_name, concept_path, link_type)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            note_id,
+                            spec.concept_type,
+                            spec.concept_name,
+                            spec.concept_path.unwrap_or_default(),
+                            spec.link_type,
+                        ],
+                    )?;
+                    concept_links.push(tx.last_insert_rowid());
+                }
+                tx.commit()?;
+                Ok::<_, crate::error::Error>((note_id, entity_links, concept_links))
             })
             .await
             .map_err(|e| crate::error::Error::task_join("blocking task", e))??;
@@ -431,6 +553,14 @@ impl ContextGraphManager {
         self.operations
             .prune_notes_capped(max_age_days, max_notes, dry_run)
             .await
+    }
+
+    /// How many notes there are, of which types, and their average priority.
+    ///
+    /// # Errors
+    /// Returns an error if database operations fail
+    pub async fn statistics(&self) -> Result<super::operations::NoteStatistics> {
+        self.operations.statistics().await
     }
 
     /// Get pruning statistics

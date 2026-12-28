@@ -72,6 +72,8 @@ tree-sitter-vue-next = "0.1"
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "serde_json", "uuid", "time", "functions"] }
 sqlite-vec = "0.1"
+# The version rusqlite uses: its build script says where `sqlite3.h` is.
+libsqlite3-sys = "0.39"
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"
 
@@ -193,6 +195,9 @@ hex = "0.4"
 dialoguer = "0.12"
 nix = { version = "0.31", features = ["process", "fs"] }
 libc = "0.2"
+# The version uuid uses.
+getrandom = "0.4"
+cc = "1"
 # The version tokio uses: no second copy.
 windows-sys = "0.61"
 

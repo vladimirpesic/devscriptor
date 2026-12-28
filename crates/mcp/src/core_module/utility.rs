@@ -62,7 +62,7 @@ impl CoreModule {
             }
         }
 
-        let manager = self.state.context_manager();
+        let manager = self.current_notes().await;
         let results = manager.search_notes(file_path, 10).await.map_err(|e| {
             ToolError::Internal(format!("Context search failed for '{file_path}': {e}"))
         })?;
@@ -123,7 +123,7 @@ impl CoreModule {
         info!("Querying with context: {}", query);
 
         if !force_broad_search {
-            let manager = self.state.context_manager();
+            let manager = self.current_notes().await;
             match manager.search_notes(query, 10).await {
                 Ok(context_results) if !context_results.is_empty() => {
                     let code_pointers: Vec<serde_json::Value> = context_results.iter().filter_map(|r| {

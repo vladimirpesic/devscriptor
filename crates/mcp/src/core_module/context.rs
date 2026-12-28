@@ -200,6 +200,7 @@ impl CoreModule {
             .await
         {
             Ok(result) => {
+                manager.exchange_after_writing().await;
                 let response = json!({
                     "success": true,
                     "note_id": result.note_id,
@@ -275,7 +276,7 @@ impl CoreModule {
             query, search_type
         );
 
-        let manager = self.state.context_manager();
+        let manager = self.current_notes().await;
         match manager
             .search_notes_with_type(query, top_k, search_type, &filters)
             .await
@@ -335,7 +336,7 @@ impl CoreModule {
             entity_type, entity_name, file_path
         );
 
-        let manager = self.state.context_manager();
+        let manager = self.current_notes().await;
         match manager
             .get_context_for_entity_filtered(entity_type, entity_name, file_path)
             .await
@@ -397,7 +398,7 @@ impl CoreModule {
             max_age_days, max_notes, dry_run
         );
 
-        let manager = self.state.context_manager();
+        let manager = self.current_notes().await;
 
         let stats_result = manager.get_prune_statistics(max_age_days).await;
         let prune_result = manager
@@ -406,6 +407,9 @@ impl CoreModule {
 
         match prune_result {
             Ok((archived, deleted)) => {
+                if !dry_run {
+                    manager.exchange_after_writing().await;
+                }
                 let stats =
                     stats_result.unwrap_or(devscriptor_core::context_graph::PruneStatistics {
                         total_notes: 0,
@@ -463,44 +467,39 @@ impl CoreModule {
     ) -> Result<ToolResult, ToolError> {
         info!("Getting context statistics");
 
-        let manager = self.state.context_manager();
-        match manager.list_notes(1000, 0).await {
-            Ok(notes) => {
-                use std::collections::HashMap;
-                let mut by_type: HashMap<String, usize> = HashMap::new();
-                let mut total_priority = 0u32;
-
-                for note in &notes {
-                    *by_type
-                        .entry(note.note_type.as_str().to_string())
-                        .or_insert(0) += 1;
-                    total_priority += note.priority as u32;
-                }
-
-                let avg_priority = if notes.is_empty() {
-                    5.0
-                } else {
-                    f64::from(total_priority) / notes.len() as f64
-                };
-
-                let response = json!({
-                    "total_notes": notes.len(),
-                    "notes_by_type": by_type,
-                    "average_priority": avg_priority,
-                });
-
-                ok_json(&response)
-            }
-            Err(e) => {
-                warn!("Get context statistics failed: {}", e);
-                let response = json!({
-                    "total_notes": 0,
-                    "notes_by_type": {},
-                    "average_priority": 5.0,
-                    "error": format!("{}", e),
-                });
-                ok_json(&response)
-            }
+        let manager = self.current_notes().await;
+        let statistics = manager.statistics().await.map_err(|e| {
+            warn!("Get context statistics failed: {}", e);
+            ToolError::from(e)
+        })?;
+        let mut response = json!({
+            "total_notes": statistics.total,
+            "notes_by_type": statistics.by_type,
+            "average_priority": statistics.average_priority.unwrap_or(5.0),
+        });
+        let shares = manager.sharing().shares().await.map_err(ToolError::from)?;
+        if !shares.is_empty() {
+            let problems = manager.exchange_problems().await;
+            response["shared_through"] = shares
+                .into_iter()
+                .map(|share| {
+                    let mut shared = json!({
+                        "folder": share.folder,
+                        "projects": share.projects,
+                    });
+                    let of_folder: Vec<&String> = problems
+                        .iter()
+                        .filter(|(folder, _)| *folder == share.folder)
+                        .map(|(_, problem)| problem)
+                        .collect();
+                    if !of_folder.is_empty() {
+                        shared["problems"] = json!(of_folder);
+                    }
+                    shared
+                })
+                .collect();
         }
+
+        ok_json(&response)
     }
 }

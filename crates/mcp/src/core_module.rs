@@ -5,6 +5,7 @@
 //!
 //! Split into domain-specific submodules under [`core_module/`][self].
 
+use devscriptor_core::context_graph::ContextGraphManager;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -692,13 +693,20 @@ impl CoreModule {
         Ok(answer)
     }
 
+    /// The Context Graph, with the notes that others have shared by now.
+    async fn current_notes(&self) -> &ContextGraphManager {
+        let notes = self.state.context_manager();
+        notes.exchange_before_reading().await;
+        notes
+    }
+
     /// The Context Graph notes `query` matches, at most [`NOTES_NAMED`], each
     /// as its type and title: enough to tell whether `search_context` would
     /// recall something worth reading. None when the graph holds no note it
     /// matches, or cannot be searched.
     async fn matching_notes(&self, query: &str) -> Vec<String> {
-        self.state
-            .context_manager()
+        self.current_notes()
+            .await
             .search_notes(query, NOTES_NAMED)
             .await
             .unwrap_or_default()

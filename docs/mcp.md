@@ -641,7 +641,14 @@ entities. See [Context Graph](context-graph.md) for the full reference.
 | `search_context` | `query`\*, `top_k`, `search_type`, `note_type`, `status`, `min_priority`, `max_content_length` | Search notes (keyword / semantic / hybrid) |
 | `get_related_context` | `entity_type`\*, `entity_name`, `file_path`, `max_content_length` | Notes linked to an entity |
 | `prune_context` | `max_age_days`, `max_notes`, `dry_run` | Archive old / surplus notes |
-| `get_context_statistics` | *(none)* | Context graph statistics |
+| `get_context_statistics` | *(none)* | Totals, counts by type, average priority, and the folders notes are shared through |
+
+Notes can be [shared](context-graph.md#sharing-notes) with others through a folder, which
+`devscriptor context share` sets up and no tool does. The tools that read notes then have
+those of the others, at most 10 seconds old, and what `add_context_note` and
+`prune_context` change is handed over. `get_context_statistics` reports it as
+`shared_through[]`, `{folder, projects, problems}`: `problems`, when there are any, are
+what kept the last exchange from being complete.
 
 ### File Context & Edit Validation (5)
 
