@@ -1856,7 +1856,7 @@ fn a_call_is_recorded_with_what_it_is_made_on_in_every_grammar() {
                 ("builder", Some("Cart::")),
                 ("owner", Some("Cart::builder()")),
                 ("build", Some("Cart.….owner()")),
-                ("assert", None),
+                ("assert", Some("!")),
                 ("find", None),
                 ("is_paid", Some("find()")),
                 ("is_new", Some("…")),

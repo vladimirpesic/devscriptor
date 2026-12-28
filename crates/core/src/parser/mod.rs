@@ -33,10 +33,12 @@ pub mod cache;
 pub mod cleaning;
 pub mod cross_file;
 pub mod entity_extraction;
+mod fsharp_comments;
 /// Cross-language import and dependency extraction.
 pub mod import_extraction;
 pub mod language_config;
 pub mod language_loader;
+mod macros;
 pub mod prose;
 pub mod python_comments;
 pub mod relationship_extraction;
@@ -189,18 +191,23 @@ impl TreeSitterParser {
     /// Synchronous file parser — no async or tokio runtime required.
     pub fn parse_file_sync(&self, path: &Path) -> Result<ParsedFile> {
         // Read content first so we can fall back to content sniffing for
-        // ambiguous extensions (.m = MATLAB vs. Objective-C).
+        // ambiguous extensions (.m = MATLAB vs. Objective-C, .h = C vs. C++).
         let content = self.read_file_content(path)?;
+        let extension = path.extension().and_then(|x| x.to_str());
         let language = self.detect_language(path).or_else(|e| {
             // For .m files whose filename gives no signal, sniff the content.
-            let is_m = path.extension().and_then(|x| x.to_str()) == Some("m");
-            if is_m && language_config::content_is_objc(&content) {
+            if extension == Some("m") && language_config::content_is_objc(&content) {
                 Ok("objc".to_string())
             } else {
                 Err(e)
             }
         })?;
-        self.parse_content_large_stack(&content, &language, path)
+        let language = if extension == Some("h") {
+            language_config::header_language(&content)
+        } else {
+            &language
+        };
+        self.parse_content_large_stack(&content, language, path)
     }
 
     /// Run [`Self::parse_content`] on a dedicated thread with a large stack
@@ -491,9 +498,36 @@ impl TreeSitterParser {
                 .map_err(|e| Error::Parser(format!("invalid parse ranges: {e}")))?;
         }
 
-        let tree = parser
-            .parse(content, None)
-            .ok_or_else(|| Error::Parser("Failed to parse content".to_string()))?;
+        // C's macros are no part of its grammar: the source is read without
+        // them, unless that leaves more of it unread (`macros`).
+        let without_macros = matches!(language, "c" | "cpp" | "cuda" | "objc" | "objective_c")
+            .then(|| macros::blanked(content))
+            .flatten();
+        let mut parse = |content: &str| {
+            parser
+                .parse(content, None)
+                .ok_or_else(|| Error::Parser("Failed to parse content".to_string()))
+        };
+        let (tree, macros_called) = match without_macros {
+            None => {
+                // F#'s are read with a comment at the end of a line taken for
+                // code (`fsharp_comments`).
+                let without_comments = (language == "fsharp")
+                    .then(|| fsharp_comments::blanked(content))
+                    .flatten();
+                let tree = parse(without_comments.as_deref().unwrap_or(content))?;
+                (tree, Vec::new())
+            }
+            Some(without) => {
+                let tree = parse(&without.content)?;
+                let unread = unread_bytes(tree.root_node());
+                let whole = (unread > 0).then(|| parse(content)).transpose()?;
+                match whole.filter(|whole| unread_bytes(whole.root_node()) < unread) {
+                    Some(whole) => (whole, Vec::new()),
+                    None => (tree, without.called),
+                }
+            }
+        };
 
         // Extract entities
         let mut entities = entity_extraction::extract_entities(
@@ -603,6 +637,7 @@ impl TreeSitterParser {
             });
         }
 
+        refs.extend(macro_calls(&entities, &macros_called));
         // The types each entity's signature names are references too; and a
         // reference made by an entity cleaning or validation dropped has no
         // source to resolve from.
@@ -845,6 +880,63 @@ impl ParsedFile {
             .filter(|e| e.entity_type() == type_name)
             .collect()
     }
+}
+
+/// The calls of the macros `called` (each with its line), of the innermost of
+/// `entities` around each, and of the macros that define one of `entities`:
+/// `TEST(Cart, Total) { … }`, a function named by its arguments.
+fn macro_calls(entities: &[Entity], called: &[(&str, u32)]) -> Vec<crate::entities::SymbolRef> {
+    let call = |source: &Entity, name: &str, line: u32| crate::entities::SymbolRef {
+        source_id: source.id(),
+        kind: crate::entities::RelationshipType::Calls,
+        target_name: name.to_string(),
+        qualifier: None,
+        line,
+    };
+    let within = called.iter().filter_map(|&(name, line)| {
+        let around = entities
+            .iter()
+            .filter(|entity| {
+                let at = entity.location();
+                entity.entity_type() != "macro" && (at.start_line..=at.end_line).contains(&line)
+            })
+            .min_by_key(|entity| entity.location().end_line - entity.location().start_line)?;
+        Some(call(around, name, line))
+    });
+    let defining = entities.iter().filter_map(|entity| {
+        let Entity::Function(function) = entity else {
+            return None;
+        };
+        let (name, _) = function.body.split_once('(')?;
+        (macros::is_macro(name) && name != function.name)
+            .then(|| call(entity, name, function.location.start_line))
+    });
+    within.chain(defining).collect()
+}
+
+/// How much of its source the tree of `root` does not read: the tokens its
+/// errors hold, and one for each error and each token it had to suppose.
+fn unread_bytes(root: tree_sitter::Node) -> usize {
+    let mut unread = 0;
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if node.is_missing() {
+            unread += 1;
+        }
+        if !node.has_error() {
+            continue;
+        }
+        let is_error = node.is_error();
+        unread += usize::from(is_error);
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if is_error && child.child_count() == 0 {
+                unread += child.byte_range().len();
+            }
+            nodes.push(child);
+        }
+    }
+    unread
 }
 
 /// Compute a checksum of content for change detection

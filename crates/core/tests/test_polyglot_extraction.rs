@@ -433,11 +433,13 @@ type Alias = Point
         named,
         [
             ("Reader", "interface"),
+            ("Read", "function"),
             ("Point", "struct"),
             ("ID", "type_alias"),
             ("Handler", "type_alias"),
             ("Pair", "struct"),
             ("Closer", "interface"),
+            ("Close", "function"),
             ("Alias", "type_alias"),
         ]
     );
@@ -2979,5 +2981,228 @@ fn each_import_is_on_the_line_that_names_it() {
             .map(|i| (i.local_name.as_str(), i.line))
             .collect();
         assert_eq!(found, expected, "{language}");
+    }
+}
+
+/// The functions of `src` with the type each is a member of, in order.
+fn functions(src: &str, language: &str, file: &str) -> Vec<(String, Option<String>)> {
+    parse_content_sync(src, language, Path::new(file))
+        .expect("parse")
+        .entities
+        .iter()
+        .filter_map(|entity| match entity {
+            Entity::Function(function) => {
+                Some((function.name.clone(), function.parent_class.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A method only its type's declaration names — pure virtual in C++, an
+/// interface's in Go — is a function of that type; one Objective-C declares in
+/// its `@interface` is the `@implementation`'s.
+#[test]
+fn methods_only_declared_are_functions_when_nothing_else_defines_them() {
+    let of = |name: &str, owner: &str| (name.to_string(), Some(owner.to_string()));
+    let cpp = "\
+class Payable {
+public:
+    virtual ~Payable() = default;
+    virtual int pay(int amount) = 0;
+    virtual const Cart& cart() const = 0;
+    int later();
+    int count = 0;
+};
+";
+    let found = functions(cpp, "cpp", "payable.hpp");
+    assert!(found.contains(&of("pay", "Payable")), "{found:?}");
+    assert!(found.contains(&of("cart", "Payable")), "{found:?}");
+    assert!(!found.iter().any(|(name, _)| name == "later"), "{found:?}");
+    assert!(!found.iter().any(|(name, _)| name == "count"), "{found:?}");
+
+    let go = "package shop\n\ntype Payable interface {\n\tPay(amount int) error\n}\n";
+    assert_eq!(functions(go, "go", "shop.go"), [of("Pay", "Payable")]);
+
+    let objc = "@interface Cart : NSObject\n- (int)total;\n@end\n";
+    assert_eq!(functions(objc, "objc", "Cart.h"), []);
+    let objc = "@implementation Cart\n- (int)total { return 1; }\n@end\n";
+    assert_eq!(functions(objc, "objc", "Cart.m"), [of("total", "Cart")]);
+}
+
+/// A C or C++ function's name, type, parameters and what it gives are read
+/// from its declarator, whatever is around the name: a reference or a pointer,
+/// a qualifier, an operator.
+#[test]
+fn a_c_declarator_tells_the_name_the_owner_and_the_signature() {
+    let src = "\
+struct Cart {
+    const Cart& self() const { return *this; }
+    Cart&& moved() { return static_cast<Cart&&>(*this); }
+    bool operator==(const Cart& other) const { return true; }
+    Cart& operator = (const Cart& other) { return *this; }
+    explicit operator bool() const { return true; }
+    ~Cart() {}
+};
+static const Cart* Cart::find(int id) { return nullptr; }
+Cart& Cart::ref() { return *this; }
+int (*pick(int n))(int) { return nullptr; }
+template <typename T> auto first(T items) -> T& { return items; }
+";
+    let parsed = parse_content_sync(src, "cpp", Path::new("cart.cpp")).expect("parse");
+    let found: Vec<[&str; 4]> = parsed
+        .entities
+        .iter()
+        .filter_map(|entity| match entity {
+            Entity::Function(f) => Some([
+                f.parent_class.as_deref().unwrap_or(""),
+                f.name.as_str(),
+                f.parameters.as_deref().unwrap_or(""),
+                f.return_type.as_deref().unwrap_or(""),
+            ]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ["Cart", "self", "()", "const Cart&"],
+            ["Cart", "moved", "()", "Cart&&"],
+            ["Cart", "operator==", "(const Cart& other)", "bool"],
+            ["Cart", "operator=", "(const Cart& other)", "Cart&"],
+            ["Cart", "operator bool", "", ""],
+            ["Cart", "~Cart", "()", ""],
+            ["Cart", "find", "(int id)", "const Cart*"],
+            ["Cart", "ref", "()", "Cart&"],
+            ["", "pick", "(int n)", "int"],
+            ["", "first", "(T items)", "T&"],
+        ]
+    );
+
+    let c = "struct Cart *cart_of(struct Order *order) { return 0; }\n";
+    let parsed = parse_content_sync(c, "c", Path::new("cart.c")).expect("parse");
+    let uses: HashSet<&str> = parsed
+        .refs
+        .iter()
+        .filter(|r| r.kind == RelationshipType::Uses)
+        .map(|r| r.target_name.as_str())
+        .collect();
+    assert!(uses.contains("Order") && uses.contains("Cart"), "{uses:?}");
+}
+
+/// C's macros are no part of its grammar: what they decorate is read as if
+/// they were not there, and a function a macro defines (`TEST(Cart, Total)`)
+/// is named by its arguments, and calls the macro.
+#[test]
+fn macros_around_a_declaration_leave_it_readable() {
+    let src = "\
+#define SHOP_API
+SHOP_BEGIN_NAMESPACE
+template <typename T>
+class SHOP_API Cart : public Base {
+public:
+    SHOP_CONSTEXPR auto total(int n) const -> int SHOP_NOEXCEPT { return n; }
+};
+SHOP_END_NAMESPACE
+
+TEST(CartTest, Total) { EXPECT_EQ(Cart<int>().total(1), 1); }
+";
+    let parsed = parse_content_sync(src, "cpp", Path::new("cart.cc")).expect("parse");
+    let found = functions(src, "cpp", "cart.cc");
+    assert_eq!(
+        found,
+        [
+            ("total".to_string(), Some("Cart".to_string())),
+            ("CartTest.Total".to_string(), None)
+        ]
+    );
+    let test = parsed
+        .entities
+        .iter()
+        .find(|entity| entity.name() == "CartTest.Total")
+        .expect("the test");
+    let called: Vec<&str> = parsed
+        .refs
+        .iter()
+        .filter(|r| r.source_id == test.id() && r.kind == RelationshipType::Calls)
+        .map(|r| r.target_name.as_str())
+        .collect();
+    for name in ["TEST", "EXPECT_EQ", "total"] {
+        assert!(called.contains(&name), "{name} in {called:?}");
+    }
+}
+
+/// An F# module's value is a constant, one local to a function or `mutable`
+/// nothing of its own, and a comment at the end of a line changes neither.
+#[test]
+fn fsharp_values_are_constants_and_functions_functions() {
+    let src = "\
+module Shop
+
+let limit = 3 // the most
+let mutable count = 0
+let total items = // of all
+    let sum = List.sum items // here
+    sum * limit
+let twice = fun x -> x * 2
+";
+    let found = entities(src, "fsharp", "Shop.fs");
+    let of = |kind: &str| -> Vec<&str> {
+        found
+            .iter()
+            .filter(|(_, of, _)| of == kind)
+            .map(|(name, _, _)| name.as_str())
+            .collect()
+    };
+    assert_eq!(of("constant"), ["limit"], "{found:?}");
+    assert_eq!(of("function"), ["total", "twice"], "{found:?}");
+}
+
+/// A key a table declares by itself (`FOREIGN KEY (id) REFERENCES …`) links
+/// the tables as one in a column does.
+#[test]
+fn sql_keys_of_the_table_itself_link_too() {
+    let src = "\
+CREATE TABLE customers (id INTEGER PRIMARY KEY);
+CREATE TABLE orders (
+  id INTEGER PRIMARY KEY,
+  customer_id INTEGER,
+  FOREIGN KEY (customer_id) REFERENCES customers (id)
+);
+";
+    let edges = hierarchy_edges(src, "sql", "schema.sql");
+    assert!(
+        edges.contains(&("orders".into(), "uses".into(), "customers".into())),
+        "{edges:?}"
+    );
+}
+
+/// What makes a value of a type calls it, however the language writes it, and
+/// a GraphQL document uses the fragments it spreads.
+#[test]
+fn every_way_to_make_a_value_calls_its_type() {
+    for (language, file, src) in [
+        ("javascript", "a.js", "function f() { return new Cart(1); }"),
+        ("ruby", "a.rb", "def f\n  Cart.new(1)\nend\n"),
+        ("scala", "A.scala", "object A { def f() = new Cart(1) }"),
+        (
+            "vb_net",
+            "A.vb",
+            "Class A\n  Sub F()\n    Dim c As New Cart(1)\n    Dim d As Cart\n  End Sub\nEnd Class\n",
+        ),
+        ("fsharp", "A.fs", "type A() =\n    inherit Cart()\n"),
+        (
+            "graphql",
+            "a.graphql",
+            "query q { cart { ...Cart } }\nfragment Cart on Order { id }\n",
+        ),
+    ] {
+        let parsed = parse_content_sync(src, language, Path::new(file)).expect("parse");
+        let made = parsed
+            .refs
+            .iter()
+            .filter(|r| r.kind == RelationshipType::Calls && r.target_name == "Cart")
+            .count();
+        assert_eq!(made, 1, "{language}: {:?}", parsed.refs);
     }
 }

@@ -103,8 +103,8 @@ pub(super) fn extract_rust_impl_relationship(
     }
 }
 
-/// SQL foreign keys. A `create_table` whose `column_definition`s carry
-/// `REFERENCES other_table(...)` yields a `uses` relationship from this table to
+/// SQL foreign keys. A `create_table` whose columns, or whose own constraints,
+/// carry `REFERENCES other_table(...)` yields a `uses` relationship from this table to
 /// each referenced table. Both the owning table name and each referenced name
 /// are wrapped as `object_reference → name: identifier`.
 pub(super) fn extract_sql_fk_relationships(
@@ -126,10 +126,22 @@ pub(super) fn extract_sql_fk_relationships(
             continue;
         }
         let mut dc = defs.walk();
-        for col in defs.children(&mut dc) {
-            if col.kind() != "column_definition" {
-                continue;
+        // A column's, and the table's own: `FOREIGN KEY (id) REFERENCES …`.
+        let mut keys = Vec::new();
+        for part in defs.children(&mut dc) {
+            match part.kind() {
+                "column_definition" | "constraint" => keys.push(part),
+                "constraints" => {
+                    let mut constraints = part.walk();
+                    keys.extend(
+                        part.children(&mut constraints)
+                            .filter(|constraint| constraint.kind() == "constraint"),
+                    );
+                }
+                _ => {}
             }
+        }
+        for col in keys {
             // A referenced table is the `object_reference` following `REFERENCES`.
             let mut seen_ref = false;
             let mut cc = col.walk();

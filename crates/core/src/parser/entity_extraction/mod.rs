@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use tree_sitter::Node;
 use uuid::Uuid;
 
+mod c_declarators;
 mod constants;
 mod functions;
 mod modules;
@@ -225,6 +226,29 @@ fn try_extract_entity(
         }
     }
 
+    if language == "fsharp" && fsharp_defines_a_value(node) {
+        return if fsharp_value_is_constant(node, content) {
+            extract_constant(node, content, language, file_path, config, now)
+        } else {
+            Ok(None)
+        };
+    }
+
+    // A method an `@interface` declares is defined by its `@implementation`,
+    // as one a C++ class declares is outside the class: the definition is the
+    // entity, and the declaration would be a second method of its name.
+    if node_type == "method_declaration"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "class_interface")
+    {
+        return Ok(None);
+    }
+    // A pure virtual method (`virtual int pay() = 0;`) has no other definition.
+    if matches!(language, "cpp" | "cuda") && is_pure_virtual(node, content) {
+        return extract_function(node, content, language, file_path, config, now);
+    }
+
     // Function nodes, methods included: every method is a Function entity of
     // its own, with its body, location, vector and place in the call graph, and
     // `extract_function` gives it its `parent_class` from the parent node.
@@ -369,13 +393,26 @@ fn try_extract_entity(
 
     // Check for decorators/annotations (Python, Java, TS)
     if node_type.contains("decorator")
-        || node_type.contains("annotation")
+        || (node_type.contains("annotation") && node_type != "type_annotation")
         || node_type == "attribute"
     {
         return extract_decorator(node, content, language, file_path, now);
     }
 
     Ok(None)
+}
+
+/// Whether `node` declares a C++ method as pure virtual: a function declarator
+/// with `= 0`.
+fn is_pure_virtual(node: Node, content: &str) -> bool {
+    if node.kind() != "field_declaration"
+        || node
+            .child_by_field_name("default_value")
+            .is_none_or(|value| node_text(value, content) != "0")
+    {
+        return false;
+    }
+    c_declarators::function_declarator(node).is_some()
 }
 
 /// Whether this node is a C-family `struct`, `union`, `enum` or `class` that

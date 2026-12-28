@@ -89,7 +89,10 @@ preset!(
     "cpp",
     "clangd",
     ["--background-index"],
-    ["c", "cpp", "cc", "cxx", "h", "hpp", "cu", "cuh", "mm", "m"],
+    [
+        "c", "cpp", "cc", "cxx", "h", "hpp", "hh", "hxx", "h++", "c++", "ipp", "tpp", "inl",
+        "cppm", "ixx", "cu", "cuh", "mm", "m"
+    ],
     [
         "compile_commands.json",
         "compile_flags.txt",
@@ -108,7 +111,7 @@ preset!(
     "typescript",
     "typescript-language-server",
     ["--stdio"],
-    ["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+    ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
     ["package.json", "tsconfig.json", "jsconfig.json"],
     3,
     None
@@ -275,7 +278,7 @@ preset!(
     "ruby",
     "ruby-lsp",
     [],
-    ["rb", "erb"],
+    ["rb", "erb", "rake", "gemspec"],
     ["Gemfile", "*.gemspec"],
     3,
     None

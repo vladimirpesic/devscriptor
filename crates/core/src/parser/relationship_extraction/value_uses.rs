@@ -276,8 +276,11 @@ impl ValueUses<'_, '_> {
         let parameter = parent.kind().contains("parameter")
             && !in_field(node, "value")
             && !in_field(node, "default_value");
+        // An Objective-C method's declaration names it in no field.
+        let declared = parent.kind() == "method_declaration" && self.language == "objc";
         if text.is_empty()
             || module_object
+            || declared
             || parameter
             || in_binding_pattern(node)
             || in_supertypes(node)

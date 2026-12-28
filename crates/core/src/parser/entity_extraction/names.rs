@@ -62,6 +62,23 @@ pub(super) fn extract_node_name(node: Node, content: &str, language: &str) -> Op
         }
     }
 
+    // `TEST(Cart, Total) { … }` defines a function its macro names by its
+    // arguments: `Cart.Total`.
+    if node.kind() == "function_definition"
+        && c_declarators::declares_as_c(language)
+        && let Some(name) = name_given_a_macro(node, content)
+    {
+        return Some(name);
+    }
+    if (node.kind() == "function_definition"
+        || (node.kind() == "field_declaration"
+            && c_declarators::function_declarator(node).is_some()))
+        && c_declarators::declares_as_c(language)
+        && let Some((name, _)) = c_declarators::declared_name(node, content)
+    {
+        return Some(name);
+    }
+
     // If the node *is* an identifier — reached by recursing through a `declarator`
     // chain, e.g. the nested `identifier` inside a C/C++ `function_declarator` —
     // return its own text. Without this, C-style free functions (whose name is
@@ -197,6 +214,33 @@ pub(super) static LANGUAGE_NAME_EXTRACTORS: LazyLock<HashMap<&'static str, NameE
 // Per-language extractor implementations
 // ---------------------------------------------------------------------------
 
+/// The name a macro's arguments give the function it defines, joined by dots:
+/// `node` has no type, a macro's name and only names in place of parameters.
+fn name_given_a_macro(node: Node, content: &str) -> Option<String> {
+    if node.child_by_field_name("type").is_some() {
+        return None;
+    }
+    let declarator = node.child_by_field_name("declarator")?;
+    let called = declarator.child_by_field_name("declarator")?;
+    if !crate::parser::macros::is_macro(node_text(called, content)) {
+        return None;
+    }
+    let parameters = declarator.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let names: Option<Vec<&str>> = parameters
+        .named_children(&mut cursor)
+        .map(|parameter| {
+            let name = node_text(parameter, content).trim();
+            name.chars()
+                .all(|c| c.is_alphanumeric() || c == '_')
+                .then_some(name)
+        })
+        .collect();
+    names
+        .filter(|names| !names.is_empty())
+        .map(|names| names.join("."))
+}
+
 pub(super) fn extract_bash_name(node: Node, content: &str) -> Option<String> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -264,8 +308,9 @@ pub(super) fn extract_vb_net_name(node: Node, _content: &str) -> Option<String> 
 
 /// F# keeps a type's name in its definition's `type_name` (`Result` of
 /// `Result<'T, 'E>`), an exception's in its `exception_name`, a module's or
-/// namespace's in its `long_identifier` or `identifier`, and a function's or
-/// value's in its `function_declaration_left`.
+/// namespace's in its `long_identifier` or `identifier`, a function's in its
+/// `function_declaration_left` and a value's in its `value_declaration_left`,
+/// which may bind several (`let (a, b) = …`) and then has no name.
 pub(super) fn extract_fsharp_name(node: Node, content: &str) -> Option<String> {
     let text = |part: Node| {
         let name = node_text(part, content).trim().to_string();
@@ -288,6 +333,13 @@ pub(super) fn extract_fsharp_name(node: Node, content: &str) -> Option<String> {
                         }
                     }
                 }
+                if child.kind() == "value_declaration_left" {
+                    let mut inner_cursor = child.walk();
+                    return child
+                        .children(&mut inner_cursor)
+                        .find(|inner| inner.kind() == "identifier_pattern")
+                        .and_then(text);
+                }
                 if child.kind() == "identifier" {
                     return text(child);
                 }
@@ -301,6 +353,40 @@ pub(super) fn extract_fsharp_name(node: Node, content: &str) -> Option<String> {
             text(type_name.child_by_field_name("type_name")?)
         }
     }
+}
+
+/// Whether an F# `let` defines a value (`let limit = 3`), not a function, which
+/// has parameters or is a `fun`.
+pub(super) fn fsharp_defines_a_value(node: Node) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "function_or_value_defn"
+        && node
+            .children(&mut cursor)
+            .any(|child| child.kind() == "value_declaration_left")
+        && node
+            .child_by_field_name("body")
+            .is_none_or(|body| body.kind() != "fun_expression")
+}
+
+/// Whether an F# value is a module's, bound once: not one local to a
+/// function, nor a `let mutable`.
+pub(super) fn fsharp_value_is_constant(node: Node, content: &str) -> bool {
+    let declaration = node
+        .parent()
+        .filter(|parent| parent.kind() == "declaration_expression")
+        .and_then(|parent| parent.parent());
+    let mut cursor = node.walk();
+    declaration.is_some_and(|around| {
+        matches!(
+            around.kind(),
+            "file" | "named_module" | "module_defn" | "namespace"
+        )
+    }) && !node.children(&mut cursor).any(|child| {
+        child.kind() == "value_declaration_left"
+            && node_text(child, content)
+                .split_whitespace()
+                .any(|word| word == "mutable")
+    })
 }
 
 /// An F# type with no constructor, no base type and only abstract members is
@@ -465,7 +551,8 @@ pub(super) fn member_owner_name(
         "fsharp" => {
             return fsharp_member_owner(node).and_then(|o| extract_node_name(o, content, language));
         }
-        "go" => {
+        // An interface's method has no receiver: it is in the interface.
+        "go" if node.kind() != "method_elem" => {
             let receiver = node.child_by_field_name("receiver")?;
             let mut cursor = receiver.walk();
             let parameter = receiver
@@ -620,19 +707,7 @@ pub(super) fn implemented_supertype(node: Node, content: &str, language: &str) -
 /// qualifier reads the same, but a free function is defined inside its
 /// `namespace { … }` far more often than with one.
 pub(super) fn qualified_definition_scope(node: Node, content: &str) -> Option<String> {
-    let mut declarator = node.child_by_field_name("declarator")?;
-    while declarator.kind() != "function_declarator" {
-        declarator = declarator.child_by_field_name("declarator")?;
-    }
-    let mut name = declarator.child_by_field_name("declarator")?;
-    let mut scope = None;
-    while name.kind() == "qualified_identifier" {
-        scope = name.child_by_field_name("scope");
-        name = name.child_by_field_name("name")?;
-    }
-    let scope = scope?;
-    let scope = scope.child_by_field_name("name").unwrap_or(scope);
-    Some(node_text(scope, content).trim().to_string()).filter(|s| !s.is_empty())
+    c_declarators::declared_name(node, content).and_then(|(_, scope)| scope)
 }
 
 /// The type a Dart member belongs to. A member is a `class_member` in the body

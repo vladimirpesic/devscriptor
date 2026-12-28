@@ -619,6 +619,19 @@ keeps only the last.
   `@interface`, `@implementation` or `#import`, and skipped otherwise. The
   language-server bridge tells them apart by the same markers and sends clangd only
   Objective-C.
+- **A `.h` header's language is told by what it holds.** The extension is C's,
+  C++'s and Objective-C's, and a C++ class read as C is an error from its first
+  line. A header with an Objective-C declaration or `#import` is Objective-C; one
+  with anything C does not have (a class, a namespace, a template, `std::`, an
+  include such as `<vector>`) is C++; any other is C. Comments are not read, and
+  `extern "C"` says nothing, as C headers have it for C++.
+- **C-family source is read without its macros.** `class FMT_API writer`, an
+  unended `FMT_BEGIN_NAMESPACE` or `TEST(Cart, Total) { … }` is not C++ before the
+  preprocessor runs, and a grammar loses the declarations around it. Names that
+  look like macros (all capitals) are blanked where a declaration has them, at the
+  same length so that every line and column stays, and the call of one that has
+  arguments is recorded. The file is parsed as written when blanking leaves more of
+  it unread.
 - **Concurrent embedding does not scale linearly.** Inference is CPU-bound: once
   the cores are busy, more runs add no throughput (8 runs of one thread are more
   than three times slower than 2 runs of six), so the run count is not a speed

@@ -9,7 +9,9 @@ use crate::error::Result;
 use crate::parser::cross_file::is_common_builtin;
 use crate::parser::import_extraction::ImportInfo;
 use crate::parser::language_config::{get_language_config, matches_node_type};
-use crate::parser::symbol_table::{CallScope, calls_members_only, names_module};
+use crate::parser::symbol_table::{
+    CallScope, MACRO, calls_members_only, last_segment, names_module,
+};
 use std::path::Path;
 use time::OffsetDateTime;
 use tree_sitter::{Node, Tree};
@@ -319,6 +321,19 @@ impl<'a> LocalNames<'a> {
         };
         let chosen: Vec<&'a Entity> = match scope {
             CallScope::Any => definitions.to_vec(),
+            CallScope::Own(_) => {
+                let members = members();
+                if members.is_empty() {
+                    definitions.to_vec()
+                } else {
+                    members
+                }
+            }
+            CallScope::Macro => definitions
+                .iter()
+                .copied()
+                .filter(|entity| matches!(entity, Entity::Macro(_)))
+                .collect(),
             CallScope::Receiver { .. } => {
                 let members = members();
                 if members.is_empty() {
@@ -382,7 +397,7 @@ impl<'a> LocalNames<'a> {
             .copied()
             .filter(|entity| matches!(entity, Entity::Function(_) | Entity::Constant(_)))
             .filter(|entity| {
-                scope == CallScope::Any
+                matches!(scope, CallScope::Any | CallScope::Own(_))
                     || scope.names_owner(entity_owner(entity))
                     || (module_here && entity_owner(entity).is_none())
             })

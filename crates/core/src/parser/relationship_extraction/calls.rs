@@ -20,15 +20,33 @@ pub(super) fn extract_call_relationships(
     };
 
     // Try to find the function name being called
-    let called_name = if language == "graphql" {
+    let mut called_name = if language == "graphql" {
         graphql_called_name(node, content)
+    } else if node.kind() == "as_clause" {
+        type_made_by(node, content)
     } else {
         extract_called_function_name(node, content)
     };
+    let mut qualifier = if node.kind() == "macro_invocation" {
+        Some(MACRO.to_string())
+    } else if language == "graphql" {
+        graphql_selected_type(node, content)
+    } else {
+        call_receiver(node, get_language_config(language), content)
+    };
+    // Ruby's `Cart.new` makes a `Cart`, as `new Cart()` does elsewhere.
+    if language == "ruby"
+        && called_name == "new"
+        && let Some(class) = qualifier
+            .as_deref()
+            .and_then(|qualifier| qualifier.strip_suffix("::"))
+    {
+        called_name = last_segment(class).to_string();
+        qualifier = None;
+    }
     if called_name.is_empty() {
         return;
     }
-    let qualifier = call_receiver(node, get_language_config(language), content);
     record_call(node, source_id, called_name, qualifier, names, out);
 }
 
@@ -250,15 +268,66 @@ pub(super) fn record_call(
     }));
 }
 
-/// The name a GraphQL selection (`order(id: 1)`, `mine: order`) or directive
-/// use (`@include(if: true)`) refers to: its `name` child. The first child is
-/// an alias or the `@` token, which the generic rule would take.
+/// The name a GraphQL selection (`order(id: 1)`, `mine: order`, the fragment of
+/// `...CartFields`) or directive use (`@include(if: true)`) refers to: its
+/// `name` child. The first child is an alias or the `@` token, which the
+/// generic rule would take.
 pub(super) fn graphql_called_name(node: Node, content: &str) -> String {
     let mut cursor = node.walk();
     node.children(&mut cursor)
-        .find(|child| child.kind() == "name")
+        .find(|child| matches!(child.kind(), "name" | "fragment_name"))
         .map(|name| node_text(name, content).trim().to_string())
         .unwrap_or_default()
+}
+
+/// The type a VB.NET declaration makes one of (`Dim basket As New Cart()`),
+/// which the grammar reads as a type with an error before it; empty for one
+/// that only names its type (`Dim basket As Cart`).
+fn type_made_by(as_clause: Node, content: &str) -> String {
+    let mut words = node_text(as_clause, content).split_whitespace().skip(1);
+    if !words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("new"))
+    {
+        return String::new();
+    }
+    let made = words.next().unwrap_or_default();
+    let name = made.split('(').next().unwrap_or_default();
+    last_segment(name).to_string()
+}
+
+/// The type a GraphQL selection's field is of, as a path, where the document
+/// says it: a fragment's (`on Cart`), or the root type of its operation
+/// (`query { cart }` is `Query`'s `cart`). A field selected in another field is
+/// of that one's type, which only the schema says.
+fn graphql_selected_type(node: Node, content: &str) -> Option<String> {
+    let mut ancestor = node.parent()?;
+    loop {
+        let mut cursor = ancestor.walk();
+        let mut child = |kind: &str| {
+            ancestor
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == kind)
+                .map(|child| node_text(child, content).trim().to_string())
+        };
+        match ancestor.kind() {
+            "field" => return None,
+            "fragment_definition" | "inline_fragment" => {
+                let condition = child("type_condition")?;
+                let named = condition.split_whitespace().last()?;
+                return Some(format!("{named}::"));
+            }
+            "operation_definition" => {
+                let root = match child("operation_type").as_deref() {
+                    Some("mutation") => "Mutation",
+                    Some("subscription") => "Subscription",
+                    _ => "Query",
+                };
+                return Some(format!("{root}::"));
+            }
+            _ => ancestor = ancestor.parent()?,
+        }
+    }
 }
 
 /// The name a call expression calls: the last name of its callee, so that

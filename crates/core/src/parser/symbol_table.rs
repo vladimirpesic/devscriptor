@@ -72,6 +72,10 @@ impl SymbolEntry {
 /// a chained call over several lines.
 pub(crate) const UNNAMED: &str = "…";
 
+/// The qualifier of a Rust macro's call (`matches!(…)`), which names a macro
+/// and never a function.
+pub(crate) const MACRO: &str = "!";
+
 /// The type a call's qualifier names, whose members it calls: its last
 /// segment — `Order` of `crate::order::Order` or `Order::new`, `Vec` of
 /// `Vec::<u8>::new`, `cart` of `self.cart`, `Cart` of `new Cart()` — or, for
@@ -137,6 +141,12 @@ pub enum CallScope<'a> {
     /// Unqualified, or qualified by what says no more than the name does
     /// (Rust's `crate::`, `super::`, `self::`): any definition of the name.
     Any,
+    /// Unqualified in a member of this type, in a language where that may be
+    /// a call of another of its members ([`calls_own_members`]): those first,
+    /// then what is of no type.
+    Own(&'a str),
+    /// A Rust macro's call: only a macro.
+    Macro,
     /// A value (`cart.total()`, `self.total()`), of a type the index cannot
     /// tell: the members of a type it is named after rank first.
     Receiver {
@@ -183,8 +193,13 @@ impl<'a> CallScope<'a> {
         language: &str,
     ) -> Self {
         let Some(qualifier) = qualifier else {
-            return Self::Any;
+            return caller_owner
+                .filter(|_| calls_own_members(language))
+                .map_or(Self::Any, Self::Own);
         };
+        if qualifier == MACRO {
+            return Self::Macro;
+        }
         if !qualifier.ends_with("::") {
             let Some(named) = qualifier_owner(qualifier, caller_owner) else {
                 return Self::Any;
@@ -221,7 +236,8 @@ impl<'a> CallScope<'a> {
     pub(crate) fn owner_rank(self, owner: Option<&str>) -> Option<u8> {
         let owner = owner?;
         match self {
-            Self::Any => None,
+            Self::Any | Self::Macro => None,
+            Self::Own(own) => (owner == own).then_some(0),
             Self::Receiver { named, head, given } | Self::Standard { named, head, given } => {
                 if given {
                     same_type_name(owner, named).then_some(0).or_else(|| {
@@ -246,7 +262,7 @@ impl<'a> CallScope<'a> {
     pub(crate) fn head(self) -> Option<&'a str> {
         match self {
             Self::Receiver { head, .. } | Self::Standard { head, .. } => Some(head),
-            Self::Any | Self::Path(_) => None,
+            Self::Any | Self::Own(_) | Self::Macro | Self::Path(_) => None,
         }
     }
 
@@ -285,6 +301,14 @@ pub(crate) fn names_module(file: &Path, module: &str) -> bool {
     } else {
         same_type_name(stem, module)
     }
+}
+
+/// Whether the directory `file` is in has the name `name`.
+fn in_directory_named(file: &Path, name: &str) -> bool {
+    file.parent()
+        .and_then(Path::file_name)
+        .and_then(|dir| dir.to_str())
+        .is_some_and(|dir| same_type_name(dir, name))
 }
 
 /// Whether a value named `value` is named after the type `ty`: by its name
@@ -528,7 +552,10 @@ impl SymbolTable {
         let rank = |entry: &SymbolEntry| {
             (
                 // A member of the type a qualified call names first.
-                scope.owner_rank(entry.owner.as_deref()).unwrap_or(u8::MAX),
+                match (scope, entry.owner.as_deref()) {
+                    (CallScope::Own(_), None) => 1,
+                    (_, owner) => scope.owner_rank(owner).unwrap_or(u8::MAX),
+                },
                 reference == Reference::Type && !is_type_definition(&entry.entity_type),
                 language.is_some_and(|lang| entry.language != lang),
                 std::cmp::Reverse(shared_components(dir, &entry.file_path)),
@@ -553,7 +580,8 @@ impl SymbolTable {
                 CallScope::Receiver { .. } => {
                     reference != Reference::Value || scope.names_owner(entry.owner.as_deref())
                 }
-                CallScope::Any => true,
+                CallScope::Macro => entry.entity_type == "macro",
+                CallScope::Any | CallScope::Own(_) => true,
             });
         let Some(best) = entries.clone().map(rank).min() else {
             return (Vec::new(), 0);
@@ -595,14 +623,18 @@ impl SymbolTable {
 
     /// Whether `entry` is what a call through the path `path` may be of: a
     /// member of the type the path names, or a function of the module it
-    /// names — of a file named after it ([`names_module`]), or of one holding
+    /// names — of a file named after it ([`names_module`]), of one holding
     /// a module or namespace of its name (`mod money { … }`,
-    /// `namespace geo { … }`).
+    /// `namespace geo { … }`), or, in C++, whose headers often open their
+    /// namespace with a macro, of one in the directory of its name
+    /// (`include/fmt/core.h` for `fmt::`).
     fn of_path(&self, entry: &SymbolEntry, path: &str) -> bool {
         match entry.owner.as_deref() {
             Some(owner) => same_type_name(owner, path),
             None => {
                 names_module(&entry.file_path, path)
+                    || (matches!(entry.language.as_str(), "c" | "cpp" | "cuda")
+                        && in_directory_named(&entry.file_path, path))
                     || self.by_name.get(path).is_some_and(|indices| {
                         indices.iter().any(|&idx| {
                             self.entries.get(idx).is_some_and(|module| {
@@ -953,15 +985,15 @@ impl SymbolTable {
 
         // 1. Same-file definitions win — a locally-defined `foo` shadows any
         //    import or project-wide entity named `foo` — but for a call on a
-        //    value: the members of the type it is named after, wherever they
-        //    are, are nearer than another type's in this file.
+        //    value or of the caller's own type: the members of that type,
+        //    wherever they are, are nearer than another type's in this file.
         let fits = |(found, _): &(Vec<&SymbolEntry>, usize)| {
             found
                 .first()
                 .is_some_and(|entry| scope.names_owner(entry.owner.as_deref()))
         };
         if let Some(local) = self.same_file_candidates(name, current_file, reference, scope, cap) {
-            if matches!(scope, CallScope::Receiver { .. }) && !fits(&local) {
+            if matches!(scope, CallScope::Receiver { .. } | CallScope::Own(_)) && !fits(&local) {
                 let named =
                     self.project_candidates(name, current_file, language, reference, scope, cap);
                 if fits(&named)
@@ -1371,14 +1403,7 @@ impl<'a> ModuleFiles<'a> {
             Self::File(module) => is_the_module_file(file, module),
             Self::Package(directory) => file.parent() == Some(directory),
             Self::Named("") => false,
-            Self::Named(name) => {
-                names_module(file, name)
-                    || file
-                        .parent()
-                        .and_then(Path::file_name)
-                        .and_then(|dir| dir.to_str())
-                        .is_some_and(|dir| same_type_name(dir, name))
-            }
+            Self::Named(name) => names_module(file, name) || in_directory_named(file, name),
         }
     }
 }
@@ -1434,6 +1459,25 @@ pub(crate) fn calls_members_only(language: &str) -> bool {
             | "tsx"
             | "vue"
             | "svelte"
+    )
+}
+
+/// Whether an unqualified call in a member may be of another member of its
+/// type (`pay()` for `this.pay()`) in `language`.
+fn calls_own_members(language: &str) -> bool {
+    matches!(
+        language,
+        "java"
+            | "c_sharp"
+            | "vb_net"
+            | "kotlin"
+            | "scala"
+            | "swift"
+            | "dart"
+            | "cpp"
+            | "cuda"
+            | "ruby"
+            | "solidity"
     )
 }
 

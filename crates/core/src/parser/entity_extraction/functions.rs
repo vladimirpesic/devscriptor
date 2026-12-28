@@ -93,14 +93,8 @@ pub(super) fn extract_parameters(node: Node, content: &str, language: &str) -> O
                 }
             }
         }
-        "c" | "cpp" | "cuda" => {
-            // C-style: look for parameter_list
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if child.kind() == "parameter_list" || child.kind() == "parameter_declaration" {
-                    return Some(node_text(child, content).to_string());
-                }
-            }
+        _ if c_declarators::declares_as_c(language) => {
+            return c_declarators::parameters(node, content);
         }
         _ => {}
     }
@@ -110,6 +104,12 @@ pub(super) fn extract_parameters(node: Node, content: &str, language: &str) -> O
 
 /// Extract return type from a function node
 pub(super) fn extract_return_type(node: Node, content: &str, language: &str) -> Option<String> {
+    if c_declarators::declares_as_c(language)
+        && matches!(node.kind(), "function_definition" | "field_declaration")
+    {
+        return c_declarators::return_type(node, content);
+    }
+
     // Try "return_type" field
     if let Some(ret_type) = node.child_by_field_name("return_type") {
         return Some(node_text(ret_type, content).to_string());

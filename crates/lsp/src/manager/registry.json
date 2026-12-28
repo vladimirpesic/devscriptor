@@ -78,6 +78,15 @@
         "cxx",
         "h",
         "hpp",
+        "hh",
+        "hxx",
+        "h++",
+        "c++",
+        "ipp",
+        "tpp",
+        "inl",
+        "cppm",
+        "ixx",
         "cu",
         "cuh",
         "mm",
@@ -157,7 +166,11 @@
         "ts",
         "tsx",
         "js",
-        "jsx"
+        "jsx",
+        "mjs",
+        "cjs",
+        "mts",
+        "cts"
       ],
       "heuristics": {
         "markers": [
@@ -727,7 +740,9 @@
       ],
       "extensions": [
         "rb",
-        "erb"
+        "erb",
+        "rake",
+        "gemspec"
       ],
       "heuristics": {
         "markers": [

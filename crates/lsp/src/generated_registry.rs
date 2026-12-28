@@ -62,9 +62,12 @@ pub fn language_id(server_id: &str) -> Option<&'static str> {
 pub fn extensions(server_id: &str) -> Option<&'static [&'static str]> {
     Some(match server_id {
         "rust-analyzer" => &["rs"],
-        "clangd" => &["c", "cpp", "cc", "cxx", "h", "hpp", "cu", "cuh", "mm", "m"],
+        "clangd" => &[
+            "c", "cpp", "cc", "cxx", "h", "hpp", "hh", "hxx", "h++", "c++", "ipp", "tpp", "inl",
+            "cppm", "ixx", "cu", "cuh", "mm", "m",
+        ],
         "gopls" => &["go"],
-        "typescript-language-server" => &["ts", "tsx", "js", "jsx"],
+        "typescript-language-server" => &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
         "volar" => &["vue"],
         "svelte-language-server" => &["svelte"],
         "html-languageserver" => &["html", "htm"],
@@ -78,7 +81,7 @@ pub fn extensions(server_id: &str) -> Option<&'static [&'static str]> {
         "fsautocomplete" => &["fs", "fsx", "fsi"],
         "sourcekit-lsp" => &["swift"],
         "dart-ls" => &["dart"],
-        "ruby-lsp" => &["rb", "erb"],
+        "ruby-lsp" => &["rb", "erb", "rake", "gemspec"],
         "bash-language-server" => &["sh", "bash", "zsh"],
         "nomicfoundation-solc" => &["sol"],
         "phpactor" => &["php"],

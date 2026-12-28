@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use regex::Regex;
+
 /// Default config returned for unknown languages.
 static DEFAULT_CONFIG: LazyLock<LanguageNodeConfig> = LazyLock::new(LanguageNodeConfig::default);
 
@@ -63,6 +65,8 @@ static EXTENSION_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::
     map.insert("jsx", "javascript");
     map.insert("ts", "typescript");
     map.insert("tsx", "tsx");
+    map.insert("mts", "typescript");
+    map.insert("cts", "typescript");
     map.insert("mjs", "javascript");
     map.insert("cjs", "javascript");
 
@@ -88,7 +92,16 @@ static EXTENSION_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::
     map.insert("cpp", "cpp");
     map.insert("cc", "cpp");
     map.insert("cxx", "cpp");
+    map.insert("c++", "cpp");
     map.insert("hpp", "cpp");
+    map.insert("hh", "cpp");
+    map.insert("hxx", "cpp");
+    map.insert("h++", "cpp");
+    map.insert("ipp", "cpp");
+    map.insert("tpp", "cpp");
+    map.insert("inl", "cpp");
+    map.insert("cppm", "cpp");
+    map.insert("ixx", "cpp");
 
     // C#
     map.insert("cs", "c_sharp");
@@ -96,6 +109,8 @@ static EXTENSION_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::
     // Ruby
     map.insert("rb", "ruby");
     map.insert("erb", "ruby");
+    map.insert("rake", "ruby");
+    map.insert("gemspec", "ruby");
 
     // PHP
     map.insert("php", "php");
@@ -371,7 +386,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["variable_declarator", "field_definition"],
             macro_nodes: vec![],
             import_nodes: vec!["import_statement"],
-            call_nodes: vec!["call_expression"],
+            call_nodes: vec!["call_expression", "new_expression"],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["field_definition"],
@@ -483,7 +498,12 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constructor_nodes: vec!["function_item"],
         },
         "go" => LanguageNodeConfig {
-            function_nodes: vec!["function_declaration", "method_declaration", "func_literal"],
+            function_nodes: vec![
+                "function_declaration",
+                "method_declaration",
+                "method_elem",
+                "func_literal",
+            ],
             class_nodes: vec![],
             enum_nodes: vec![],
             interface_nodes: vec![],
@@ -723,7 +743,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["val_definition", "val_declaration"],
             macro_nodes: vec![],
             import_nodes: vec!["import_declaration"],
-            call_nodes: vec!["call_expression"],
+            call_nodes: vec!["call_expression", "instance_expression"],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["val_definition", "var_definition"],
@@ -750,7 +770,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["function_or_value_defn"],
             macro_nodes: vec![],
             import_nodes: vec!["import_decl"],
-            call_nodes: vec!["application_expression"],
+            call_nodes: vec!["application_expression", "class_inherits_decl"],
             documentation_nodes: vec!["line_comment", "block_comment"],
             component_nodes: vec![],
             property_nodes: vec!["record_field"],
@@ -805,7 +825,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
                 "fragment_definition",
             ],
             // An `extend type` is an extension of the type (`defines_an_extension`).
-            class_nodes: vec!["object_type_definition", "interface_type_definition"],
+            class_nodes: vec!["object_type_definition"],
             enum_nodes: vec!["enum_type_definition", "enum_value_definition"],
             interface_nodes: vec!["interface_type_definition"],
             trait_nodes: vec![],
@@ -820,7 +840,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["enum_value_definition"],
             macro_nodes: vec!["directive_definition"],
             import_nodes: vec![],
-            call_nodes: vec!["field", "directive"],
+            call_nodes: vec!["field", "directive", "fragment_spread"],
             documentation_nodes: vec!["comment", "description", "string_value"],
             component_nodes: vec![],
             property_nodes: vec!["field_definition"],
@@ -969,7 +989,7 @@ fn build_language_config(language: &str) -> LanguageNodeConfig {
             constant_nodes: vec!["const_declaration", "field_declaration"],
             macro_nodes: vec![],
             import_nodes: vec!["imports_statement"],
-            call_nodes: vec!["invocation"],
+            call_nodes: vec!["invocation", "new_expression", "as_clause"],
             documentation_nodes: vec!["comment"],
             component_nodes: vec![],
             property_nodes: vec!["property_declaration", "field_declaration"],
@@ -1046,7 +1066,8 @@ pub fn filename_to_language(filename: &str) -> Option<String> {
 /// The language of `filename` by its extension, except that a `.m` file whose
 /// name says Objective-C (`objc`, `objective`) is Objective-C. `.m` is not in
 /// the extension map, since MATLAB uses it too: any other `.m` file is told by
-/// its content ([`content_is_objc`]).
+/// its content ([`content_is_objc`]), as is whether a `.h` file is C's
+/// ([`header_language`]).
 pub fn detect_language_from_filename(filename: &str) -> Option<String> {
     let path = std::path::Path::new(filename);
     let stem = path.file_stem()?.to_str()?.to_lowercase();
@@ -1066,6 +1087,84 @@ pub fn content_is_objc(content: &str) -> bool {
     // 4096 may fall inside a character, so cut at the boundary before it.
     let head = &content[..content.floor_char_boundary(4096)];
     head.contains("@interface") || head.contains("@implementation") || head.contains("#import")
+}
+
+/// The language of the header `content`: `.h` is C's, C++'s and
+/// Objective-C's. Objective-C when it has one of its declarations (`@interface`,
+/// `@protocol`, `@class`, `#import`), C++ when it has something C does not (a
+/// class, a namespace, a template, `std::`, an include with no extension as
+/// `<vector>`), else C. A C header's `extern "C"` says nothing, and comments
+/// are not read.
+pub fn header_language(content: &str) -> &'static str {
+    static OBJC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(?:@(?:interface|protocol|class|import)\b|#[ \t]*import\b|NS_ASSUME_NONNULL_BEGIN\b)")
+            .expect("valid pattern")
+    });
+    static CPP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?m)^[ \t]*(?:",
+            r"template[ \t]*<|(?:inline[ \t]+)?namespace\b|(?:enum[ \t]+)?class[ \t]+\w|",
+            r"(?:public|private|protected)[ \t]*:|using[ \t]+\w|",
+            r"(?:virtual|friend|explicit|constexpr)[ \t]+\w|",
+            r"#[ \t]*include[ \t]*<[a-z_]+>",
+            r")|\w::~?\w|\boperator[ \t]*(?:[^\s\w;,)]|new\b|delete\b)|",
+            r"\b(?:static|const|dynamic|reinterpret)_cast[ \t]*<|",
+            r"\)[ \t]*(?:const[ \t]*)?(?:noexcept|override)\b|=[ \t]*(?:default|delete)[ \t]*;"
+        ))
+        .expect("valid pattern")
+    });
+    let code = without_c_comments(content);
+    if OBJC.is_match(&code) {
+        "objc"
+    } else if CPP.is_match(&code) {
+        "cpp"
+    } else {
+        "c"
+    }
+}
+
+/// `content` without its `//` and `/* */` comments, as C and the languages
+/// built on it have them. What a string holds is no comment.
+fn without_c_comments(content: &str) -> String {
+    let mut code = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = rest.find(['/', '"', '\'']) {
+        let (before, from) = rest.split_at(at);
+        code.push_str(before);
+        let end = if from.starts_with("//") {
+            from.find('\n').unwrap_or(from.len())
+        } else if from.starts_with("/*") {
+            code.push(' ');
+            from.find("*/").map_or(from.len(), |end| end + 2)
+        } else {
+            let end = if from.starts_with('/') {
+                1
+            } else {
+                quoted_len(from)
+            };
+            code.push_str(&from[..end]);
+            end
+        };
+        rest = &from[end..];
+    }
+    code.push_str(rest);
+    code
+}
+
+/// How long the literal `text` starts with is, its quotes included; one not
+/// closed on its line is its quote alone.
+pub(super) fn quoted_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = 1;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'\\' => at += 2,
+            b'\n' => break,
+            _ if byte == bytes[0] => return at + 1,
+            _ => at += 1,
+        }
+    }
+    1
 }
 
 /// The group of languages whose code can name each other's symbols: the
@@ -1116,6 +1215,37 @@ mod tests {
         assert_eq!(reference_family("fsharp"), reference_family("c_sharp"));
         assert_eq!(reference_family("python"), "python");
         assert_ne!(reference_family("python"), reference_family("javascript"));
+    }
+
+    /// `.h` is C's, C++'s and Objective-C's: what the header holds says which,
+    /// and what a comment or a string says does not.
+    #[test]
+    fn a_headers_language_is_told_by_what_it_holds() {
+        for (header, language) in [
+            (
+                "#include <stdio.h>\nstruct cart { int total; };\nint total(struct cart *c);\n",
+                "c",
+            ),
+            (
+                "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint total(void);\n",
+                "c",
+            ),
+            (
+                "/* class Cart is\n   namespace shop's */\nint total(void); // std::vector\n",
+                "c",
+            ),
+            ("#include <vector>\nint total(void);\n", "cpp"),
+            ("class Cart {\npublic:\n  int total() const;\n};\n", "cpp"),
+            ("namespace shop {\nint total();\n}\n", "cpp"),
+            ("template <typename T> T first(T* items);\n", "cpp"),
+            ("#import <Foundation/Foundation.h>\n", "objc"),
+            (
+                "#include \"base.h\"\n@interface Cart : NSObject\n@end\n",
+                "objc",
+            ),
+        ] {
+            assert_eq!(header_language(header), language, "{header}");
+        }
     }
 
     /// Every node kind a language's configuration names is one its grammar

@@ -43,11 +43,11 @@ impl Naming {
             "py" | "pyi" | "pyw" => Self::Python,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" => Self::TypeScript,
-            "rb" => Self::Ruby,
+            "rb" | "rake" | "gemspec" => Self::Ruby,
             "dart" => Self::Dart,
             "sol" => Self::Solidity,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "m" | "mm" | "cu" | "cuh"
-            | "php" => Self::Path,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp"
+            | "tpp" | "inl" | "cppm" | "ixx" | "m" | "mm" | "cu" | "cuh" | "php" => Self::Path,
             _ => return None,
         })
     }

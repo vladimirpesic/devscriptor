@@ -1,101 +1,46 @@
-cpp/cart.hpp:13: misses function Payable.pay
 cpp/main.cpp:14: no calls Order.checkout, as one of several
 cpp/main.cpp:15: no calls Order.validate, as one of several
 cpp/main.cpp:16: no calls Order.validate, as one of several
-csharp/Cart.cs:33: no calls IPayable.Pay, as one of several
 csharp/Program.cs:18: no calls Order.Checkout, as one of several
 csharp/Program.cs:19: no calls Order.Validate, as one of several
 csharp/Program.cs:28: no calls Program.ReadAllText
-cuda/cart.hpp:13: misses function Payable.pay
 cuda/main.cu:14: no calls Order.checkout, as one of several
 cuda/main.cu:15: no calls Order.validate, as one of several
 cuda/main.cu:16: no calls Order.validate, as one of several
-dart/cart.dart:24: no calls Payable.pay, as one of several
 dart/main.dart:12: no calls Order.checkout, as one of several
 dart/main.dart:13: no calls Order.validate, as one of several
 dart/main.dart:16: no calls Order.checkout, as one of several
-fsharp/Cart.fs:0: misses extends Base from Cart
-fsharp/Cart.fs:0: misses implements IPayable from Cart
-fsharp/Cart.fs:10: misses function IPayable.Pay
-fsharp/Cart.fs:13: misses function Base.Describe
-fsharp/Cart.fs:16: no calls IPayable
-fsharp/Cart.fs:18: misses function Cart.Create
-fsharp/Cart.fs:21: misses function Cart.Checkout
-fsharp/Cart.fs:22: misses calls Cart.Validate
-fsharp/Cart.fs:23: misses calls Base.Describe
-fsharp/Cart.fs:25: misses function Cart.Validate
-fsharp/Cart.fs:29: misses function Cart.Pay
-fsharp/Cart.fs:4: misses constant MaxItems
-fsharp/Cart.fs:7: misses reads MaxItems
-fsharp/Cart.fs:9: declares no class IPayable
-fsharp/Cart.fs:9: misses interface IPayable
-fsharp/Main.fs:10: misses reads MaxItems
-fsharp/Main.fs:12: misses calls Cart.Checkout
-fsharp/Main.fs:13: misses calls Cart.Validate
-fsharp/Main.fs:14: misses calls Cart.Create
-fsharp/Main.fs:14: misses calls Cart.Validate
+fsharp/Main.fs:12: no calls Order.Checkout, as one of several
+fsharp/Main.fs:13: no calls Order.Validate, as one of several
 fsharp/Main.fs:18: no calls ReadAllText
-fsharp/Order.fs:10: misses function Order.Clear
-fsharp/Order.fs:13: misses function Order.Trim
-fsharp/Order.fs:4: misses function Order.Checkout
-fsharp/Order.fs:5: misses calls Order.Validate
-fsharp/Order.fs:7: misses function Order.Validate
-go/cart.go:10: misses function Payable.Pay
 go/main.go:15: no calls Order.Checkout, as one of several
 go/main.go:16: no calls Order.Validate, as one of several
 go/main.go:17: no calls Order.Validate, as one of several
-go/main.go:18: misses calls Payable.Pay
-go/main.go:18: no calls Cart.Pay
-graphql/operations.graphql:2: no calls Node.id, as one of several
-graphql/operations.graphql:2: no calls Order.id, as one of several
-graphql/operations.graphql:3: no calls Order.total, as one of several
-graphql/operations.graphql:8: misses calls CartFields
-graphql/schema.graphql:1: declares no class Node
-graphql/schema.graphql:1: misses interface Node
 java/shop/Main.java:16: no calls Order.checkout, as one of several
 java/shop/Main.java:17: no calls Order.validate, as one of several
 java/shop/Main.java:22: no calls Order.count
-javascript/cart.js:19: misses calls Cart
-javascript/main.js:10: misses calls Cart
 javascript/main.js:11: no calls Order.checkout, as one of several
-kotlin/Cart.kt:22: no calls Payable.pay, as one of several
 kotlin/Main.kt:13: no calls Order.checkout, as one of several
 kotlin/Main.kt:14: no calls Order.validate, as one of several
 kotlin/Main.kt:15: no calls Order.validate, as one of several
-objective_c/Cart.h:0: misses extends Base from Cart
-objective_c/Cart.h:0: misses implements Payable from Cart
-objective_c/Cart.h:13: misses class Cart
-objective_c/Cart.h:5: misses interface Payable
-objective_c/Cart.h:6: misses function Payable.pay
-objective_c/Cart.h:9: misses class Base
 objective_c/Main.m:6: no calls Order.checkout, as one of several
 objective_c/Main.m:7: no calls Order.validate, as one of several
 objective_c/Main.m:8: no calls Order.validate, as one of several
-objective_c/Main.m:9: misses calls Payable.pay
-objective_c/Main.m:9: no calls Cart.pay
 php/main.php:14: no calls Order.checkout, as one of several
 php/main.php:15: no calls Order.validate, as one of several
 python/main.py:13: no calls Order.checkout, as one of several
-ruby/cart.rb:15: misses calls Cart
-ruby/main.rb:10: misses calls Cart
 ruby/main.rb:11: no calls Order.checkout, as one of several
 ruby/main.rb:12: no calls Order.validate, as one of several
 ruby/main.rb:14: no calls Order.clear
 rust/src/main.rs:18: no calls Order.checkout, as one of several
-rust/src/main.rs:26: no calls matches
-scala/Cart.scala:22: no calls Payable.pay, as one of several
-scala/Main.scala:11: misses calls Cart
 scala/Main.scala:12: no calls Order.checkout, as one of several
 scala/Main.scala:13: no calls Order.validate, as one of several
 scala/Main.scala:21: no calls Main.fromFile
 solidity/Main.sol:12: no calls Order.checkout, as one of several
 solidity/Main.sol:13: no calls Order.validate, as one of several
 solidity/Main.sol:15: no calls Cart.pay, as one of several
-sql/schema.sql:0: misses references customers from orders
-svelte/Main.svelte:10: declares no decorator Cart
 svelte/Main.svelte:13: no calls Order.checkout, as one of several
 svelte/Main.svelte:14: no calls Order.validate, as one of several
-swift/Cart.swift:24: no calls Payable.pay, as one of several
 swift/Main.swift:10: no calls Order.checkout, as one of several
 swift/Main.swift:11: no calls Order.validate, as one of several
 swift/Main.swift:20: no calls contents
@@ -103,11 +48,8 @@ tsx/main.tsx:11: no calls Order.checkout, as one of several
 tsx/main.tsx:12: no calls Order.validate, as one of several
 typescript/main.ts:11: no calls Order.checkout, as one of several
 typescript/main.ts:12: no calls Order.validate, as one of several
-vb/Cart.vb:22: misses calls Cart
-vb/Program.vb:11: misses calls Cart
 vb/Program.vb:12: no calls Order.Checkout, as one of several
 vb/Program.vb:13: no calls Order.Validate, as one of several
 vb/Program.vb:19: no calls Program.ReadAllText
-vue/Main.vue:10: declares no decorator Cart
 vue/Main.vue:13: no calls Order.checkout, as one of several
 vue/Main.vue:14: no calls Order.validate, as one of several

@@ -398,6 +398,11 @@ fn entity_changes(original: &str, modified: &str, file_path: &str) -> Option<Ent
     let name = path.file_name()?.to_str()?;
     let language = language_config::detect_language_from_filename(name)
         .or_else(|| language_config::filename_to_language(&name.to_lowercase()))?;
+    let language = if path.extension().is_some_and(|extension| extension == "h") {
+        language_config::header_language(modified).to_string()
+    } else {
+        language
+    };
     let entities = |content: &str| {
         parse_content_sync(content, &language, path)
             .ok()

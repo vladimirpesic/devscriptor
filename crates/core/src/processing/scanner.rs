@@ -1003,16 +1003,17 @@ fn default_extensions() -> HashSet<String> {
     [
         "py", "pyi", "pyw", // Python
         "js", "jsx", "mjs", "cjs", // JavaScript
-        "ts", "tsx",  // TypeScript
+        "ts", "tsx", "mts", "cts",  // TypeScript
         "rs",   // Rust
         "go",   // Go
         "java", // Java
         "c", "h", // C
-        "cpp", "cc", "cxx", "hpp", // C++
+        "cpp", "cc", "cxx", "hpp", "hh", "hxx", "h++", "c++", "ipp", "tpp", "inl", "cppm",
+        "ixx", // C++
         "cs",  // C#
-        "rb", "erb",   // Ruby
-        "php",   // PHP
-        "swift", // Swift
+        "rb", "erb", "rake", "gemspec", // Ruby
+        "php",     // PHP
+        "swift",   // Swift
         "kt", "kts", // Kotlin
         "scala", "sc",   // Scala
         "dart", // Dart

@@ -333,6 +333,10 @@ target; resolution decides which entity that name means.
     C#, JavaScript's dialects), a function of no type is no candidate.
   - **a value, with a name the language's standard types have** (`items.len()`,
     `names.clear()`): only the members of the type it is named after.
+  - **nothing, in a member** (`pay()` for `this.pay()`), where a language lets a
+    member name another so (Java, C#, VB.NET, Kotlin, Scala, Swift, Dart, C++, CUDA,
+    Ruby, Solidity): first the caller's own type's members, then what is of no type.
+  - **a Rust macro's `!`**: only a macro.
 - **Per-file pass** (Phase 2, `relationship_extraction`): a name resolves to the
   definitions of that name in the same file. Its edges are stored only when
   references do not resolve across files (cross-file analysis off).

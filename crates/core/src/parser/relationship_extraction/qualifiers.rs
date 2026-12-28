@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::parser::language_config::LanguageNodeConfig;
-use crate::parser::symbol_table::{UNNAMED, last_segment};
+use crate::parser::symbol_table::UNNAMED;
 
 /// The member and path kinds, by grammar, each with the fields its name may be
 /// in, looked for in order: a kind with none (Kotlin's `navigation_expression`,
