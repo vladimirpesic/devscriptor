@@ -217,14 +217,7 @@ pub(super) fn extract_modifiers(
     if language == "python" && node_text(node, content).contains("@property") {
         modifiers.push("property".to_string());
     }
-    if matches!(language, "javascript" | "typescript" | "tsx")
-        && node.parent().is_some_and(|parent| {
-            parent.kind() == "export_statement"
-                || parent
-                    .parent()
-                    .is_some_and(|grandparent| grandparent.kind() == "export_statement")
-        })
-    {
+    if matches!(language, "javascript" | "typescript" | "tsx") && is_exported(node, content) {
         access_mods.push("export".to_string());
     }
 
@@ -232,6 +225,27 @@ pub(super) fn extract_modifiers(
         (!modifiers.is_empty()).then_some(modifiers),
         (!access_mods.is_empty()).then_some(access_mods),
     )
+}
+
+/// Whether a JavaScript declaration is exported where it is made: `export
+/// function total() {}`, `export const total = () => {}`, `exports.total =
+/// function () {}`.
+fn is_exported(node: Node, content: &str) -> bool {
+    let mut at = node;
+    while let Some(parent) = at.parent() {
+        match parent.kind() {
+            "export_statement" => return true,
+            "assignment_expression" => {
+                return parent.child_by_field_name("left").is_some_and(|left| {
+                    let left = node_text(left, content);
+                    left.starts_with("exports.") || left.starts_with("module.exports")
+                });
+            }
+            "variable_declarator" | "lexical_declaration" | "variable_declaration" => at = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// A declaration's header: its text from its start to its name — its

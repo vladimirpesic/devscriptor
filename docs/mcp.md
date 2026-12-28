@@ -513,7 +513,9 @@ overrides, by name), one implementing a member of a type the index does not
 hold (Rust's `fmt` of `impl Display`), what the runtime calls by name
 (dunders, constructors, `main`, `apply`, `toString`) or through a protocol
 (Go's `String` and `MarshalJSON`, Ruby's `to_s`, JavaScript's `toJSON`),
-getters and setters, Solidity's `public` and `external` functions, and what
+getters and setters, operators and destructors, Solidity's `public` and `external`
+functions, a JavaScript function that is only a value where it is written
+(`return function total() {}`), and what
 framework role files (controllers, views, resolvers, routes, handlers, jobs)
 do not keep private. A class is reached when one of its members is. The surest findings come first,
 `limit` (default 20) of them, and `total_entities_analyzed` counts what was in
@@ -525,8 +527,12 @@ Every finding carries a `confidence` and a `reason`:
 | --- | ---: | --- |
 | Unreachable **private** entity | `0.9` | Nothing in the codebase can reach it |
 | Unreachable **exported** entity | `0.5` | May be used outside the scanned codebase |
-| Unreachable entity whose **name is written elsewhere** | `0.3` | May be reached in a way no reference records: another language, a template, a program a script runs, a string |
+| Unreachable entity whose **name is written elsewhere** | `0.3` | May be reached in a way no reference records: another language, a template, a program a script runs, a string, a name the code puts together (`f"visit_{kind}"`, C's `fs__##name`) |
 | Unreachable method of a type extending one **the index does not hold** | `0.3` | May implement a member of it, which code outside the index calls (a framework's base class, a standard interface) |
+
+A name in a comment or a Markdown file is not written elsewhere, nor is one that is
+told to be another's: where another definition has it, and in a call or a use that is
+certain to be of one.
 
 What an entity's language exports: Rust's `pub`, Go's capitalized names,
 Python's and Dart's names without a leading `_`, a JavaScript or TypeScript

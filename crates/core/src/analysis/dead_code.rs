@@ -28,7 +28,9 @@ pub const CONFIDENCE_PUBLIC: f64 = 0.5;
 /// Confidence that an unreferenced entity whose name is written outside its
 /// own definition — in another file, or elsewhere in its own — is genuinely
 /// dead: the name may reach it in a way no reference records (another
-/// language calling it, a template, a program a script runs, a string).
+/// language calling it, a template, a program a script runs, a string, a name
+/// the code puts together). Not where the name is told to be another's (see
+/// [`names_of_others`]).
 pub const CONFIDENCE_NAMED_ELSEWHERE: f64 = 0.3;
 
 /// Confidence that an unreferenced method of a type extending one the index
@@ -559,6 +561,25 @@ impl EntityInfo {
             || protocol_methods(&self.language).contains(&self.name.as_str())
             // A constructor named after its class.
             || self.owner.as_deref() == Some(self.name.as_str())
+            || self.is_operator()
+    }
+
+    /// Whether it is what an operator, a conversion or the end of a value does
+    /// (`operator==`, `operator bool`, `~Cart`, Swift's `static func +`,
+    /// Kotlin's `operator fun plus`), which code uses without its name.
+    fn is_operator(&self) -> bool {
+        self.name
+            .strip_prefix("operator")
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            // C++'s destructor.
+            || self.name.starts_with('~')
+            || !self
+                .name
+                .contains(|c: char| c.is_alphanumeric() || c == '_')
+            || self
+                .modifiers
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "operator")
     }
 
     /// Whether its language's keywords or naming make it private: `private`,
@@ -571,11 +592,14 @@ impl EntityInfo {
             || self.name.starts_with('#')
     }
 
-    /// Whether it is a getter or a setter (`get total()`, `int get total`).
+    /// Whether it is a getter or a setter (`get total()`, `int get total`,
+    /// Ruby's `def total=(value)`).
     fn is_accessor(&self) -> bool {
-        self.modifiers
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| word == "get" || word == "set")
+        (self.language == "ruby" && self.name.ends_with('='))
+            || self
+                .modifiers
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "get" || word == "set")
     }
 
     /// Whether its file's path names a framework role (see [`ROLE_WORDS`]).
@@ -603,18 +627,25 @@ fn path_in_project(file: &str, roots: &[PathBuf]) -> PathBuf {
 }
 
 /// The types each type extends or implements, and their members: what a
-/// call through a supertype may reach. By name, as references name types.
+/// call through a supertype may reach.
 #[derive(Debug, Default)]
 struct Hierarchy {
-    /// Each type's direct supertypes, as its references name them — those
-    /// the index holds and those it does not (`BaseHTTPRequestHandler`,
-    /// `Runnable`, Rust's `Display`).
-    supertypes: HashMap<String, Vec<String>>,
-    /// The names of the types the index holds.
-    types: HashSet<String>,
+    /// Each type's direct supertypes.
+    supertypes: HashMap<String, Vec<Supertype>>,
     /// Every function of a type, or that implements one: its id, name, type
     /// and the type its definition says it implements a member of.
     members: Vec<(String, String, Option<String>, Option<String>)>,
+}
+
+/// A type another extends or implements.
+#[derive(Debug)]
+struct Supertype {
+    /// As the reference to it names it.
+    written: String,
+    /// The name of the type of the index it is; `None` for one the index does
+    /// not hold (`BaseHTTPRequestHandler`, `Runnable`, Rust's `fmt::Debug`),
+    /// also where it holds another of that name.
+    held: Option<String>,
 }
 
 impl Hierarchy {
@@ -629,22 +660,29 @@ impl Hierarchy {
             let conn = pool.get()?;
             let mut hierarchy = Self::default();
             let mut stmt = conn.prepare(
-                "SELECT e.name, r.target_name FROM symbol_refs r \
-                 JOIN entities e ON e.id = r.source_id \
+                "SELECT e.name, r.target_name, \
+                        (SELECT t.name FROM relationships x JOIN entities t ON t.id = x.target_id \
+                         WHERE x.source_id = r.source_id \
+                           AND x.relationship_type IN ('inherits', 'implements') \
+                           AND (t.name = r.target_name \
+                                OR json_extract(x.metadata, '$.parent') = r.target_name) \
+                         LIMIT 1) \
+                 FROM symbol_refs r JOIN entities e ON e.id = r.source_id \
                  WHERE r.kind IN ('inherits', 'implements')",
             )?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Supertype {
+                        written: row.get(1)?,
+                        held: row.get(2)?,
+                    },
+                ))
+            })?;
             for row in rows {
-                let (ty, supertype): (String, String) = row?;
+                let (ty, supertype) = row?;
                 hierarchy.supertypes.entry(ty).or_default().push(supertype);
             }
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT name FROM entities \
-                 WHERE type IN ('class', 'interface', 'trait', 'struct', 'contract')",
-            )?;
-            hierarchy.types = stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
             let mut stmt = conn.prepare(
                 "SELECT id, name, json_extract(data, '$.parent_class'), \
                         json_extract(data, '$.implements') \
@@ -663,17 +701,18 @@ impl Hierarchy {
         .map_err(|e| crate::error::Error::task_join("blocking task", e))?
     }
 
-    /// The types `ty` extends or implements, directly or through another,
-    /// each once, nearest first; not `ty` itself.
-    fn supertypes_of<'a>(&'a self, ty: &'a str) -> Vec<&'a str> {
+    /// `ty` and the types of the index it extends or implements, directly or
+    /// through another, each once.
+    fn lineage<'a>(&'a self, ty: &'a str) -> Vec<&'a str> {
         let mut seen: HashSet<&str> = HashSet::from([ty]);
-        let mut lineage = Vec::new();
-        let mut next = vec![ty];
-        while let Some(current) = next.pop() {
-            for supertype in self.supertypes.get(current).into_iter().flatten() {
+        let mut lineage = vec![ty];
+        let mut at = 0;
+        while let Some(current) = lineage.get(at) {
+            at += 1;
+            let supertypes = self.supertypes.get(*current).into_iter().flatten();
+            for supertype in supertypes.filter_map(|supertype| supertype.held.as_deref()) {
                 if seen.insert(supertype) {
-                    lineage.push(supertype.as_str());
-                    next.push(supertype);
+                    lineage.push(supertype);
                 }
             }
         }
@@ -683,9 +722,22 @@ impl Hierarchy {
     /// A type `ty` extends or implements, directly or through another, that
     /// the index does not hold.
     fn unindexed_supertype<'a>(&'a self, ty: &'a str) -> Option<&'a str> {
-        self.supertypes_of(ty)
+        self.lineage(ty)
             .into_iter()
-            .find(|supertype| !self.types.contains(*supertype))
+            .filter_map(|ty| self.supertypes.get(ty))
+            .flatten()
+            .find(|supertype| supertype.held.is_none())
+            .map(|supertype| supertype.written.as_str())
+    }
+
+    /// Whether the index does not hold the type `implemented` that `owner`
+    /// implements.
+    fn is_unindexed(&self, owner: Option<&str>, implemented: &str) -> bool {
+        let supertypes = owner.and_then(|owner| self.supertypes.get(owner));
+        !supertypes
+            .into_iter()
+            .flatten()
+            .any(|supertype| supertype.written == implemented && supertype.held.is_some())
     }
 
     /// The ids of the members reached through a type: a member, those it
@@ -713,13 +765,15 @@ impl Hierarchy {
         }
         let mut reached_roots: HashSet<usize> = HashSet::new();
         for (index, (id, name, owner, implements)) in self.members.iter().enumerate() {
-            let mut supertypes: Vec<&str> = owner
+            let outside = implements
                 .as_deref()
-                .map(|owner| self.supertypes_of(owner))
+                .is_some_and(|implemented| self.is_unindexed(owner.as_deref(), implemented));
+            let mut supertypes = owner
+                .as_deref()
+                .map(|owner| self.lineage(owner).split_off(1))
                 .unwrap_or_default();
-            if let Some(implemented) = implements.as_deref() {
-                supertypes.push(implemented);
-                supertypes.extend(self.supertypes_of(implemented));
+            if let Some(implemented) = implements.as_deref().filter(|_| !outside) {
+                supertypes.extend(self.lineage(implemented));
             }
             for supertype in supertypes {
                 for &other in by_type
@@ -731,9 +785,6 @@ impl Hierarchy {
                     parent[a] = b;
                 }
             }
-            let outside = implements
-                .as_deref()
-                .is_some_and(|implemented| !self.types.contains(implemented));
             if outside || reached.contains(id) {
                 reached_roots.insert(index);
             }
@@ -747,6 +798,175 @@ impl Hierarchy {
             .map(|index| self.members[index].0.clone())
             .collect()
     }
+}
+
+/// Whether `file` is a text about code, which uses none.
+fn is_prose(file: &str) -> bool {
+    Path::new(file)
+        .extension()
+        .is_some_and(|extension| extension == "md" || extension == "markdown")
+}
+
+/// Whether `line` of `file` is a comment, whose words use nothing. Go's
+/// `//export Total` and `//go:linkname total` do.
+fn is_comment(line: &str, file: &str) -> bool {
+    let line = line.trim_start();
+    let extension = Path::new(file)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    match extension {
+        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" => line.starts_with('#'),
+        "sql" => line.starts_with("--"),
+        "vb" => line.starts_with('\''),
+        "go" if line.starts_with("//go:") || line.starts_with("//export ") => false,
+        _ => ["//", "/*", "* ", "*/", "<!--"]
+            .iter()
+            .any(|start| line.starts_with(start)),
+    }
+}
+
+/// The words of `line` that names the code makes start with: the text before
+/// what is put in or added (`f"visit_{kind}"`, `'visit_' + kind`,
+/// `"on_#{event}"`), and in C what a macro pastes on (`fs__##name`).
+fn starts_of_names<'l>(line: &'l str, file: &str) -> Vec<&'l str> {
+    let word_before = |end: usize| -> &'l str {
+        let text = line.get(..end).unwrap_or_default();
+        let start = text
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |at| {
+                at + text[at..].chars().next().map_or(1, char::len_utf8)
+            });
+        &text[start..]
+    };
+    let mut starts = Vec::new();
+    if is_cpp_file(file) || file.ends_with(".c") {
+        starts.extend(
+            line.match_indices("##")
+                .map(|(at, _)| word_before(line[..at].trim_end().len())),
+        );
+    }
+    // Text that goes on with a value, or that a value is added to.
+    for (at, c) in line.char_indices() {
+        let after = &line[at + c.len_utf8()..];
+        let word = match c {
+            '{' | '$' | '%' => word_before(at),
+            '#' if after.starts_with('{') => word_before(at),
+            '"' | '\'' | '`' => {
+                let word = word_before(at);
+                let is_added_to = after.trim_start().starts_with('+')
+                    || (file.ends_with(".php") && after.trim_start().starts_with('.'));
+                if !is_added_to && !word.ends_with('_') {
+                    continue;
+                }
+                word
+            }
+            _ => continue,
+        };
+        if line[..at - word.len()].ends_with(['"', '\'', '`']) {
+            starts.push(word);
+        }
+    }
+    // One of a letter or two would be of every name.
+    starts.retain(|start| start.len() >= 3);
+    starts
+}
+
+/// Whether `file` is C++'s, whose templates choose between the functions of one
+/// name by what references do not tell.
+fn is_cpp_file(file: &str) -> bool {
+    Path::new(file)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension,
+                "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" | "cu" | "cuh"
+            )
+        })
+}
+
+/// Whether the JavaScript function `name` whose definition starts with `line`,
+/// after `above`, is only a value there — `return function total() {}`, a
+/// member of an object (`pull() {}`) — which whoever is given it calls, not its
+/// name.
+fn is_only_a_value(above: &str, line: &str, name: &str) -> bool {
+    if above.trim_end().ends_with(['(', ',', '=', '>', ':', '?']) {
+        return true;
+    }
+    let mut words = line
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .skip_while(|word| matches!(*word, "" | "export" | "default" | "async" | "declare"));
+    match words.next() {
+        Some("const" | "let" | "var") => false,
+        Some(word) if word.trim_end_matches('*') == "function" => false,
+        Some(word) if word == name => words.next() != Some("="),
+        _ => true,
+    }
+}
+
+/// How many lines down a definition its name may be: below its decorators.
+const NAME_WITHIN_LINES: u32 = 12;
+
+/// Of the places each of `names` is written at (`written`), those that are told
+/// to be of another definition of that name than one nothing uses: where one is
+/// defined, and where a reference is certain to be of one.
+fn names_of_others<'n>(
+    conn: &rusqlite::Connection,
+    names: &HashSet<&'n str>,
+    written: &HashMap<&'n str, Vec<(String, u32)>>,
+) -> Result<HashMap<&'n str, HashSet<(String, u32)>>> {
+    let mut others: HashMap<&str, HashSet<(String, u32)>> = HashMap::new();
+    let mut defined = conn.prepare(
+        "SELECT file_path, start_line, end_line FROM entities \
+         WHERE name = ?1 AND type NOT IN ('module', 'namespace')",
+    )?;
+    let mut linked = conn.prepare(
+        "SELECT s.file_path, r.metadata FROM entities t \
+         JOIN relationships r ON r.target_id = t.id \
+         JOIN entities s ON s.id = r.source_id \
+         WHERE t.name = ?1 AND r.relationship_type \
+               IN ('calls', 'uses', 'references', 'inherits', 'implements')",
+    )?;
+    for (&name, places) in written {
+        debug_assert!(names.contains(name));
+        let told = others.entry(name).or_default();
+        let rows = defined.query_map([name], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (file, start, end) = row?;
+            let last = end.min(start.saturating_add(NAME_WITHIN_LINES));
+            told.extend(
+                places
+                    .iter()
+                    .find(|(at, line)| *at == file && (start..=last).contains(line))
+                    .cloned(),
+            );
+        }
+        let rows = linked.query_map([name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (file, metadata) = row?;
+            let metadata: serde_json::Value =
+                serde_json::from_str(metadata.as_deref().unwrap_or("{}")).unwrap_or_default();
+            if metadata["ambiguous"] == true || is_cpp_file(&file) {
+                continue;
+            }
+            let lines = metadata["lines"].as_array().into_iter().flatten();
+            told.extend(
+                lines
+                    .filter_map(|line| u32::try_from(line.as_u64()?).ok())
+                    .map(|line| (file.clone(), line)),
+            );
+        }
+    }
+    Ok(others)
 }
 
 impl DeadCodeDetector {
@@ -801,6 +1021,7 @@ impl DeadCodeDetector {
 
         // Find unused entities
         let mut dead_functions = self.find_unused_functions(&hierarchy);
+        self.leave_out_values(&mut dead_functions).await?;
         let mut dead_classes = self.find_unused_classes();
 
         // An unreferenced entity whose name is written outside its own
@@ -925,6 +1146,60 @@ impl DeadCodeDetector {
         Ok(())
     }
 
+    /// Take the JavaScript functions out of `functions` that are only values
+    /// where they are written (see [`is_only_a_value`]).
+    async fn leave_out_values(&self, functions: &mut Vec<UnusedEntity>) -> Result<()> {
+        let members: HashSet<(&str, u32)> = self
+            .functions
+            .iter()
+            .filter(|function| function.owner.is_some())
+            .map(|function| (function.file_path.as_str(), function.start_line))
+            .collect();
+        let mut asked: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+        for function in functions.iter() {
+            let is_script = matches!(
+                function.language.as_str(),
+                "javascript" | "typescript" | "tsx" | "vue" | "svelte"
+            );
+            if is_script && !members.contains(&(function.file_path.as_str(), function.line)) {
+                asked
+                    .entry(function.file_path.clone())
+                    .or_default()
+                    .push((function.line, function.name.clone()));
+            }
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let values: HashSet<(String, u32)> = tokio::task::spawn_blocking(move || {
+            let mut values = HashSet::new();
+            for (file, functions) in asked {
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                for (at, name) in functions {
+                    let line = (at as usize).saturating_sub(1);
+                    let above = lines[..line.min(lines.len())]
+                        .iter()
+                        .rfind(|line| !line.trim().is_empty());
+                    let above = above.copied().unwrap_or_default();
+                    if lines
+                        .get(line)
+                        .is_some_and(|line| is_only_a_value(above, line, &name))
+                    {
+                        values.insert((file.clone(), at));
+                    }
+                }
+            }
+            values
+        })
+        .await
+        .map_err(|e| crate::error::Error::task_join("blocking task", e))?;
+        functions.retain(|function| !values.contains(&(function.file_path.clone(), function.line)));
+        Ok(())
+    }
+
     /// For each of `functions`, then `classes`, where its name is first written
     /// outside its own definition — in another file, or in its own file's other
     /// lines — among all the indexed files, as uses are looked for everywhere:
@@ -976,9 +1251,11 @@ impl DeadCodeDetector {
                     .collect::<rusqlite::Result<_>>()?
             };
             let names: HashSet<&str> = wanted.iter().map(|(name, ..)| name.as_str()).collect();
+            let mut sorted: Vec<&str> = names.iter().copied().collect();
+            sorted.sort_unstable();
             // Every place each name is written: (file, line).
             let mut written: HashMap<&str, Vec<(String, u32)>> = HashMap::new();
-            for file in &files {
+            for file in files.iter().filter(|file| !is_prose(file)) {
                 if !std::fs::metadata(file).is_ok_and(|meta| meta.len() <= MAX_SCANNED_FILE_BYTES) {
                     continue;
                 }
@@ -986,6 +1263,17 @@ impl DeadCodeDetector {
                     continue;
                 };
                 for (number, line) in text.lines().enumerate() {
+                    if is_comment(line, file) {
+                        continue;
+                    }
+                    let at = u32::try_from(number).unwrap_or(u32::MAX).saturating_add(1);
+                    for start in starts_of_names(line, file) {
+                        let first = sorted.partition_point(|name| *name <= start);
+                        let made = sorted[first..].iter();
+                        for name in made.take_while(|name| name.starts_with(start)) {
+                            written.entry(name).or_default().push((file.clone(), at));
+                        }
+                    }
                     let words = line.split(|c: char| {
                         !(c.is_alphanumeric() || matches!(c, '_' | '$' | '?' | '!'))
                     });
@@ -997,20 +1285,25 @@ impl DeadCodeDetector {
                             word.trim_end_matches(['?', '!'])
                         };
                         if let Some(name) = names.get(word) {
-                            let line = u32::try_from(number).unwrap_or(u32::MAX).saturating_add(1);
-                            written.entry(name).or_default().push((file.clone(), line));
+                            written.entry(name).or_default().push((file.clone(), at));
                         }
                     }
                 }
             }
+            let others = {
+                let conn = pool.get()?;
+                names_of_others(&conn, &names, &written)?
+            };
             Ok::<_, crate::error::Error>(
                 wanted
                     .iter()
                     .map(|(name, file, start, end)| {
+                        let others = others.get(name.as_str());
                         written.get(name.as_str()).and_then(|places| {
                             places
                                 .iter()
-                                .find(|(at, line)| at != file || *line < *start || *line > *end)
+                                .filter(|(at, line)| at != file || *line < *start || *line > *end)
+                                .find(|place| others.is_none_or(|told| !told.contains(*place)))
                                 .cloned()
                         })
                     })
@@ -1228,6 +1521,53 @@ impl DeadCodeDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a name made at run time starts with is the text before the value.
+    #[test]
+    fn a_name_the_code_makes_starts_with_the_text_before_the_value() {
+        for (line, file, starts) in [
+            (r#"getattr(self, f"visit_{kind}")"#, "a.py", &["visit_"][..]),
+            ("getattr(self, 'visit_' + kind)", "a.py", &["visit_"]),
+            ("getattr(self, 'visit' + kind)", "a.py", &["visit"]),
+            (r##"send("on_#{event}")"##, "a.rb", &["on_"]),
+            ("this[`on${event}`]()", "a.ts", &["on"][..0]),
+            ("this[`handle${event}`]()", "a.ts", &["handle"]),
+            ("$this->{'add' . $name}()", "a.php", &["add"]),
+            ("load('cart')", "a.js", &[]),
+            ("load('cart').total", "a.js", &[]),
+            (
+                "case UV_FS_##uc: fs__##lc(req); break;",
+                "a.c",
+                &["UV_FS_", "fs__"],
+            ),
+            ("a ## b", "a.py", &[]),
+        ] {
+            assert_eq!(starts_of_names(line, file), starts, "{line}");
+        }
+    }
+
+    /// A function only written as a value is called by who is given it.
+    #[test]
+    fn a_function_written_as_a_value_is_told_from_a_declaration() {
+        for (above, line, is_value) in [
+            ("", "function total(cart) {", false),
+            ("}", "export default async function total(cart) {", false),
+            ("", "function* total() {", false),
+            ("", "export const total = (cart) => {", false),
+            ("", "total = (cart) => {", false),
+            ("", "  return function total(cart) {", true),
+            ("cart.each(", "  function total(item) {", true),
+            (
+                "const add = (tax) =>",
+                "  async function total(cart) {",
+                true,
+            ),
+            ("const rates = {", "  total() {", true),
+            ("const rates = {", "  total: function () {", true),
+        ] {
+            assert_eq!(is_only_a_value(above, line, "total"), is_value, "{line}");
+        }
+    }
 
     #[test]
     fn test_dead_code_report() {

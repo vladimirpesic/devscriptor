@@ -277,3 +277,135 @@ async fn a_protocol_method_is_reached_by_its_runtime() {
     let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["rounded", "rounded", "rounded"], "{found:?}");
 }
+
+/// A name written elsewhere makes an unused function less surely dead only
+/// where that may be of it: not in another definition of the name or a call that
+/// is certain to be of one, nor in a comment or a text about the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_is_another_definition_s_says_nothing() {
+    let found = dead_code(
+        "shop",
+        &[
+            (
+                "cart.py",
+                "class Cart:\n    def total(self):\n        return 1\n\n\n\
+                 def bill(cart: Cart):\n    return cart.total()\n\n\nbill(Cart())\n",
+            ),
+            (
+                "slip.py",
+                "# The total of a slip.\nclass Slip:\n    def total(self):\n        return 2\n\n    \
+                 def sum(self):\n        return 3\n\n\n\
+                 def shown(slip):\n    return getattr(slip, \"sum\")\n\n\nshown(Slip())\n",
+            ),
+            ("README.md", "# Shop\n\nA slip has a total.\n"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(
+        found,
+        [("sum".to_string(), 0.3), ("total".to_string(), 0.5)]
+    );
+}
+
+/// A name that the code puts together may be of any function it can become.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_put_together_may_be_of_what_starts_like_it() {
+    let found = dead_code(
+        "shop",
+        &[
+            (
+                "walk.py",
+                "class Walk:\n    def _visit_cart(self):\n        return 1\n\n    \
+                 def _drop(self):\n        return 2\n\n    \
+                 def walk(self, kind):\n        return getattr(self, f\"_visit_{kind}\")()\n\n\n\
+                 Walk().walk(\"cart\")\n",
+            ),
+            (
+                "run.c",
+                "static void run__open(void) {}\nstatic void run__shut(void) {}\n\
+                 static void stop(void) {}\n\n\
+                 #define STEP(name) run__##name()\n\n\
+                 int main(void) {\n  STEP(open);\n  STEP(shut);\n  return 0;\n}\n",
+            ),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(
+        found,
+        [
+            ("_drop".to_string(), 0.9),
+            ("_visit_cart".to_string(), 0.3),
+            ("run__open".to_string(), 0.3),
+            ("run__shut".to_string(), 0.3),
+            ("stop".to_string(), 0.9),
+        ]
+    );
+}
+
+/// What an operator, a destructor and a setter do is used without a call or a
+/// name; a library's trait is implemented where the project has a type called
+/// the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_used_without_its_name_is_not_dead() {
+    let found = dead_code(
+        "shop",
+        &[
+            (
+                "money.cpp",
+                "struct Money {\n  int cents;\n  ~Money() {}\n  \
+                 bool operator==(const Money& other) const { return cents == other.cents; }\n  \
+                 operator bool() const { return cents != 0; }\n  \
+                 int spare() const { return 1; }\n};\n\nint main() { return Money{1} == Money{2}; }\n",
+            ),
+            (
+                "slip.rb",
+                "class Slip\n  def owner=(name)\n    @owner = name\n  end\nend\n\n\
+                 Slip.new.owner = 1\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub struct Debug;\n\npub struct Till;\n\n\
+                 impl std::fmt::Debug for Till {\n    \
+                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        \
+                 f.write_str(\"till\")\n    }\n}\n\n\
+                 pub fn open(_: Debug) -> Till {\n    Till\n}\n",
+            ),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(
+        found,
+        [("open".to_string(), 0.5), ("spare".to_string(), 0.5)]
+    );
+}
+
+/// An exported JavaScript function is used from outside, and one that is only a
+/// value by who is given it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn javascript_s_exports_and_values_are_told_apart() {
+    let found = dead_code(
+        "shop",
+        &[(
+            "src/cart.ts",
+            "export const total = (cart: number[]) => {\n  return cart.length;\n};\n\n\
+             const spare = (cart: number[]) => {\n  return cart.length;\n};\n\n\
+             export function limit(most: number) {\n  return function limited(cart: number[]) {\n    \
+             return cart.length < most;\n  };\n}\n\n\
+             export const source = new ReadableStream({\n  pull(controller) {\n    \
+             controller.close();\n  },\n});\n",
+        )],
+        "",
+    )
+    .await;
+    assert_eq!(
+        found,
+        [
+            ("limit".to_string(), 0.5),
+            ("spare".to_string(), 0.9),
+            ("total".to_string(), 0.5),
+        ]
+    );
+}
