@@ -7,7 +7,7 @@ use std::path::Path;
 use rusqlite::params_from_iter;
 
 use super::connection::ConnectionPool;
-use super::operations::{path_range, placeholders};
+use super::operations::{begin_write_transaction, path_range, placeholders};
 use crate::entities::EntityId;
 use crate::error::Result;
 use crate::graph::typing::StoredFact;
@@ -19,18 +19,13 @@ fn number(text: &str) -> i64 {
     xxhash_rust::xxh3::xxh3_64(text.as_bytes()).cast_signed()
 }
 
-/// Replace what the file at `path` says with `facts`, and forget what its
-/// references were resolved by: they are about to be again.
-pub(super) fn replace_facts_of_file(
+/// Store what the file at `path` says its names give.
+pub(super) fn insert_facts_of_file(
     tx: &rusqlite::Transaction<'_>,
     path: &str,
     language: &str,
     facts: &[TypeFact],
 ) -> rusqlite::Result<()> {
-    tx.prepare_cached("DELETE FROM type_facts WHERE file_path = ?1")?
-        .execute([path])?;
-    tx.prepare_cached("DELETE FROM type_dependents WHERE file = ?1")?
-        .execute([number(path)])?;
     let mut insert = tx.prepare_cached(
         "INSERT INTO type_facts (file_path, language, name, owner, kind, gives) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -46,6 +41,17 @@ pub(super) fn replace_facts_of_file(
         ])?;
     }
     Ok(())
+}
+
+/// Drop what the file at `path` says its names give, and what its references
+/// were resolved by.
+pub(super) fn forget_facts_of_file(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM type_facts WHERE file_path = ?1")?
+        .execute([path])?;
+    forget_dependents(tx, std::slice::from_ref(&path.to_string()))
 }
 
 /// Forget what the references of the files at `paths`, which are gone, were
@@ -78,6 +84,18 @@ fn fact_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<StoredFact>> {
     .and_then(Option::transpose)
 }
 
+/// The facts of `names` names (that many placeholders) in a range of paths. The
+/// `+` keeps SQLite from reading the whole range in the order asked for, which
+/// is nearly all of them, rather than the few of those names.
+pub(super) fn facts_named_sql(names: usize) -> String {
+    format!(
+        "SELECT file_path, language, name, owner, kind, gives FROM type_facts \
+         WHERE name IN ({}) AND +file_path >= ? AND +file_path < ? \
+         ORDER BY file_path, id",
+        placeholders(names)
+    )
+}
+
 /// See [`super::Database::get_type_facts_named`].
 pub(super) async fn get_type_facts_named(
     pool: &ConnectionPool,
@@ -91,13 +109,7 @@ pub(super) async fn get_type_facts_named(
         let conn = pool.get()?;
         let mut facts = Vec::new();
         for chunk in names.chunks(900) {
-            let sql = format!(
-                "SELECT file_path, language, name, owner, kind, gives FROM type_facts \
-                 WHERE name IN ({}) AND file_path >= ? AND file_path < ? \
-                 ORDER BY file_path, id",
-                placeholders(chunk.len())
-            );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare(&facts_named_sql(chunk.len()))?;
             let rows =
                 stmt.query_map(params_from_iter(chunk.iter().chain([&low, &high])), fact_of)?;
             for row in rows {
@@ -184,34 +196,35 @@ pub(super) async fn get_indexed_among(
     .map_err(|e| crate::error::Error::task_join("read indexed files", e))?
 }
 
-/// See [`super::Database::add_type_dependents`].
-pub(super) async fn add_type_dependents(
-    pool: &ConnectionPool,
-    dependents: Vec<(String, Vec<String>)>,
+/// Record, for each file, the names whose facts its references were resolved
+/// by, for [`super::Database::get_sources_resolved_by`].
+pub(crate) fn add_dependents(
+    conn: &rusqlite::Connection,
+    dependents: &[(String, Vec<String>)],
 ) -> Result<()> {
     if dependents.is_empty() {
         return Ok(());
     }
-    let pool = pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut conn = pool.get()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT OR IGNORE INTO type_dependents (name, file) VALUES (?1, ?2)",
-            )?;
-            for (file, names) in &dependents {
-                let file = number(file);
-                for name in names {
-                    insert.execute([number(name), file])?;
-                }
-            }
+    let tx = begin_write_transaction(conn)?;
+    insert_dependents(&tx, "INSERT OR IGNORE INTO type_dependents", dependents)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// `insert` a row for each name of each file, as the hashes stored.
+pub(super) fn insert_dependents(
+    tx: &rusqlite::Transaction<'_>,
+    insert: &str,
+    dependents: &[(String, Vec<String>)],
+) -> rusqlite::Result<()> {
+    let mut insert = tx.prepare_cached(&format!("{insert} (name, file) VALUES (?1, ?2)"))?;
+    for (file, names) in dependents {
+        let file = number(file);
+        for name in names {
+            insert.execute([number(name), file])?;
         }
-        tx.commit()?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| crate::error::Error::task_join("store type dependents", e))?
+    }
+    Ok(())
 }
 
 /// See [`super::Database::get_sources_resolved_by`].
@@ -250,8 +263,8 @@ pub(super) async fn get_sources_resolved_by(
         let mut sources = Vec::new();
         for chunk in paths.chunks(900) {
             let sql = format!(
-                "SELECT DISTINCT source_id, file_path FROM symbol_refs \
-                 WHERE file_path IN ({}) ORDER BY source_id",
+                "SELECT e.id, e.file_path FROM entities e WHERE e.file_path IN ({}) \
+                 AND EXISTS (SELECT 1 FROM symbol_refs r WHERE r.source_id = e.id) ORDER BY e.id",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;

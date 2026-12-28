@@ -1053,8 +1053,6 @@ pub fn is_type_definition(entity_type: &str) -> bool {
 /// Represents a relationship between two entities
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Relationship {
-    /// Unique identifier
-    pub id: EntityId,
     /// Source entity ID
     pub source_id: EntityId,
     /// Target entity ID
@@ -1063,8 +1061,6 @@ pub struct Relationship {
     pub relationship_type: RelationshipType,
     /// Additional metadata
     pub metadata: Option<serde_json::Value>,
-    /// Creation timestamp
-    pub created_at: OffsetDateTime,
 }
 
 impl Relationship {
@@ -1384,6 +1380,11 @@ impl Entity {
         }
     }
 
+    /// Set the text of the entity, which is stored apart from its other data.
+    pub(crate) fn set_body(&mut self, body: String) {
+        match_entity!(self, e => e.body = body);
+    }
+
     /// Decompose entity into database fields to avoid per-arm cloning in insert operations.
     ///
     /// # Errors
@@ -1403,9 +1404,11 @@ impl Entity {
         // The data column stores just the entity struct (e.g., Function, Class),
         // not the Entity enum wrapper. This is required for row_to_entity() to
         // correctly deserialize the data back into the proper type.
-        let (id, name, file_path, body, location, language, data) = match_entity!(self, e => (
+        let (id, name, file_path, body, location, language, mut data) = match_entity!(self, e => (
             e.id.to_string(), e.name.clone(), e.file_path.clone(), e.body.clone(), e.location, e.language.clone(), serde_json::to_value(e)?,
         ));
+        // Stored once, in its own column.
+        data["body"] = serde_json::Value::from("");
         Ok((id, name, file_path, body, location, language, data))
     }
 }

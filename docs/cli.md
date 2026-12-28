@@ -121,7 +121,7 @@ devscriptor scan [OPTIONS] <PATH>
 | `--incremental` | off | Skip unchanged files (uses mtime+size+hash manifest) |
 | `--embed` | off | Generate embedding vectors inline after scanning. Requires ~4 GB free RAM; skipped automatically if RAM is insufficient |
 | `--skip-embeddings` | off | Force-skip embeddings even when `--embed` is passed (useful in CI) |
-| `--bulk-load` | off | Drop FTS5 triggers before scan, rebuild index at end (3–5× faster FTS for fresh full scans; unsafe for incremental) |
+| `--bulk-load` | off | Rebuild the full-text index once the files are stored, instead of following each change: faster when much of an index is scanned again. A first scan always does |
 | `--metrics` | off | Print an extended quality-metrics summary after scanning: full entity/language distribution, embedding cache-hit rate, peak RSS |
 | `-d, --database` | `devscriptor.db` | Path to the SQLite database |
 
@@ -169,7 +169,7 @@ devscriptor scan ./my-project -i py -e tests/,*_test.py
 # Re-scan only changed files
 devscriptor scan ./my-project --incremental
 
-# First-time scan of a large repo (FTS5 bulk rebuild is faster)
+# Scan everything again in a large repo
 devscriptor scan ./my-project --bulk-load
 
 # CI scan — always skip embeddings regardless of other flags
@@ -826,8 +826,7 @@ devscriptor analyze -p . -k dead-code -o json > analysis.json
 ### Large repo, first time
 
 ```bash
-# Use bulk-load for faster FTS5 indexing on a fresh database
-devscriptor scan . --bulk-load
+devscriptor scan .
 
 # Then embed in the background and check on it
 devscriptor embed --daemon

@@ -173,16 +173,13 @@ fn link_type_use(
     out: &mut Extraction,
 ) {
     let (targets, candidates) = names.capped(types);
-    let now = OffsetDateTime::now_utc();
     out.relationships
         .extend(targets.iter().filter(|to| to.id() != source_id).map(|to| {
             let mut relationship = Relationship {
-                id: Uuid::new_v4(),
                 source_id,
                 target_id: to.id(),
                 relationship_type: RelationshipType::Uses,
                 metadata: Some(serde_json::json!({ "type_reference": name })),
-                created_at: now,
             };
             relationship.mark_ambiguous(candidates);
             relationship

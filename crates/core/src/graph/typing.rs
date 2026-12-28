@@ -26,6 +26,7 @@ use crate::parser::typing::written::{
     self, ANYTHING, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written,
 };
 use crate::parser::typing::{ANY_TYPE, Chain, FactKind, Step, TypeFact, UNTOLD};
+use crate::utils::paths::shared_parts;
 
 /// How many types, values and aliases one receiver is followed through.
 const MAX_STEPS: usize = 64;
@@ -158,6 +159,11 @@ impl Facts {
         self.read.contains(name)
     }
 
+    /// The place of the file at `path`, if a fact or a reference is in it.
+    fn id_of(&self, path: &Path) -> Option<FileId> {
+        self.file_ids.get(path.to_str()?).copied()
+    }
+
     /// The stored path of the file `id`.
     pub(super) fn path(&self, id: FileId) -> &Path {
         &self.files[id].0
@@ -170,7 +176,7 @@ impl Facts {
 }
 
 /// A type a value is of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Type {
     /// Its name.
     pub(super) name: String,
@@ -214,7 +220,7 @@ enum Missing {
 }
 
 /// What a chain comes to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Value {
     /// Nothing the project's files tell.
     Unknown,
@@ -272,8 +278,32 @@ pub(super) struct Types<'a> {
     asked: RefCell<HashSet<String>>,
     /// How many supertypes and bounds are being followed ([`MAX_DEPTH`]).
     depth: Cell<usize>,
+    /// The deepest `depth` has been since the last [`Self::lineage`] began.
+    deepest: Cell<usize>,
     /// The steps made for one receiver ([`MAX_WORK`]).
     work: Cell<usize>,
+    /// How often something was not followed to its end: for want of facts, or
+    /// at one of the limits.
+    unfinished: Cell<usize>,
+    /// The types that types are, as asked with and without [`Self::climbs`].
+    lineages: [RefCell<HashMap<Type, Lineage>>; 2],
+    /// The files that define a type of each name, per family of languages.
+    homes: RefCell<HashMap<String, Vec<(&'a str, Homes<'a>)>>>,
+}
+
+/// The files that define a type of one name, each with the types it defines
+/// one in.
+type Homes<'a> = Arc<Vec<(FileId, Vec<Option<&'a str>>)>>;
+
+/// What [`Types::lineage`] found, and what it took: it is found again without
+/// following anything, but counts, and asks for its names, as if it were.
+struct Lineage {
+    types: Arc<Vec<Type>>,
+    asked: Vec<String>,
+    /// The steps it was followed through.
+    work: usize,
+    /// How much deeper than it was asked for something was followed.
+    deep: usize,
 }
 
 /// The plain value that the member `name` of any type outside the project
@@ -425,7 +455,57 @@ enum Naming {
     Value,
 }
 
-/// What a round of following receivers asked for.
+/// A module that a file imports from, as each file that may hold what it takes
+/// is asked about.
+pub(super) struct Holding<'a, 'm> {
+    module: &'m str,
+    /// The language of the importing file.
+    language: &'a str,
+    files: ModuleFiles<'m>,
+    /// The folder of the project's package that it is in, and what of the
+    /// module is in that.
+    package: Option<(&'a Path, &'m str)>,
+}
+
+impl Holding<'_, '_> {
+    /// How surely what the module gives is defined in `of`, the surest first:
+    /// in the module's own file, or in one of its package that it may pass on;
+    /// `None` when it is not.
+    pub(super) fn of(&self, of: &Path) -> Option<u8> {
+        let is = self.files.is(self.module, of);
+        // The file a path names is all the files it may be.
+        let holds = is || (!matches!(self.files, ModuleFiles::File(_)) && self.files.hold(of));
+        if let Some((folder, rest)) = self.package {
+            match of.strip_prefix(folder) {
+                Ok(within) => {
+                    return match self.language {
+                        "go" => (within.parent() == Some(Path::new(rest))).then_some(0),
+                        "dart" if within == Path::new("lib").join(rest) => Some(0),
+                        _ if holds && !rest.is_empty() => Some(u8::from(!is)),
+                        _ => Some(if is_beside_code(within) { 6 } else { 2 }),
+                    };
+                }
+                Err(_) if self.language == "go" => return None,
+                // What a package passes on of another of the project's.
+                Err(_) => {}
+            }
+        }
+        Some(if is {
+            3
+        } else if holds {
+            4
+        } else if passes_on(self.module, of) {
+            // One a module passes on: `from shop import Cart`, which
+            // `shop/__init__.py` takes from `shop/cart.py`.
+            PASSED_ON
+        } else {
+            ELSEWHERE
+        })
+    }
+}
+
+/// What following receivers asked for.
+#[derive(Debug, Default)]
 pub(super) struct Wanted {
     /// The names nothing was read of yet.
     pub(super) names: HashSet<String>,
@@ -435,6 +515,20 @@ pub(super) struct Wanted {
     pub(super) places: bool,
     /// Every name asked for, read or not.
     pub(super) asked: HashSet<String>,
+}
+
+impl Wanted {
+    /// Whether something was asked for that is still to be read.
+    pub(super) fn is_missing(&self) -> bool {
+        !self.names.is_empty() || !self.imports.is_empty() || self.places
+    }
+
+    /// Add what is to be read of `other`.
+    pub(super) fn add_missing(&mut self, other: &mut Self) {
+        self.names.extend(other.names.drain());
+        self.imports.extend(other.imports.drain());
+        self.places |= other.places;
+    }
 }
 
 impl<'a> Types<'a> {
@@ -447,7 +541,11 @@ impl<'a> Types<'a> {
             wanted_places: Cell::default(),
             asked: RefCell::default(),
             depth: Cell::default(),
+            deepest: Cell::default(),
             work: Cell::default(),
+            unfinished: Cell::default(),
+            lineages: Default::default(),
+            homes: RefCell::default(),
             climbs: Cell::default(),
         }
     }
@@ -488,14 +586,13 @@ impl<'a> Types<'a> {
             Value::Unknown => Receiver::Unknown,
             Value::Module(module, file) => Receiver::Module(module.into(), file),
             Value::Outside => Receiver::Outside,
-            Value::Of(ty) | Value::Itself(ty) => Receiver::Of(Arc::new(self.lineage(&ty))),
+            Value::Of(ty) | Value::Itself(ty) => Receiver::Of(self.lineage(&ty)),
             Value::Above(ty) => {
-                let mut types = self.lineage(&ty);
-                types.remove(0);
-                if types.is_empty() {
+                let types = self.lineage(&ty);
+                if types.len() < 2 {
                     Receiver::Outside
                 } else {
-                    Receiver::Of(Arc::new(types))
+                    Receiver::Of(Arc::new(types[1..].to_vec()))
                 }
             }
         }
@@ -614,7 +711,7 @@ impl<'a> Types<'a> {
     /// none of the project's.
     pub(super) fn module(&self, module: &str, name: &str, file: FileId) -> Receiver {
         if self.facts.places.is_none() {
-            self.wanted_places.set(true);
+            self.want_places();
         }
         if self.is_outside(module, name, file) {
             Receiver::Outside
@@ -678,52 +775,92 @@ impl<'a> Types<'a> {
     /// Vec<T>`, Swift's `extension String` — unless the project has a type of
     /// its name, whose members those are.
     pub(super) fn may_extend(&self, ty: &Type, file: &Path, language: &str) -> bool {
+        self.extends_in(ty, self.facts.id_of(file), file, language)
+    }
+
+    /// [`Self::may_extend`] of a file facts are said in.
+    fn has_members_in(&self, ty: &Type, file: FileId) -> bool {
+        ty.home == Some(file)
+            || self.extends_in(ty, Some(file), self.facts.path(file), self.language(file))
+    }
+
+    fn extends_in(&self, ty: &Type, id: Option<FileId>, file: &Path, language: &str) -> bool {
         let family = language_family(language);
-        let mut homes: Vec<&Path> = self
-            .said(&ty.name)
-            .iter()
-            .filter(|fact| {
-                fact.kind == FactKind::Type && language_family(self.language(fact.file)) == family
-            })
-            .map(|fact| self.facts.path(fact.file))
-            .collect();
-        homes.dedup();
-        let Some(home) = ty.home.map(|home| self.facts.path(home)) else {
+        let homes = self.homes_of(&ty.name, family);
+        let Some(home) = ty.home else {
             return homes.is_empty();
         };
-        if homes.len() < 2 || home == file {
+        if homes.len() < 2 || Some(home) == id {
             return true;
         }
         // The `Item` of `Order` is not that of `Cart`, wherever each is.
-        let places = |of: &Path| -> Vec<Option<&str>> {
-            self.said(&ty.name)
+        let places = |of: Option<FileId>| {
+            homes
                 .iter()
-                .filter(|fact| fact.kind == FactKind::Type && self.facts.path(fact.file) == of)
-                .map(|fact| fact.owner.as_deref())
-                .collect()
+                .find(|(home, _)| Some(*home) == of)
+                .map_or(&[][..], |(_, places)| places)
         };
-        let (mine, theirs) = (places(home), places(file));
+        let (mine, theirs) = (places(Some(home)), places(id));
         if !theirs.is_empty() && !theirs.iter().any(|place| mine.contains(place)) {
             return false;
         }
-        let same_folder = home.parent() == file.parent();
+        let same_folder = || self.facts.path(home).parent() == file.parent();
         // Of several types of one name, whose the members in `file` are.
-        let near = |home: &Path| {
-            let is_header = family == "c" && home.file_stem() == file.file_stem();
-            (home == file, is_header, shared_parts(home, file))
+        let near = |home: FileId| {
+            let path = self.facts.path(home);
+            let is_header = family == "c" && path.file_stem() == file.file_stem();
+            (Some(home) == id, is_header, shared_parts(path, file))
         };
         match language {
             // One type, opened wherever something is added to it.
             "ruby" | "swift" | "objc" | "objective_c" => true,
             "python" | "java" | "php" | "javascript" | "typescript" | "tsx" | "vue" | "svelte"
             | "solidity" => false,
-            "go" => same_folder,
-            "c_sharp" | "vb_net" if same_folder => true,
+            "go" => same_folder(),
+            "c_sharp" | "vb_net" if same_folder() => true,
             _ => {
                 let mine = near(home);
-                homes.iter().all(|other| near(other) <= mine)
+                homes.iter().all(|(other, _)| near(*other) <= mine)
             }
         }
+    }
+
+    /// The files of `family` that define a type `name`, each with the types it
+    /// defines one in.
+    fn homes_of(&self, name: &str, family: &str) -> Homes<'a> {
+        let said = self.said(name);
+        if let Some((_, homes)) = self
+            .homes
+            .borrow()
+            .get(name)
+            .and_then(|families| families.iter().find(|(of, _)| *of == family))
+        {
+            return Arc::clone(homes);
+        }
+        let mut homes: Vec<(FileId, Vec<Option<&'a str>>)> = Vec::new();
+        let mut places: HashMap<FileId, usize> = HashMap::new();
+        let mut known = "";
+        for fact in said.iter().filter(|fact| fact.kind == FactKind::Type) {
+            let of = language_family(self.language(fact.file));
+            if of != family {
+                continue;
+            }
+            known = of;
+            let at = *places.entry(fact.file).or_insert_with(|| {
+                homes.push((fact.file, Vec::new()));
+                homes.len() - 1
+            });
+            homes[at].1.push(fact.owner.as_deref());
+        }
+        let homes = Arc::new(homes);
+        if !homes.is_empty() {
+            self.homes
+                .borrow_mut()
+                .entry(name.to_string())
+                .or_default()
+                .push((known, Arc::clone(&homes)));
+        }
+        homes
     }
 
     /// Everything said of `name`.
@@ -733,9 +870,22 @@ impl<'a> Types<'a> {
         }
         if !self.facts.read.contains(name) {
             self.wanted.borrow_mut().insert(name.to_string());
+            self.unfinished.set(self.unfinished.get() + 1);
             return &[];
         }
         self.facts.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Note that the imports of `file` were asked for and not read yet.
+    fn want_imports_of(&self, file: FileId) {
+        self.wanted_imports.borrow_mut().insert(file);
+        self.unfinished.set(self.unfinished.get() + 1);
+    }
+
+    /// Note that the project's places were asked for and not read yet.
+    fn want_places(&self) {
+        self.wanted_places.set(true);
+        self.unfinished.set(self.unfinished.get() + 1);
     }
 
     fn language(&self, file: FileId) -> &'a str {
@@ -780,9 +930,11 @@ impl<'a> Types<'a> {
     fn deeper<T>(&self, follow: impl FnOnce(&mut usize) -> T) -> Option<T> {
         let depth = self.depth.get();
         if depth >= MAX_DEPTH {
+            self.unfinished.set(self.unfinished.get() + 1);
             return None;
         }
         self.depth.set(depth + 1);
+        self.deepest.set(self.deepest.get().max(depth + 1));
         let value = follow(&mut SUPERTYPE_STEPS.clone());
         self.depth.set(depth);
         Some(value)
@@ -816,7 +968,11 @@ impl<'a> Types<'a> {
         let mut value = Value::Unknown;
         let mut lost = false;
         for (at, step) in chain.0.iter().enumerate() {
-            if *steps == 0 || self.work.get() >= MAX_WORK {
+            if self.work.get() >= MAX_WORK {
+                self.unfinished.set(self.unfinished.get() + 1);
+                return Value::Unknown;
+            }
+            if *steps == 0 {
                 return Value::Unknown;
             }
             *steps -= 1;
@@ -1006,7 +1162,7 @@ impl<'a> Types<'a> {
     /// The import of `file` that binds `name`.
     fn import(&self, file: FileId, name: &str) -> Option<&'a ImportInfo> {
         if !self.facts.imports_read.contains(&file) {
-            self.wanted_imports.borrow_mut().insert(file);
+            self.want_imports_of(file);
             return None;
         }
         let (path, language) = &self.facts.files[file];
@@ -1051,7 +1207,7 @@ impl<'a> Types<'a> {
     /// `of`; of any, when that is `None`.
     fn opens(&self, file: FileId, of: Option<&str>) -> bool {
         if !self.facts.imports_read.contains(&file) {
-            self.wanted_imports.borrow_mut().insert(file);
+            self.want_imports_of(file);
             return false;
         }
         self.table
@@ -1106,11 +1262,7 @@ impl<'a> Types<'a> {
                     .filter(|fact| {
                         matches!(fact.kind, FactKind::Type | FactKind::Alias)
                             && fact.owner.as_deref() == Some(ty.name.as_str())
-                            && self.may_extend(
-                                ty,
-                                self.facts.path(fact.file),
-                                self.language(fact.file),
-                            )
+                            && self.has_members_in(ty, fact.file)
                     })
                     .min_by_key(|fact| Some(fact.file) != ty.home)
             })
@@ -1292,48 +1444,22 @@ impl<'a> Types<'a> {
         })
     }
 
-    /// How surely what the module `module`, as `file` calls it, gives is
-    /// defined in `of`, the surest first: in the module's own file, or in one
-    /// of its package that it may pass on; `None` when it is not.
-    pub(super) fn holds(&self, module: &str, file: FileId, of: &Path) -> Option<u8> {
+    /// The module `module`, as `file` calls it.
+    pub(super) fn holding<'m>(&self, module: &'m str, file: FileId) -> Holding<'a, 'm> {
         let (path, language) = &self.facts.files[file];
-        let files = ModuleFiles::of(module, path);
-        let is = files.is(module, of);
-        let holds = is || files.hold(of);
         if self.facts.places.is_none() {
-            self.wanted_places.set(true);
+            self.want_places();
         }
-        let package = self
-            .facts
-            .places
-            .as_ref()
-            .and_then(|places| places.package_of(module, language));
-        if let Some((folder, rest)) = package {
-            match of.strip_prefix(folder) {
-                Ok(within) => {
-                    return match language.as_str() {
-                        "go" => (within.parent() == Some(Path::new(rest))).then_some(0),
-                        "dart" if within == Path::new("lib").join(rest) => Some(0),
-                        _ if holds && !rest.is_empty() => Some(u8::from(!is)),
-                        _ => Some(if is_beside_code(within) { 6 } else { 2 }),
-                    };
-                }
-                Err(_) if language == "go" => return None,
-                // What a package passes on of another of the project's.
-                Err(_) => {}
-            }
+        Holding {
+            module,
+            language,
+            files: ModuleFiles::of(module, path),
+            package: self
+                .facts
+                .places
+                .as_ref()
+                .and_then(|places| places.package_of(module, language)),
         }
-        Some(if is {
-            3
-        } else if holds {
-            4
-        } else if passes_on(module, of) {
-            // One a module passes on: `from shop import Cart`, which
-            // `shop/__init__.py` takes from `shop/cart.py`.
-            PASSED_ON
-        } else {
-            ELSEWHERE
-        })
     }
 
     /// Whether the module `module`, from which `file` imports `name`, is none
@@ -1350,7 +1476,7 @@ impl<'a> Types<'a> {
             match &self.facts.places {
                 Some(places) => places.has(&place),
                 None => {
-                    self.wanted_places.set(true);
+                    self.want_places();
                     true
                 }
             }
@@ -1449,13 +1575,17 @@ impl<'a> Types<'a> {
                 ModuleFiles::File(module) => module,
                 _ => path.clone(),
             };
-            return candidates
+            let holding = self.holding(module, file);
+            let held: Vec<(u8, &Fact)> = candidates
                 .into_iter()
-                .filter_map(|fact| {
-                    let holds = self.holds(module, file, self.facts.path(fact.file))?;
-                    Some((holds, fact))
-                })
-                .min_by(|(a, x), (b, y)| a.cmp(b).then_with(|| rank(x, &from).cmp(&rank(y, &from))))
+                .filter_map(|fact| Some((holding.of(self.facts.path(fact.file))?, fact)))
+                .collect();
+            let surest = held.iter().map(|(holds, _)| *holds).min()?;
+            return held
+                .into_iter()
+                .filter(|(holds, _)| *holds == surest)
+                .map(|(_, fact)| (rank(fact, &from), fact))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
                 .map(|(_, fact)| fact);
         }
         let has_wildcard = || self.opens(file, None);
@@ -1478,8 +1608,9 @@ impl<'a> Types<'a> {
         candidates
             .iter()
             .filter(sees)
-            .min_by(|a, b| rank(a, path).cmp(&rank(b, path)))
-            .copied()
+            .map(|fact| (rank(fact, path), *fact))
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, fact)| fact)
     }
 
     /// What `name`, written at `place`, stands for.
@@ -1667,18 +1798,14 @@ impl<'a> Types<'a> {
     /// What is said of the member `name` of `ty` or of the nearest type it is
     /// also of, with that type.
     fn said_of_member(&self, ty: &Type, name: &str) -> Vec<(&'a Fact, Type)> {
-        for holder in self.lineage(ty) {
+        for holder in self.lineage(ty).iter() {
             let found: Vec<(&Fact, Type)> = self
                 .said(name)
                 .iter()
                 .filter(|fact| {
                     matches!(fact.kind, FactKind::Value | FactKind::Function)
                         && fact.owner.as_deref() == Some(holder.name.as_str())
-                        && self.may_extend(
-                            &holder,
-                            self.facts.path(fact.file),
-                            self.language(fact.file),
-                        )
+                        && self.has_members_in(holder, fact.file)
                 })
                 .map(|fact| (fact, holder.clone()))
                 .collect();
@@ -1717,9 +1844,8 @@ impl<'a> Types<'a> {
             Value::Of(ty) => (ty, false),
             Value::Itself(ty) => (ty, true),
             Value::Above(ty) => {
-                let mut above = self.lineage(&ty);
-                above.remove(0);
-                return above.into_iter().next().map_or(Value::Unknown, |ty| {
+                let above = self.lineage(&ty).get(1).cloned();
+                return above.map_or(Value::Unknown, |ty| {
                     self.member(Value::Of(ty), name, called, steps)
                 });
             }
@@ -1799,12 +1925,11 @@ impl<'a> Types<'a> {
             }
             // One a type outside holds by extending it: `class Orders extends
             // ArrayList<Order>`.
-            let outside = self
-                .lineage(&ty)
-                .into_iter()
-                .skip(1)
+            let types = self.lineage(&ty);
+            let outside = types[1..]
+                .iter()
                 .find(|ty| ty.home.is_none() && !ty.args.is_empty());
-            return outside.map_or(Value::Unknown, |ty| Self::of_outside(&ty, name));
+            return outside.map_or(Value::Unknown, |ty| Self::of_outside(ty, name));
         }
         Self::of_outside(&ty, name)
     }
@@ -1919,10 +2044,10 @@ impl<'a> Types<'a> {
             _ => return Value::Unknown,
         };
         let holder = if ty.home.is_some() {
-            self.lineage(&ty)
-                .into_iter()
-                .skip(1)
+            self.lineage(&ty)[1..]
+                .iter()
                 .find(|ty| ty.home.is_none() && !ty.args.is_empty())
+                .cloned()
         } else {
             Some(ty)
         };
@@ -2020,16 +2145,53 @@ impl<'a> Types<'a> {
     }
 
     /// `ty`, then the types it extends or implements, the nearest first.
-    fn lineage(&self, ty: &Type) -> Vec<Type> {
+    fn lineage(&self, ty: &Type) -> Arc<Vec<Type>> {
+        let (depth, work) = (self.depth.get(), self.work.get());
+        let known = &self.lineages[usize::from(self.climbs.get())];
+        if let Some(lineage) = known.borrow().get(ty)
+            && depth + lineage.deep <= MAX_DEPTH
+            && work + lineage.work < MAX_WORK
+        {
+            self.work.set(work + lineage.work);
+            self.deepest
+                .set(self.deepest.get().max(depth + lineage.deep));
+            let mut asked = self.asked.borrow_mut();
+            for name in &lineage.asked {
+                if !asked.contains(name) {
+                    asked.insert(name.clone());
+                }
+            }
+            return Arc::clone(&lineage.types);
+        }
+        let asked = self.asked.take();
+        let deepest = self.deepest.replace(depth);
+        let unfinished = self.unfinished.get();
+        let types = Arc::new(self.followed_lineage(ty));
+        let deep = self.deepest.get() - depth;
+        self.deepest.set(deepest.max(depth + deep));
+        let own = self.asked.replace(asked);
+        if self.unfinished.get() == unfinished {
+            let lineage = Lineage {
+                types: Arc::clone(&types),
+                asked: own.iter().cloned().collect(),
+                work: self.work.get() - work,
+                deep,
+            };
+            known.borrow_mut().insert(ty.clone(), lineage);
+        }
+        self.asked.borrow_mut().extend(own);
+        types
+    }
+
+    /// [`Self::lineage`], followed.
+    fn followed_lineage(&self, ty: &Type) -> Vec<Type> {
         let mut types = vec![ty.clone()];
         let mut at = 0;
         while at < types.len() && types.len() < MAX_SUPERTYPES {
             let ty = types[at].clone();
             at += 1;
             for fact in self.said(&ty.name) {
-                if fact.kind != FactKind::Supertype
-                    || !self.may_extend(&ty, self.facts.path(fact.file), self.language(fact.file))
-                {
+                if fact.kind != FactKind::Supertype || !self.has_members_in(&ty, fact.file) {
                     continue;
                 }
                 let mut place = Place {
@@ -2296,14 +2458,6 @@ pub(super) fn is_parameter(name: &str, language: &str) -> bool {
 fn is_interface(name: &str) -> bool {
     let mut chars = name.chars();
     name == ARRAY || (chars.next() == Some('I') && chars.next().is_some_and(char::is_uppercase))
-}
-
-/// How many folders `a` and `b` share from the root.
-fn shared_parts(a: &Path, b: &Path) -> usize {
-    a.components()
-        .zip(b.components())
-        .take_while(|(a, b)| a == b)
-        .count()
 }
 
 /// The module `name` in `module`, as `language` writes it; `None` where a name

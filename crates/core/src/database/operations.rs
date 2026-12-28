@@ -88,21 +88,10 @@ pub(crate) fn path_range(root: &Path) -> (String, String) {
 /// `DELETE` of the relationships of `kinds` (that many placeholders) whose
 /// `side` (`source_id` or `target_id`) is in `ends`: placeholders, or a
 /// subquery.
-///
-/// On the target side the kind is matched by value only (`+relationship_type`).
-/// No index pairs the target with the kind, and with no statistics SQLite chose
-/// the kind's own index, visiting every row of each kind in the database for
-/// every statement: a quarter to a third of a second on an index of 1.3M edges,
-/// paid by every re-parsed file. The target's index finds the few rows of
-/// those targets instead. The source side has `idx_rel_source_type`.
+/// The rows are found through `idx_rel_source` or `idx_rel_target`.
 fn delete_edges_sql(side: &str, kinds: usize, ends: &str) -> String {
-    let kind = if side == "target_id" {
-        "+relationship_type"
-    } else {
-        "relationship_type"
-    };
     format!(
-        "DELETE FROM relationships WHERE {kind} IN ({}) AND {side} IN ({ends})",
+        "DELETE FROM relationships WHERE relationship_type IN ({}) AND {side} IN ({ends})",
         placeholders(kinds)
     )
 }
@@ -225,40 +214,18 @@ fn parse_relationship_type(rel_type: &str) -> crate::entities::RelationshipType 
         .unwrap_or(crate::entities::RelationshipType::RelatedTo)
 }
 
-/// Parse a timestamp column written by the insert paths.
-///
-/// Rows store `&OffsetDateTime` through rusqlite's `time` `ToSql`, whose output
-/// the RFC 3339 reader accepts. A value that is not RFC 3339 reads as the Unix
-/// epoch, with a warning, rather than failing the whole read: `created_at` is
-/// non-critical bookkeeping, and a re-scan writes it again.
-fn parse_db_timestamp(s: &str) -> time::OffsetDateTime {
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap_or_else(
-        |e| {
-            tracing::warn!("non-RFC3339 timestamp {s:?} ({e}); using epoch (re-scan to fix)");
-            time::OffsetDateTime::UNIX_EPOCH
-        },
-    )
-}
-
 /// Deserialise a `Relationship` from named columns on a rusqlite `Row`.
 pub fn row_to_relationship(
     row: &rusqlite::Row,
 ) -> std::result::Result<Relationship, rusqlite::Error> {
-    let id: String = row.get("id")?;
     let source_id: String = row.get("source_id")?;
     let target_id: String = row.get("target_id")?;
     let rel_type: String = row.get("relationship_type")?;
     let metadata: Option<String> = row.get("metadata")?;
-    let created_at: String = row.get("created_at")?;
 
     let relationship_type = parse_relationship_type(&rel_type);
 
-    let created_at = parse_db_timestamp(&created_at);
-
     Ok(Relationship {
-        id: id.parse().map_err(|e| {
-            rusqlite::Error::InvalidParameterName(format!(" malformed relationship id: {e}"))
-        })?,
         source_id: source_id.parse().map_err(|e| {
             rusqlite::Error::InvalidParameterName(format!(" malformed source_id: {e}"))
         })?,
@@ -267,7 +234,6 @@ pub fn row_to_relationship(
         })?,
         relationship_type,
         metadata: metadata.and_then(|m| serde_json::from_str(&m).ok()),
-        created_at,
     })
 }
 
@@ -368,31 +334,11 @@ pub async fn insert_entities(pool: &ConnectionPool, entities: &[Entity]) -> Resu
 }
 
 /// Insert one relationship unless it is already stored (same source, target
-/// and kind) or one of its ends is not (see [`insert_relationships_in`]).
-const INSERT_RELATIONSHIP_IF_ENDS_EXIST: &str = "\
-    INSERT INTO relationships (id, source_id, target_id, relationship_type, metadata, created_at) \
-    SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
-    WHERE EXISTS (SELECT 1 FROM entities WHERE id = ?2) \
-      AND EXISTS (SELECT 1 FROM entities WHERE id = ?3) \
-    ON CONFLICT(source_id, target_id, relationship_type) DO NOTHING";
-
-/// Insert `relationships` in one transaction, skipping any already stored
-/// (same source, target and kind) and any whose source or target is not
-/// stored. Returns, for each, whether it was inserted.
-pub async fn insert_relationships(
-    pool: &ConnectionPool,
-    relationships: Vec<Relationship>,
-) -> Result<Vec<bool>> {
-    let pool = pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.get()?;
-        execute_in_transaction(&conn, |tx| -> Result<Vec<bool>> {
-            Ok(insert_relationships_in(tx, &relationships)?)
-        })
-    })
-    .await
-    .map_err(|e| crate::error::Error::task_join("insert edges", e))?
-}
+/// and kind).
+pub(super) const INSERT_RELATIONSHIP: &str = "\
+    INSERT INTO relationships (source_id, target_id, relationship_type, metadata) \
+    VALUES (?1, ?2, ?3, ?4) \
+    ON CONFLICT DO NOTHING";
 
 /// Batch-insert file info, entities and relationships for multiple parsed files
 /// inside a single SQLite transaction.
@@ -466,11 +412,7 @@ pub async fn batch_insert_parsed_files(
                        updated_at = excluded.updated_at"#,
             )?;
 
-            let mut rel_stmt = tx.prepare_cached(
-                r#"INSERT INTO relationships (id, source_id, target_id, relationship_type, metadata, created_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                   ON CONFLICT(source_id, target_id, relationship_type) DO NOTHING"#,
-            )?;
+            let mut rel_stmt = tx.prepare_cached(INSERT_RELATIONSHIP)?;
 
             // Best-effort: the vec0 table does not exist when vectors are
             // disabled, and then there is nothing to invalidate.
@@ -478,14 +420,16 @@ pub async fn batch_insert_parsed_files(
                 .prepare_cached("DELETE FROM entity_vectors WHERE entity_id = ?1")
                 .ok();
 
-            // A re-parsed file's references and imports replace its old ones.
-            let mut ref_delete = tx.prepare_cached("DELETE FROM symbol_refs WHERE file_path = ?1")?;
+            let mut ref_delete = tx.prepare_cached(
+                "DELETE FROM symbol_refs \
+                 WHERE source_id IN (SELECT id FROM entities WHERE file_path = ?1)",
+            )?;
             let mut import_delete =
                 tx.prepare_cached("DELETE FROM file_imports WHERE file_path = ?1")?;
             let mut ref_stmt = tx.prepare_cached(
-                "INSERT INTO symbol_refs (source_id, file_path, kind, target_name, qualifier, receiver, \
+                "INSERT INTO symbol_refs (source_id, kind, target_name, qualifier, receiver, \
                                           arguments, given, language, line) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let mut import_stmt = tx.prepare_cached(
                 "INSERT INTO file_imports (file_path, module, imported_name, alias, line) \
@@ -582,20 +526,23 @@ pub async fn batch_insert_parsed_files(
 
                 for rel in relationships {
                     relationships_inserted += rel_stmt.execute(rusqlite::params![
-                        rel.id.to_string(),
                         rel.source_id.to_string(),
                         rel.target_id.to_string(),
                         rel.relationship_type.as_str(),
                         rel.metadata.as_ref().map(|m| m.to_string()),
-                        &rel.created_at,
                     ])?;
                 }
 
-                ref_delete.execute([file_path_str])?;
+                // A re-parsed file's references, facts and imports replace its
+                // old ones.
+                if reindex_root.is_some() {
+                    ref_delete.execute([file_path_str])?;
+                    import_delete.execute([file_path_str])?;
+                    super::type_facts::forget_facts_of_file(tx, file_path_str)?;
+                }
                 for reference in refs {
                     ref_stmt.execute(rusqlite::params![
                         reference.source_id.to_string(),
-                        file_path_str,
                         reference.kind.as_str(),
                         reference.target_name,
                         reference.qualifier,
@@ -608,13 +555,12 @@ pub async fn batch_insert_parsed_files(
                 }
                 // `alias` holds the name the import binds in the file,
                 // `imported_name` the member it names, if any, and `line` where.
-                super::type_facts::replace_facts_of_file(
+                super::type_facts::insert_facts_of_file(
                     tx,
                     file_path_str,
                     &file_info.language,
                     facts,
                 )?;
-                import_delete.execute([file_path_str])?;
                 for import in imports {
                     import_stmt.execute(rusqlite::params![
                         file_path_str,
@@ -663,8 +609,10 @@ pub async fn get_symbol_refs_for_sources(
         let mut refs = Vec::new();
         for chunk in ids.chunks(900) {
             let sql = format!(
-                "SELECT source_id, kind, target_name, qualifier, line, file_path, language, receiver, \
-                        arguments, given FROM symbol_refs WHERE source_id IN ({}) ORDER BY id",
+                "SELECT r.source_id, r.kind, r.target_name, r.qualifier, r.line, e.file_path, \
+                        r.language, r.receiver, r.arguments, r.given \
+                 FROM symbol_refs r JOIN entities e ON e.id = r.source_id \
+                 WHERE r.source_id IN ({}) ORDER BY r.id",
                 placeholders(chunk.len())
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -727,69 +675,84 @@ pub async fn get_symbol_refs_for_sources(
 ///
 /// An endpoint is missing when another writer (the watcher, the query-time
 /// freshness check, a scan in another process) deleted it after the
-/// definitions a reference resolved against were read. With foreign keys on,
-/// that one edge would fail the transaction.
+/// definitions a reference resolved against were read. The foreign keys refuse
+/// that one edge, and the transaction goes on. They tell it, not a condition in
+/// the statement: an `INSERT … SELECT` may insert several rows, and SQLite
+/// would copy each page it changes to a journal of the statement first.
 fn insert_relationships_in(
     tx: &rusqlite::Transaction<'_>,
     relationships: &[Relationship],
 ) -> rusqlite::Result<Vec<bool>> {
-    let mut stmt = tx.prepare_cached(INSERT_RELATIONSHIP_IF_ENDS_EXIST)?;
+    let mut stmt = tx.prepare_cached(INSERT_RELATIONSHIP)?;
     let mut inserted = Vec::with_capacity(relationships.len());
     for rel in relationships {
-        let rows = stmt.execute(rusqlite::params![
-            rel.id.to_string(),
-            rel.source_id.to_string(),
-            rel.target_id.to_string(),
-            rel.relationship_type.as_str(),
-            rel.metadata
-                .as_ref()
-                .map(|m| m.to_string())
-                .unwrap_or_default(),
-            &rel.created_at,
-        ])?;
-        inserted.push(rows == 1);
+        inserted.push(insert_unless_refused(
+            &mut stmt,
+            rusqlite::params![
+                rel.source_id.to_string(),
+                rel.target_id.to_string(),
+                rel.relationship_type.as_str(),
+                rel.metadata.as_ref().map(ToString::to_string),
+            ],
+        )?);
     }
     Ok(inserted)
 }
 
-/// See [`super::Database::replace_edges_of_sources`].
-pub async fn replace_edges_of_sources(
-    pool: &ConnectionPool,
+/// Run `insert`, an [`INSERT_RELATIONSHIP`], with `columns`. Returns whether it
+/// inserted the row: not when it is stored, nor when an end of it is not.
+pub(super) fn insert_unless_refused(
+    insert: &mut rusqlite::Statement<'_>,
+    columns: impl rusqlite::Params,
+) -> rusqlite::Result<bool> {
+    match insert.execute(columns) {
+        Ok(rows) => Ok(rows == 1),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Replace the edges derived from the references of `source_ids` with `edges`,
+/// in one transaction: their forward edges other than the nesting of members
+/// in types (`has_method`, `method_of`, which come from the file's structure),
+/// and the reverse rows whose target they are. Returns, for each of `edges`,
+/// whether it was inserted; one already stored, or whose ends are not, is
+/// skipped.
+pub(crate) fn replace_edges_of_sources(
+    conn: &rusqlite::Connection,
     source_ids: &[EntityId],
-    edges: Vec<Relationship>,
+    edges: &[Relationship],
 ) -> Result<Vec<bool>> {
-    let pool = pool.clone();
     let ids: Vec<String> = source_ids.iter().map(ToString::to_string).collect();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.get()?;
-        execute_in_transaction(&conn, |tx| -> Result<Vec<bool>> {
-            // The forward edges the sources' references yield, and their
-            // reverse rows; not the nesting, which comes from the file.
-            let forward: Vec<&str> = RelationshipType::ALL
-                .iter()
-                .filter(|kind| !kind.is_reverse() && !kind.is_nesting())
-                .map(RelationshipType::as_str)
-                .collect();
-            let reverse: Vec<&str> = RelationshipType::ALL
-                .iter()
-                .filter(|kind| kind.is_reverse())
-                .map(RelationshipType::as_str)
-                .collect();
-            for chunk in ids.chunks(800) {
-                for (kinds, side) in [(&forward, "source_id"), (&reverse, "target_id")] {
-                    let sql = delete_edges_sql(side, kinds.len(), &placeholders(chunk.len()));
-                    let params = kinds
-                        .iter()
-                        .map(|kind| kind as &dyn rusqlite::ToSql)
-                        .chain(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
-                    tx.execute(&sql, rusqlite::params_from_iter(params))?;
-                }
+    execute_in_transaction(conn, |tx| -> Result<Vec<bool>> {
+        // The forward edges the sources' references yield, and their reverse
+        // rows; not the nesting, which comes from the file.
+        let forward: Vec<&str> = RelationshipType::ALL
+            .iter()
+            .filter(|kind| !kind.is_reverse() && !kind.is_nesting())
+            .map(RelationshipType::as_str)
+            .collect();
+        let reverse: Vec<&str> = RelationshipType::ALL
+            .iter()
+            .filter(|kind| kind.is_reverse())
+            .map(RelationshipType::as_str)
+            .collect();
+        for chunk in ids.chunks(800) {
+            for (kinds, side) in [(&forward, "source_id"), (&reverse, "target_id")] {
+                let sql = delete_edges_sql(side, kinds.len(), &placeholders(chunk.len()));
+                let params = kinds
+                    .iter()
+                    .map(|kind| kind as &dyn rusqlite::ToSql)
+                    .chain(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+                tx.execute(&sql, rusqlite::params_from_iter(params))?;
             }
-            Ok(insert_relationships_in(tx, &edges)?)
-        })
+        }
+        Ok(insert_relationships_in(tx, edges)?)
     })
-    .await
-    .map_err(|e| crate::error::Error::task_join("replace edges", e))?
 }
 
 /// The kinds of edge that make their source depend on their target. Only
@@ -977,8 +940,9 @@ pub async fn get_cross_file_references(
                     .push((kind, reference));
             }
             let mut stmt = conn.prepare(&format!(
-                "SELECT source_id, target_name, kind, line, qualifier FROM symbol_refs \
-                 WHERE file_path IN ({}) ORDER BY id",
+                "SELECT r.source_id, r.target_name, r.kind, r.line, r.qualifier \
+                 FROM entities e CROSS JOIN symbol_refs r ON r.source_id = e.id \
+                 WHERE e.file_path IN ({}) ORDER BY r.id",
                 placeholders(chunk.len())
             ))?;
             let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
@@ -1273,11 +1237,13 @@ pub async fn get_sources_referring_to(
             // resolution looks up by the imported name.
             let names = placeholders(chunk.len());
             let sql = format!(
-                "SELECT source_id, file_path FROM symbol_refs \
-                 WHERE target_name IN ({names}) AND file_path >= ? AND file_path < ? \
+                "SELECT r.source_id, e.file_path FROM symbol_refs r \
+                 JOIN entities e ON e.id = r.source_id \
+                 WHERE r.target_name IN ({names}) AND e.file_path >= ? AND e.file_path < ? \
                  UNION \
-                 SELECT r.source_id, r.file_path FROM file_imports i \
-                 JOIN symbol_refs r ON r.file_path = i.file_path AND r.target_name = i.alias \
+                 SELECT r.source_id, i.file_path FROM file_imports i \
+                 CROSS JOIN entities e ON e.file_path = i.file_path \
+                 CROSS JOIN symbol_refs r ON r.source_id = e.id AND r.target_name = i.alias \
                  WHERE i.imported_name IN ({names}) AND i.file_path >= ? AND i.file_path < ?"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1316,11 +1282,13 @@ pub async fn get_reference_sites(
         for chunk in names.chunks(400) {
             let names = placeholders(chunk.len());
             let sql = format!(
-                "SELECT file_path, line, language FROM symbol_refs \
-                 WHERE target_name IN ({names}) AND file_path >= ? AND file_path < ? \
+                "SELECT e.file_path, r.line, r.language FROM symbol_refs r \
+                 JOIN entities e ON e.id = r.source_id \
+                 WHERE r.target_name IN ({names}) AND e.file_path >= ? AND e.file_path < ? \
                  UNION \
-                 SELECT r.file_path, r.line, r.language FROM file_imports i \
-                 JOIN symbol_refs r ON r.file_path = i.file_path AND r.target_name = i.alias \
+                 SELECT i.file_path, r.line, r.language FROM file_imports i \
+                 CROSS JOIN entities e ON e.file_path = i.file_path \
+                 CROSS JOIN symbol_refs r ON r.source_id = e.id AND r.target_name = i.alias \
                  WHERE i.imported_name IN ({names}) AND i.file_path >= ? AND i.file_path < ? \
                  UNION \
                  SELECT i.file_path, i.line, f.language FROM file_imports i \
@@ -1371,8 +1339,9 @@ pub async fn get_uses_named(
     tokio::task::spawn_blocking(move || {
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT file_path, line, qualifier FROM symbol_refs \
-             WHERE target_name = ?1 ORDER BY file_path, line LIMIT ?2",
+            "SELECT DISTINCT e.file_path, r.line, r.qualifier FROM symbol_refs r \
+             JOIN entities e ON e.id = r.source_id \
+             WHERE r.target_name = ?1 ORDER BY e.file_path, r.line LIMIT ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![name, limit], |row| {
             Ok((
@@ -1409,14 +1378,14 @@ pub async fn get_call_sites(
         for chunk in names.chunks(400) {
             let names = placeholders(chunk.len());
             let sql = format!(
-                "SELECT r.file_path, r.line, r.language, e.name FROM symbol_refs r \
+                "SELECT e.file_path, r.line, r.language, e.name FROM symbol_refs r \
                  JOIN entities e ON e.id = r.source_id \
                  WHERE r.kind = 'calls' AND r.target_name IN ({names}) \
-                 AND r.file_path >= ? AND r.file_path < ? \
+                 AND e.file_path >= ? AND e.file_path < ? \
                  UNION \
-                 SELECT r.file_path, r.line, r.language, e.name FROM file_imports i \
-                 JOIN symbol_refs r ON r.file_path = i.file_path AND r.target_name = i.alias \
-                 JOIN entities e ON e.id = r.source_id \
+                 SELECT e.file_path, r.line, r.language, e.name FROM file_imports i \
+                 CROSS JOIN entities e ON e.file_path = i.file_path \
+                 CROSS JOIN symbol_refs r ON r.source_id = e.id AND r.target_name = i.alias \
                  WHERE r.kind = 'calls' AND i.imported_name IN ({names}) \
                  AND i.file_path >= ? AND i.file_path < ?"
             );
@@ -1442,6 +1411,36 @@ pub async fn get_call_sites(
     })
     .await
     .map_err(|e| crate::error::Error::task_join("read call sites", e))?
+}
+
+/// See [`super::Database::get_referring_sources`].
+pub async fn get_referring_sources(
+    pool: &ConnectionPool,
+    root: &Path,
+) -> Result<Vec<(EntityId, String)>> {
+    let (low, high) = path_range(root);
+    super::load::on(
+        pool,
+        "read the entities that refer to others",
+        move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_path FROM entities e WHERE file_path >= ?1 AND file_path < ?2 \
+             AND EXISTS (SELECT 1 FROM symbol_refs r WHERE r.source_id = e.id)",
+            )?;
+            let rows = stmt.query_map([low, high], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut sources = Vec::new();
+            for row in rows {
+                let (id, file) = row?;
+                if let Ok(id) = id.parse() {
+                    sources.push((id, file));
+                }
+            }
+            Ok(sources)
+        },
+    )
+    .await
 }
 
 /// See [`super::Database::count_entities_under`].
@@ -1486,7 +1485,7 @@ pub async fn fts_search_entities(
 
         let entities = if let Some(ref et) = entity_type {
             let mut stmt = conn.prepare_cached(
-                "SELECT e.type, e.data
+                "SELECT e.type, e.body, e.data
                  FROM entities e
                  INNER JOIN (
                      SELECT rowid, rank
@@ -1502,7 +1501,7 @@ pub async fn fts_search_entities(
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare_cached(
-                "SELECT e.type, e.data
+                "SELECT e.type, e.body, e.data
                  FROM entities e
                  INNER JOIN (
                      SELECT rowid, rank
@@ -1536,7 +1535,7 @@ pub async fn search_entities(
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT type, data
+            SELECT type, body, data
             FROM entities
             WHERE name LIKE ?1 ESCAPE '\'
             LIMIT ?2
@@ -1568,7 +1567,7 @@ pub async fn get_entities_by_exact_name(
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT type, data
+            SELECT type, body, data
             FROM entities
             WHERE name = ?1
             LIMIT ?2
@@ -1635,7 +1634,7 @@ pub async fn get_entities_by_file(pool: &ConnectionPool, file_path: &str) -> Res
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT type, data
+            SELECT type, body, data
             FROM entities WHERE file_path = ?1
             "#,
         )?;
@@ -1661,7 +1660,7 @@ pub async fn get_relationships(
     tokio::task::spawn_blocking(move || {
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, source_id, target_id, relationship_type, metadata, created_at \
+            "SELECT source_id, target_id, relationship_type, metadata \
              FROM relationships WHERE source_id = ?1 OR target_id = ?1",
         )?;
 
@@ -1694,7 +1693,7 @@ pub async fn get_relationships_for_ids(
         let conn = pool.get()?;
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT id, source_id, target_id, relationship_type, metadata, created_at \
+            "SELECT source_id, target_id, relationship_type, metadata \
              FROM relationships WHERE source_id IN ({}) OR target_id IN ({})",
             placeholders, placeholders
         );
@@ -1727,7 +1726,7 @@ pub async fn get_all_functions(pool: &ConnectionPool) -> Result<Vec<crate::entit
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT type, data
+            SELECT type, body, data
             FROM entities
             WHERE type = 'function'
             "#,
@@ -1762,7 +1761,7 @@ pub async fn get_all_classes(pool: &ConnectionPool) -> Result<Vec<crate::entitie
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT type, data
+            SELECT type, body, data
             FROM entities
             WHERE type = 'class'
             "#,
@@ -1798,7 +1797,7 @@ pub async fn get_all_relationships(
     tokio::task::spawn_blocking(move || {
         let conn = pool.get()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, source_id, target_id, relationship_type, metadata, created_at \
+            "SELECT source_id, target_id, relationship_type, metadata \
              FROM relationships",
         )?;
 
@@ -2235,7 +2234,7 @@ pub async fn reconcile_file_entities(
 pub fn row_to_entity(row: &rusqlite::Row) -> std::result::Result<Entity, rusqlite::Error> {
     let entity_type: String = row.get("type")?;
     let data: String = row.get("data")?;
-    crate::database::vector::data_to_entity(&entity_type, &data)
+    crate::database::vector::data_to_entity(&entity_type, row.get("body")?, &data)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))
 }
 
@@ -2259,10 +2258,10 @@ mod tests {
         .expect("read the plan")
     }
 
-    /// The reverse rows of a set of entities' edges are found through the
-    /// target, not by visiting every row of their kinds.
+    /// The edges of a set of entities are found through their source, which
+    /// their key starts with, or their target, not by visiting every row.
     #[test]
-    fn reverse_rows_are_deleted_through_the_target_index() {
+    fn edges_are_deleted_through_the_index_of_their_end() {
         let subquery = "SELECT id FROM entities WHERE file_path IN (?)";
         for ends in ["?,?,?", subquery] {
             let reverse = plan(&delete_edges_sql("target_id", 6, ends));
@@ -2270,18 +2269,27 @@ mod tests {
                 reverse.iter().any(|step| step.contains("idx_rel_target")),
                 "{reverse:?}"
             );
-            assert!(
-                !reverse.iter().any(|step| step.contains("idx_rel_type")),
-                "{reverse:?}"
-            );
             let forward = plan(&delete_edges_sql("source_id", 8, ends));
             assert!(
-                forward
-                    .iter()
-                    .any(|step| step.contains("idx_rel_source_type")),
+                forward.iter().any(
+                    |step| step.contains("PRIMARY KEY") && step.contains("relationship_type=?")
+                ),
                 "{forward:?}"
             );
         }
+    }
+
+    /// What is said of a few names is found by the names, not by visiting all
+    /// that is said under the root.
+    #[test]
+    fn facts_are_read_through_the_index_of_their_names() {
+        let steps = plan(&crate::database::type_facts::facts_named_sql(3));
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("idx_type_facts_name")),
+            "{steps:?}"
+        );
     }
 
     /// The range holds exactly the paths under the root, whichever separator

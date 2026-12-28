@@ -14,16 +14,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
-use uuid::Uuid;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use crate::database::{Database, StoredRef};
+use crate::database::connection::ConnectionPool;
+use crate::database::load::NewEdges;
+use crate::database::{Database, StoredRef, operations, type_facts};
 use crate::entities::{EntityId, Relationship, RelationshipType, SymbolRef, is_type_definition};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::overloads::{self, Asked};
 use crate::graph::places::Places;
 use crate::graph::typing::{
-    Facts, FileId, PASSED_ON, Receiver, Types, is_parameter, path_key, submodule, universal,
+    Facts, FileId, PASSED_ON, Receiver, Types, Wanted, is_parameter, path_key, submodule, universal,
 };
 use crate::parser::SymbolEntry;
 use crate::parser::cross_file::{
@@ -36,6 +38,7 @@ use crate::parser::symbol_table::{
     last_segment, same_type_name,
 };
 use crate::parser::typing::{ANY_TYPE, Chain};
+use crate::utils::release_freed_memory;
 
 /// How many sources [`rebuild_edges_for_sources`] derives per transaction.
 const CHUNK: usize = 4096;
@@ -111,7 +114,6 @@ fn resolve_reference(
         }
         _ => serde_json::json!({ "type_reference": name, "lines": [reference.line] }),
     };
-    let now = OffsetDateTime::now_utc();
     resolution
         .entity_ids()
         .iter()
@@ -132,12 +134,10 @@ fn resolve_reference(
                 kind => kind,
             };
             let mut relationship = Relationship {
-                id: Uuid::new_v4(),
                 source_id: source.id,
                 target_id,
                 relationship_type,
                 metadata: Some(metadata(relationship_type)),
-                created_at: now,
             };
             relationship.mark_ambiguous(resolution.candidates());
             relationship
@@ -251,15 +251,12 @@ fn resolve_member(
     let of = match receiver {
         Receiver::Unknown | Receiver::Itself(..) => return None,
         Receiver::Module(module, file) => {
+            let holding = types.holding(module, *file);
             return table.resolve_in_module(
                 name,
                 source.file_path,
                 source.language,
-                |entry| {
-                    fits(entry)
-                        .then(|| types.holds(module, *file, &entry.file_path))
-                        .flatten()
-                },
+                |entry| fits(entry).then(|| holding.of(&entry.file_path)).flatten(),
                 given,
                 fanout,
             );
@@ -413,6 +410,124 @@ pub async fn derive_edges_for_new_sources(
     derive_edges(db, source_ids, resolution, Write::Insert).await
 }
 
+/// What [`derive_edges`] has written.
+enum Job {
+    /// The edges derived from `sources`, each with whether it joins entities
+    /// of different files.
+    Edges {
+        sources: Vec<EntityId>,
+        edges: Vec<Relationship>,
+        crosses: Vec<bool>,
+    },
+    /// The names each file's references were followed by.
+    Dependents(Vec<(String, Vec<String>)>),
+    /// There is no more to come.
+    End,
+}
+
+/// The thread that writes what [`derive_edges`] derives, while it derives more:
+/// either takes about as long as the other. At most one job waits for the one
+/// being written, so three groups of edges are held at once.
+struct Writer {
+    jobs: mpsc::Sender<Job>,
+    thread: JoinHandle<Result<Stored>>,
+}
+
+/// What a [`Writer`] stored: how many edges, how many of those join entities
+/// of different files, and how long it took.
+#[derive(Debug, Default)]
+struct Stored {
+    inserted: usize,
+    cross_file: usize,
+    writing: Duration,
+}
+
+impl Writer {
+    fn start(pool: ConnectionPool, write: Write) -> Self {
+        let (jobs, waiting) = mpsc::channel(1);
+        let thread = tokio::task::spawn_blocking(move || match write {
+            Write::Replace => Self::replace(&pool, waiting),
+            Write::Insert => Self::insert(&pool, waiting),
+        });
+        Self { jobs, thread }
+    }
+
+    /// Store each job as it comes, in place of the edges its sources had.
+    fn replace(pool: &ConnectionPool, mut jobs: mpsc::Receiver<Job>) -> Result<Stored> {
+        let conn = pool.get()?;
+        let mut stored = Stored::default();
+        while let Some(job) = jobs.blocking_recv() {
+            let started = Instant::now();
+            match job {
+                Job::Dependents(dependents) => type_facts::add_dependents(&conn, &dependents)?,
+                Job::Edges {
+                    sources,
+                    edges,
+                    crosses,
+                } => {
+                    let written = operations::replace_edges_of_sources(&conn, &sources, &edges)?;
+                    for (crosses, _) in crosses.iter().zip(written).filter(|(_, written)| *written)
+                    {
+                        stored.inserted += 1;
+                        stored.cross_file += usize::from(*crosses);
+                    }
+                }
+                Job::End => break,
+            }
+            stored.writing += started.elapsed();
+        }
+        Ok(stored)
+    }
+
+    /// Store the jobs of new sources, once all have come.
+    fn insert(pool: &ConnectionPool, mut jobs: mpsc::Receiver<Job>) -> Result<Stored> {
+        let new = NewEdges::new(pool)?;
+        let mut writing = Duration::ZERO;
+        loop {
+            let job = jobs.blocking_recv();
+            let started = Instant::now();
+            match job {
+                Some(Job::Dependents(dependents)) => new.add_dependents(&dependents)?,
+                Some(Job::Edges { edges, crosses, .. }) => new.add(&edges, &crosses)?,
+                Some(Job::End) => {
+                    let (inserted, cross_file) = new.store()?;
+                    return Ok(Stored {
+                        inserted,
+                        cross_file,
+                        writing: writing + started.elapsed(),
+                    });
+                }
+                // The derivation failed or was cancelled.
+                None => return Ok(Stored::default()),
+            }
+            writing += started.elapsed();
+        }
+    }
+
+    /// Have `job` written, after those before it.
+    async fn write(&mut self, job: Job) -> Result<()> {
+        if self.jobs.send(job).await.is_ok() {
+            return Ok(());
+        }
+        // The thread ends before its jobs do only at an error.
+        self.ended().await.and(Err(Error::Generic(
+            "the thread that writes edges ended early".to_string(),
+        )))
+    }
+
+    /// What was stored, once every job is written.
+    async fn finish(mut self) -> Result<Stored> {
+        self.write(Job::End).await?;
+        self.ended().await
+    }
+
+    async fn ended(&mut self) -> Result<Stored> {
+        (&mut self.thread)
+            .await
+            .map_err(|error| Error::task_join("write edges", error))?
+    }
+}
+
 /// How [`derive_edges`] stores a chunk's edges.
 #[derive(Debug, Clone, Copy)]
 enum Write {
@@ -429,7 +544,7 @@ async fn derive_edges(
     resolution: Resolution<'_>,
     write: Write,
 ) -> Result<(usize, usize)> {
-    let (mut inserted, mut cross_file) = (0, 0);
+    let mut writer = Writer::start(db.conn_pool().clone(), write);
     // The definitions of every name read so far, and the imports of every
     // file: all a name has under the root, or all a file has.
     let mut table = SymbolTable::new();
@@ -564,7 +679,7 @@ async fn derive_edges(
             resolution.root,
         )
         .await?;
-        db.add_type_dependents(dependents).await?;
+        writer.write(Job::Dependents(dependents)).await?;
         // The types that what the references name stands for: `Hono` of an
         // `export { Hono as HonoBase }`.
         let names: Vec<String> = receivers
@@ -590,12 +705,29 @@ async fn derive_edges(
             resolution,
         };
         // Of the calls that several definitions are equally good for, what
-        // each gives and those take.
-        let tied = sources.tied(&table, &Types::new(&facts, &table), &refs);
+        // each gives and those take. What finding them asks for is read, and
+        // those that asked are gone over again: what one is of does not depend
+        // on what another had read.
+        let mut asked_by = AskedBy::default();
+        let mut tied = Vec::new();
+        let mut pending: Vec<&StoredRef> = refs.iter().collect();
+        while !pending.is_empty() {
+            let mut missing = Wanted::default();
+            let types = Types::new(&facts, &table);
+            pending.retain(|&stored| {
+                let found = sources.tied(&table, &types, stored);
+                let is_unfinished = asked_by.settle(stored, &types, &mut missing);
+                if !is_unfinished {
+                    tied.extend(found.map(|asks| (stored, asks)));
+                }
+                is_unfinished
+            });
+            drop(types);
+            read_wanted(db, missing, &mut facts, &mut table, resolution.root).await?;
+        }
         let (given, dependents) =
             follow_given(db, &tied, &mut facts, &mut table, resolution.root).await?;
-        db.add_type_dependents(dependents).await?;
-        let types = Types::new(&facts, &table);
+        writer.write(Job::Dependents(dependents)).await?;
         timing.receivers += started.elapsed();
 
         // The chunk's sources in groups whose references stay under
@@ -622,25 +754,45 @@ async fn derive_edges(
             }
             let started = Instant::now();
             let mut edges = Vec::new();
-            for stored in &group_refs {
-                let source = sources.source_of(stored);
-                let narrow = |candidates: &mut Vec<&SymbolEntry>, strictly: bool| {
-                    if let Some(list) = stored.reference.given.as_deref() {
-                        overloads::narrow(
-                            candidates,
-                            list,
-                            &stored.language,
-                            strictly,
-                            |at| given.argument(stored, source.owner, at),
-                            |asked| given.known.get(asked).cloned(),
-                        );
+            let mut pending = group_refs.clone();
+            while !pending.is_empty() {
+                let mut missing = Wanted::default();
+                let types = Types::new(&facts, &table);
+                pending.retain(|&stored| {
+                    let source = sources.source_of(stored);
+                    let narrow = |candidates: &mut Vec<&SymbolEntry>, strictly: bool| {
+                        if let Some(list) = stored.reference.given.as_deref() {
+                            overloads::narrow(
+                                candidates,
+                                list,
+                                &stored.language,
+                                strictly,
+                                |at| given.argument(stored, source.owner, at),
+                                |asked| given.known.get(asked).cloned(),
+                            );
+                        }
+                    };
+                    let found = sources.edges_of(&table, &types, stored, &source, &narrow);
+                    let is_unfinished = asked_by.settle(stored, &types, &mut missing);
+                    if !is_unfinished {
+                        edges.extend(found);
                     }
-                };
-                edges.extend(sources.edges_of(&table, &types, stored, &source, &narrow));
+                    is_unfinished
+                });
+                drop(types);
+                read_wanted(db, missing, &mut facts, &mut table, resolution.root).await?;
             }
             let mut edges = merge_lines(edges);
             let reverse = generate_reverse_relationships(&edges);
             edges.extend(reverse);
+            // In the order of their key, which keeps the pages they go to at hand.
+            edges.sort_unstable_by_key(|edge| {
+                (
+                    edge.source_id,
+                    edge.relationship_type.as_str(),
+                    edge.target_id,
+                )
+            });
             // A source's file is its references'; a target's, its definition's.
             let file_of: HashMap<EntityId, &str> = group_refs
                 .iter()
@@ -658,34 +810,35 @@ async fn derive_edges(
                 .collect();
             timing.resolving += started.elapsed();
 
-            let started = Instant::now();
-            let written = match write {
-                Write::Replace => db.replace_edges_of_sources(&group, edges).await?,
-                Write::Insert => db.insert_relationships(edges).await?,
-            };
-            timing.writing += started.elapsed();
-            for (crosses, _) in crosses.iter().zip(written).filter(|(_, written)| *written) {
-                inserted += 1;
-                if *crosses {
-                    cross_file += 1;
-                }
-            }
-            group.clear();
+            let sources = std::mem::take(&mut group);
+            writer
+                .write(Job::Edges {
+                    sources,
+                    edges,
+                    crosses,
+                })
+                .await?;
             group_refs.clear();
         }
+        writer.write(Job::Dependents(asked_by.dependents())).await?;
+        let started = Instant::now();
+        release_freed_memory();
+        timing.releasing += started.elapsed();
     }
+    let stored = writer.finish().await?;
     tracing::debug!(
         "Derived the edges of {} sources: references read in {:.1}s, {} definitions in {:.1}s, \
-         receivers in {:.1}s, resolved in {:.1}s, written in {:.1}s",
+         receivers in {:.1}s, resolved in {:.1}s; written meanwhile in {:.1}s; releasing {:.2}s",
         source_ids.len(),
         timing.references.as_secs_f64(),
         timing.definitions_read,
         timing.definitions.as_secs_f64(),
         timing.receivers.as_secs_f64(),
         timing.resolving.as_secs_f64(),
-        timing.writing.as_secs_f64(),
+        stored.writing.as_secs_f64(),
+        timing.releasing.as_secs_f64(),
     );
-    Ok((inserted, cross_file))
+    Ok((stored.inserted, stored.cross_file))
 }
 
 /// What is known of the sources of a chunk's references.
@@ -778,42 +931,69 @@ impl<'a> Sources<'a> {
         )
     }
 
-    /// Those of `refs` that several definitions are equally good for, though
-    /// the file tells what they give, each with what is to be known of that
-    /// and of what the definitions take.
-    fn tied<'r>(
+    /// What is to be known of what `stored` gives and of what the definitions
+    /// it may be of take, when several are equally good for it, though the
+    /// file tells what it gives.
+    fn tied(
         &self,
         table: &SymbolTable,
         types: &Types<'_>,
-        refs: &'r [StoredRef],
-    ) -> Vec<(&'r StoredRef, HashSet<Asked>)>
-    where
-        'r: 'a,
-    {
-        let mut tied = Vec::new();
-        for stored in refs {
-            let Some(given) = stored.reference.given.as_deref() else {
-                continue;
-            };
-            if !table.has_several(&stored.reference.target_name) {
-                continue;
-            }
-            let source = self.source_of(stored);
-            let asked: RefCell<HashSet<Asked>> = RefCell::default();
-            self.edges_of(table, types, stored, &source, &|candidates, _| {
-                let parameters = candidates
-                    .iter()
-                    .flat_map(|entry| overloads::asked_of(entry));
-                asked.borrow_mut().extend(parameters);
-            });
-            let mut asked = asked.into_inner();
-            if !asked.is_empty() {
-                let count = Argument::decode(given).len();
-                asked.extend((0..count).filter_map(|at| argument_asked(stored, source.owner, at)));
-                tied.push((stored, asked));
-            }
+        stored: &'a StoredRef,
+    ) -> Option<HashSet<Asked>> {
+        let given = stored.reference.given.as_deref()?;
+        if !table.has_several(&stored.reference.target_name) {
+            return None;
         }
-        tied
+        let source = self.source_of(stored);
+        let asked: RefCell<HashSet<Asked>> = RefCell::default();
+        self.edges_of(table, types, stored, &source, &|candidates, strictly| {
+            let parameters = candidates
+                .iter()
+                .flat_map(|entry| overloads::asked_of(entry));
+            asked.borrow_mut().extend(parameters);
+            // It may be of none of these, and then of a supertype's.
+            if strictly {
+                candidates.clear();
+            }
+        });
+        let mut asked = asked.into_inner();
+        if asked.is_empty() {
+            return None;
+        }
+        let count = Argument::decode(given).len();
+        asked.extend((0..count).filter_map(|at| argument_asked(stored, source.owner, at)));
+        Some(asked)
+    }
+}
+
+/// The names that the references of each file were resolved by, other than
+/// their own.
+#[derive(Default)]
+struct AskedBy<'r>(HashMap<&'r str, HashSet<String>>);
+
+impl<'r> AskedBy<'r> {
+    /// Note what resolving `stored` asked `types` for, and add to `missing`
+    /// what of it is still to be read. Returns whether there is any: `stored`
+    /// is then to be resolved again.
+    fn settle(&mut self, stored: &'r StoredRef, types: &Types<'_>, missing: &mut Wanted) -> bool {
+        let mut wanted = types.take_wanted();
+        wanted.asked.remove(&stored.reference.target_name);
+        if !wanted.asked.is_empty() {
+            self.0
+                .entry(&stored.file_path)
+                .or_default()
+                .extend(wanted.asked.drain());
+        }
+        let is_missing = wanted.is_missing();
+        missing.add_missing(&mut wanted);
+        is_missing
+    }
+
+    fn dependents(self) -> Vec<(String, Vec<String>)> {
+        self.0
+            .into_iter()
+            .map(|(file, names)| (file.to_string(), names.into_iter().collect()))
+            .collect()
     }
 }
 
@@ -1046,11 +1226,12 @@ fn resolve_taken(
         .as_deref()
         .and_then(Taken::read)
         .is_some_and(|taken| matches!(taken, Taken::Module(_)));
+    let holding = types.holding(module, *file);
     // What the module's own files define, or any it may pass on.
     let found = |own: bool| {
         let holds = |entry: &SymbolEntry| {
-            types
-                .holds(module, *file, &entry.file_path)
+            holding
+                .of(&entry.file_path)
                 .filter(|&rank| !own || rank < PASSED_ON)
         };
         table.resolve_in_module(
@@ -1089,10 +1270,6 @@ fn constructor_named(stored: &StoredRef) -> Option<String> {
     of.starts_with(char::is_uppercase)
         .then(|| format!("{of}.{}", stored.reference.target_name))
 }
-
-/// How often what is read is followed further: a field's type, its member's,
-/// a type that extends, an alias are each in a file of their own.
-const ROUNDS: usize = 16;
 
 /// Follow the receiver of each of `refs` through what the project's files say
 /// their names give, read into `facts` as it is asked for, with the imports of
@@ -1166,57 +1343,70 @@ async fn follow_receivers<'r>(
 async fn follow_keys<'k>(
     db: &Database,
     mut pending: Vec<(Key<'k>, FileId)>,
-    mut wanted: HashSet<String>,
+    wanted: HashSet<String>,
     facts: &mut Facts,
     table: &mut SymbolTable,
     root: &Path,
     mut note: impl FnMut(Key<'k>, HashSet<String>),
 ) -> Result<HashMap<Key<'k>, Receiver>> {
     let mut receivers: HashMap<Key, Receiver> = HashMap::with_capacity(pending.len());
-    for _ in 0..ROUNDS {
-        let names: Vec<String> = wanted
-            .drain()
-            .filter(|name| !facts.has_read(name))
-            .collect();
-        if !names.is_empty() {
-            let found = db.get_type_facts_named(&names, root).await?;
-            facts.add(&names, found);
-        }
-        let mut imports_wanted: HashSet<FileId> = HashSet::new();
-        let mut places_wanted = false;
-        let mut unfinished = Vec::new();
-        {
-            let types = Types::new(facts, table);
-            for (key, file) in pending {
-                let receiver = key.follow(&types, file);
-                let missing = types.take_wanted();
-                if !missing.names.is_empty() || !missing.imports.is_empty() || missing.places {
-                    unfinished.push((key, file));
-                }
-                wanted.extend(missing.names);
-                imports_wanted.extend(missing.imports);
-                places_wanted |= missing.places;
-                note(key, missing.asked);
+    let mut missing = Wanted {
+        names: wanted,
+        ..Wanted::default()
+    };
+    // A field's type, its member's, a type that extends and an alias are each
+    // in a file of their own, so what is read is followed further.
+    while !pending.is_empty() {
+        read_wanted(db, std::mem::take(&mut missing), facts, table, root).await?;
+        let types = Types::new(facts, table);
+        pending.retain(|&(key, file)| {
+            let receiver = key.follow(&types, file);
+            let mut wanted = types.take_wanted();
+            note(key, std::mem::take(&mut wanted.asked));
+            let is_unfinished = wanted.is_missing();
+            if !is_unfinished {
                 receivers.insert(key, receiver);
             }
-        }
-        if unfinished.is_empty() {
-            break;
-        }
-        pending = unfinished;
-        if places_wanted && !facts.has_places() {
-            facts.set_places(read_places(db, root).await?);
-        }
-        let files: Vec<String> = imports_wanted
-            .iter()
-            .map(|&file| facts.path(file).to_string_lossy().into_owned())
-            .collect();
+            missing.add_missing(&mut wanted);
+            is_unfinished
+        });
+    }
+    Ok(receivers)
+}
+
+/// Read what is `missing`: what is said of its names into `facts`, the imports
+/// of its files into `table`, and the project's places.
+async fn read_wanted(
+    db: &Database,
+    missing: Wanted,
+    facts: &mut Facts,
+    table: &mut SymbolTable,
+    root: &Path,
+) -> Result<()> {
+    let names: Vec<String> = missing
+        .names
+        .into_iter()
+        .filter(|name| !facts.has_read(name))
+        .collect();
+    if !names.is_empty() {
+        let found = db.get_type_facts_named(&names, root).await?;
+        facts.add(&names, found);
+    }
+    if missing.places && !facts.has_places() {
+        facts.set_places(read_places(db, root).await?);
+    }
+    let files: Vec<String> = missing
+        .imports
+        .iter()
+        .map(|&file| facts.path(file).to_string_lossy().into_owned())
+        .collect();
+    if !files.is_empty() {
         for (file, imports) in db.get_file_imports(&files).await? {
             table.add_imports(Path::new(&file), imports);
         }
         facts.add_imports_of(files.iter().map(String::as_str));
     }
-    Ok(receivers)
+    Ok(())
 }
 
 /// What the arguments of calls that several definitions are equally good for
@@ -1373,8 +1563,7 @@ struct Timing {
     receivers: Duration,
     /// Resolving the references.
     resolving: Duration,
-    /// Replacing the sources' edges.
-    writing: Duration,
+    releasing: Duration,
 }
 
 #[cfg(test)]
@@ -1383,12 +1572,10 @@ mod tests {
 
     fn call(source: EntityId, target: EntityId, line: u32, candidates: usize) -> Relationship {
         let mut edge = Relationship {
-            id: Uuid::new_v4(),
             source_id: source,
             target_id: target,
             relationship_type: RelationshipType::Calls,
             metadata: Some(serde_json::json!({"called_name": "add", "lines": [line]})),
-            created_at: OffsetDateTime::now_utc(),
         };
         edge.mark_ambiguous(candidates);
         edge
@@ -1399,7 +1586,7 @@ mod tests {
     /// several. Calls to another definition make an edge of their own.
     #[test]
     fn the_references_to_one_definition_make_one_edge_on_all_their_lines() {
-        let (caller, add, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let [caller, add, other] = [(); 3].map(|()| EntityId::new_v4());
         let merged = merge_lines(vec![
             call(caller, add, 9, 2),
             call(caller, other, 9, 2),

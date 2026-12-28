@@ -14,6 +14,7 @@ use crate::parser::import_extraction::{ImportInfo, go_package_name};
 use crate::parser::overloads::has_overloads;
 use crate::parser::standard_methods::is_standard_method;
 use crate::parser::typing::Chain;
+use crate::utils::paths::shared_parts;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -484,13 +485,12 @@ pub(crate) fn named_after(value: &str, ty: &str) -> bool {
 /// underscores, as a receiver is commonly named after its type (`cart` for
 /// `Cart`, `order_service` for `OrderService`).
 pub(crate) fn same_type_name(owner: &str, named: &str) -> bool {
-    let normal = |name: &str| -> String {
+    fn normal(name: &str) -> impl Iterator<Item = char> {
         name.chars()
             .filter(|c| *c != '_')
             .flat_map(char::to_lowercase)
-            .collect()
-    };
-    normal(owner) == normal(named)
+    }
+    normal(owner).eq(normal(named))
 }
 
 /// Whether an entity of the kind `entity_type` is what `language` names where
@@ -695,7 +695,7 @@ impl SymbolTable {
                 },
                 matches!(reference, Reference::Type) && !is_type_definition(&entry.entity_type),
                 language.is_some_and(|lang| entry.language != lang),
-                std::cmp::Reverse(shared_components(dir, &entry.file_path)),
+                std::cmp::Reverse(shared_parts(dir, &entry.file_path)),
             )
         };
         let entries = indices
@@ -744,12 +744,18 @@ impl SymbolTable {
             _ => true,
         };
         let any_takes = entries.clone().any(takes);
-        let entries = entries.filter(|entry| !any_takes || takes(entry));
-        let Some(best) = entries.clone().map(rank).min() else {
+        let ranked: Vec<_> = entries
+            .filter(|entry| !any_takes || takes(entry))
+            .map(|entry| (rank(entry), entry))
+            .collect();
+        let Some(best) = ranked.iter().map(|(rank, _)| *rank).min() else {
             return (Vec::new(), 0);
         };
-        let mut candidates: Vec<&SymbolEntry> =
-            entries.filter(|entry| rank(entry) == best).collect();
+        let mut candidates: Vec<&SymbolEntry> = ranked
+            .into_iter()
+            .filter(|(rank, _)| *rank == best)
+            .map(|(_, entry)| entry)
+            .collect();
         let given = reference.given();
         if (candidates.len() > 1 || given.strictly)
             && let Some(narrow) = given.narrow
@@ -778,12 +784,23 @@ impl SymbolTable {
         scope: CallScope<'_>,
         cap: usize,
     ) -> Option<(Vec<&SymbolEntry>, usize)> {
-        let indices: Vec<usize> = self
-            .by_file
-            .get(file)?
+        // Of the names in the file and the definitions of the name, whichever
+        // are fewer: a file may define ten thousand, and a name be defined in
+        // as many files.
+        let (in_file, named) = (self.by_file.get(file)?, self.by_name.get(name)?);
+        let fewer = if named.len() < in_file.len() {
+            named
+        } else {
+            in_file
+        };
+        let indices: Vec<usize> = fewer
             .iter()
             .copied()
-            .filter(|&idx| self.entries.get(idx).is_some_and(|e| e.name == name))
+            .filter(|&idx| {
+                self.entries
+                    .get(idx)
+                    .is_some_and(|entry| entry.name == name && entry.file_path == file)
+            })
             .collect();
         (!indices.is_empty())
             .then(|| self.best_candidates(&indices, file, None, reference, scope, cap))
@@ -1270,7 +1287,7 @@ impl SymbolTable {
             });
             (
                 !is_around,
-                std::cmp::Reverse(shared_components(file, &entry.file_path)),
+                std::cmp::Reverse(shared_parts(file, &entry.file_path)),
             )
         };
         modules.sort_by(|a, b| near(a).cmp(&near(b)).then(a.file_path.cmp(&b.file_path)));
@@ -1815,14 +1832,6 @@ fn get_language_external_symbols(language: &str) -> Vec<ExternalSymbol> {
     symbols
 }
 
-/// The number of leading path components `a` and `b` share.
-fn shared_components(a: &Path, b: &Path) -> usize {
-    a.components()
-        .zip(b.components())
-        .take_while(|(x, y)| x == y)
-        .count()
-}
-
 /// The file a module named by a relative path is, lexically: `./b.js` or
 /// `../api/orders` against the directory of the importing file, `.` and `..`
 /// resolved, and Python's `.orders` and `..api.orders` and Dart's
@@ -1948,16 +1957,14 @@ fn module_stem(module: &str) -> &str {
 /// without the extension the import left off, or the `index` or `__init__` of
 /// the directory it names.
 fn is_the_module_file(candidate: &Path, module: &Path) -> bool {
-    if candidate == module || candidate.with_extension("") == module {
-        return true;
-    }
-    if module.extension().is_some() && candidate.with_extension("") == module.with_extension("") {
-        return true;
-    }
-    candidate.parent() == Some(module)
-        && candidate
-            .file_stem()
-            .is_some_and(|stem| stem == "index" || stem == "__init__")
+    let Some(stem) = candidate.file_stem() else {
+        return false;
+    };
+    let is_named = candidate.file_name() == module.file_name()
+        || Some(stem) == module.file_name()
+        || (module.extension().is_some() && Some(stem) == module.file_stem());
+    (is_named && candidate.parent() == module.parent())
+        || ((stem == "index" || stem == "__init__") && candidate.parent() == Some(module))
 }
 
 /// Whether a call on a value (`cart.total()`, C's `cart->validate(cart)`) is

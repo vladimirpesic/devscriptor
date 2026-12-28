@@ -308,11 +308,19 @@ for chunk in sources.chunks(4096):
   receivers  = follow(what refs are made on, type facts read as asked for)  ← kept
   for group in chunk, by sources, ≤ 32,768 references each:
     edges = resolve(group's refs) + their reverse rows   ← see Name Resolution
-    db.replace_edges_of_sources(group, edges)  ← one transaction per group
-                                                 (a fresh index only inserts)
+    writer.write(group, edges)                 ← a thread of its own, one
+                                                 transaction per group
 ```
 
-Only one chunk's references, and one group's edges, are resident at a time: a chunk of
+The writer replaces the edges a group had. A first scan's groups had none: it keeps
+them in a temporary table and stores them at the end, in the order of their key
+([Phase 3 in Performance](performance.md#phase-3-edges-from-references)).
+
+Resolving a reference may ask for a type fact, or the imports of a file, that no reference
+before it needed. They are then read and the reference is resolved again, so that its
+edges never depend on what others had read before it.
+
+Only one chunk's references, and three groups' edges, are resident at a time: a chunk of
 large test files can make ten times the references of another. The definitions and
 imports a chunk reads, and the type facts, are kept for the chunks after it, which name
 many of the same ones, up to 500,000 of them; past that the next chunk starts over, so memory stays
@@ -476,13 +484,28 @@ definitions tie have theirs followed, and the parameters of those definitions wi
 - What the files do not tell decides nothing: the call stays one of the several that
   may take it, marked `ambiguous`.
 
-### Phase 3b — FTS5 Rebuild (bulk-load mode only)
+### What a First Scan Leaves for the End
 
 ```rust
-db.end_bulk_load():
-  INSERT INTO entities_fts(entities_fts) VALUES('rebuild')  ← single O(N) pass
-  CREATE TRIGGER entities_fts_insert …                       ← restore sync triggers
+load = db.begin_load(empty)      ← before Phase 2, when the index holds nothing (or --bulk-load)
+load.files_stored()              ← after Phase 2: the indexes on the files' rows, the FTS5 index
+load.finish()                    ← after Phase 3: the indexes on the edges
 ```
+
+An index made from a full table is written once, in order, where one that follows each row
+rewrites a page for it. While `metadata` holds `text_index_behind`, the FTS5 triggers do
+nothing, in every process; `INSERT INTO entities_fts(entities_fts) VALUES('rebuild')`
+makes the index anew and removes the mark in one transaction. A load that fails or is
+cancelled makes what it left out in a thread of its own; after one whose process ended,
+opening the database makes the indexes, and the next run the FTS5 index.
+
+### Runs That Do Not End
+
+The files' rows and the manifest are stored before the edges are derived, so a run that
+ends between them leaves files that count as up to date, without their edges. Each run
+therefore records itself in `metadata` (`run:<id>`, the root it covers) and removes the
+record once everything is stored. A scan that finds the record of another run over files
+under its root derives the edges of every entity there again.
 
 ### Phase 4 — Orphaned Vector Cleanup
 
@@ -694,7 +717,7 @@ the `devscriptor.yaml` at its scanned root (`DevscriptorServerState::pipeline_fo
 | `file_imports` | Each file's imports: module, imported name, the name it binds, its line |
 | `type_facts` | What each file says its names give: types, their members, functions, variables |
 | `type_dependents` | For each file, the names its references were followed through |
-| `metadata` | Key-value store: the schema version, the embedding space, the scanned roots |
+| `metadata` | Key-value store: the schema version, the embedding space, the scanned roots, the runs under way |
 | `context_notes` / `context_notes_fts` | Context Graph notes and their FTS5 index |
 | `context_entity_links` / `context_concept_links` | Note→entity and note→concept links |
 | `note_vectors` | `vec0` table of the notes' embeddings |
@@ -706,12 +729,17 @@ idx_entities_name       ON entities(name)
 idx_entities_file       ON entities(file_path)
 idx_entities_type       ON entities(type)
 idx_entities_lang_type  ON entities(language, type)  -- common multi-column filter
-idx_rel_source          ON relationships(source_id)
-idx_rel_source_type     ON relationships(source_id, relationship_type)
+PRIMARY KEY             ON relationships(source_id, relationship_type, target_id)
+idx_rel_target          ON relationships(target_id)
 idx_symbol_refs_target  ON symbol_refs(target_name)   -- references to a changed name
 idx_symbol_refs_source  ON symbol_refs(source_id)     -- a chunk's references
 idx_file_imports_name   ON file_imports(imported_name) -- aliases of a changed name
+idx_type_facts_name     ON type_facts(name)          -- what is said of a name
 ```
+
+`relationships` has no rowid: its key is the table, one edge for each source, kind and
+target. An entity's text is in `entities.body` alone; its `data` JSON has an empty `body`,
+which reading an entity fills in.
 
 ### FTS5 Configuration
 
@@ -748,7 +776,7 @@ Separating scanning (always fast, always safe) from embedding (slow, memory-inte
 PipelineConfig {
     skip_embeddings: true,        // default; no ONNX loaded
     unload_model_after_scan: true, // CLI always sets this
-    bulk_load: false,             // set to true for faster fresh scans
+    bulk_load: false,             // an empty index is loaded in bulk anyway
     incremental: false,           // set to true for re-scans
 }
 ```

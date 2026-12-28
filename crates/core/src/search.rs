@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::database::connection::ConnectionPool;
 use crate::database::vector;
 use crate::embeddings::EmbeddingService;
-use crate::entities::{Entity, EntityId, Relationship, TYPE_DEFINITIONS};
+use crate::entities::{Entity, EntityId, TYPE_DEFINITIONS};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -540,7 +540,7 @@ impl CodebaseSearcher {
                 "name"
             };
             let mut sql = format!(
-                "SELECT type, data FROM entities \
+                "SELECT type, body, data FROM entities \
                  WHERE type IN ({types}) AND name LIKE ? ESCAPE '\\' \
                  ORDER BY {order}"
             );
@@ -598,39 +598,6 @@ impl CodebaseSearcher {
     ) -> Result<Vec<Entity>> {
         self.search_entities_by_type(TYPE_DEFINITIONS, identifier, fuzzy, limit, offset)
             .await
-    }
-
-    /// Get relationships for an entity or all relationships
-    ///
-    /// # Errors
-    /// Returns an error if the database operation fails
-    pub async fn get_relationships(
-        &self,
-        entity_id: Option<EntityId>,
-    ) -> Result<Vec<Relationship>> {
-        let pool = self.pool.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-
-            let sql = "SELECT id, source_id, target_id, relationship_type, metadata, created_at \
-                       FROM relationships \
-                       WHERE ?1 IS NULL OR source_id = ?1 OR target_id = ?1 \
-                       ORDER BY created_at DESC";
-            let mut stmt = conn.prepare(sql)?;
-            let id_param = entity_id.map(|id| id.to_string());
-
-            let relationships = stmt
-                .query_map(
-                    [&id_param],
-                    crate::database::operations::row_to_relationship,
-                )?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            Ok(relationships)
-        })
-        .await
-        .map_err(|e| Error::task_join("get relationships", e))?
     }
 
     /// Find similar entities using hybrid BM25 + vector retrieval.
@@ -725,7 +692,7 @@ impl CodebaseSearcher {
 
             if use_regex {
                 let sql = r#"
-                    SELECT type, data
+                    SELECT type, body, data
                     FROM entities
                     WHERE (?1 = '' OR type = ?1) AND name REGEXP ?2
                     ORDER BY name
@@ -739,7 +706,7 @@ impl CodebaseSearcher {
                 Ok(entities)
             } else {
                 let sql = r#"
-                    SELECT type, data
+                    SELECT type, body, data
                     FROM entities
                     WHERE (?1 = '' OR type = ?1) AND name LIKE ?2 ESCAPE '\'
                     ORDER BY name
@@ -865,7 +832,7 @@ impl CodebaseSearcher {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
-            let mut sql = String::from("SELECT type, data FROM entities WHERE 1=1");
+            let mut sql = String::from("SELECT type, body, data FROM entities WHERE 1=1");
             // Use type-safe parameter collection to avoid coercing integers (LIMIT/OFFSET)
             // into strings.
             let mut params: Vec<rusqlite::types::Value> = Vec::new();

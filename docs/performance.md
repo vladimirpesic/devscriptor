@@ -23,9 +23,9 @@ How Devscriptor keeps scanning fast at any repository size, and embedding within
 | Semantic embedding | `devscriptor embed` | Yes, and unloads it when done | Keyword and vector search |
 
 `devscriptor scan` never loads the embedding model: it parses, stores and indexes
-in well under half a gigabyte and works on any hardware. The model takes about
-1.3 GB while it embeds, so embedding is a separate, resumable, idempotent step,
-which a user can run when the machine has the memory free.
+in 200 to 600 MB, by the size of the project ([Memory](#memory)), and works on any
+hardware. The model takes about 1.3 GB while it embeds, so embedding is a separate,
+resumable, idempotent step, which a user can run when the machine has the memory free.
 
 | Command | Unloads the model when done |
 | --- | --- |
@@ -108,7 +108,7 @@ opened, so old and new vectors never mix.
 
 | Command | Resident memory |
 | --- | --- |
-| `devscriptor scan` | Under ~400 MB: no model |
+| `devscriptor scan` | No model: ~210 MB for a project of 18,000 entities, ~350 MB for one of 50,000, ~580 MB for one of 145,000 |
 | `devscriptor embed` | ~1.25 GB for the plan, plus each run's activations, at most ~100 MB for a 512-token text: 1.34 GB peak with two runs |
 
 `scan --embed`, `watch --embed` and the MCP watcher's embedding need 4 GB free
@@ -148,10 +148,19 @@ these settings are per connection in SQLite:
 PRAGMA journal_mode = WAL;      -- readers proceed during writes (set once, per file)
 PRAGMA busy_timeout = 5000;     -- retry for 5 s on SQLITE_BUSY
 PRAGMA synchronous = NORMAL;    -- fsync at checkpoints, not at every commit
+PRAGMA wal_autocheckpoint = 16384;  -- copy the log into the file every 64 MB, not every 4
 PRAGMA cache_size = <scaled>;   -- 5, 10, 20 or 50 MB by total RAM (<4, 4–8, 8–16, >16 GB)
 PRAGMA temp_store = FILE;       -- large temporary tables go to disk
 PRAGMA foreign_keys = ON;       -- entities belong to files
 ```
+
+A page changed in several transactions is copied into the file once for each
+checkpoint between them, and a scan changes many pages again and again.
+
+**The statement journal**, which holds the pages a statement changes until it is done,
+grows to 4 MB in memory before SQLite moves it to a file (`STATEMENT_JOURNAL_BYTES`). At
+SQLite's 64 KB, one long function moves it there, and for the rest of the transaction
+every page that any insert changes is written to that file too.
 
 **The pool** has twice the core count of connections, at least 16 and at most 64,
 unless `DEVSCRIPTOR_DB_POOL_SIZE` or the project's `database.pool_size` sets it:
@@ -162,6 +171,11 @@ queries at once.
 their rows, entities, references, imports and nesting edges — in one transaction
 with cached statements, instead of one transaction per entity.
 
+**A first scan** makes the secondary indexes and the full-text index once the files are
+stored (`database::load`): each is then written in order, in one pass, instead of a page
+here and there for every row. In Apache Druid (145,000 entities, 1.8 million references)
+all of them take 10 s; following each row, they took longer than parsing and storing.
+
 ## Phase 3: edges from references
 
 Phase 3 derives every edge but the nesting of members from the stored references
@@ -169,19 +183,29 @@ Phase 3 derives every edge but the nesting of members from the stored references
 reads the sources' references (one `SELECT … WHERE source_id IN (…)` per 900 ids),
 the imports of their files, the sources that extend a type, and the definitions
 under the scan root of every name not read before (one query per 900 names). It
-resolves and writes the edges in groups of sources with at most 32,768 references,
-one transaction each. No bodies are read, and there is no query per entity.
+resolves the edges in groups of sources with at most 32,768 references, and a
+thread of its own writes each group while the next is resolved. No bodies are
+read, and there is no query per entity.
 
-Memory stays bounded at any repository size: one chunk's references and one
-group's edges are resident at a time, and the definitions and imports already read
+On a re-index, a group's edges replace those its sources had, in one transaction. A
+first scan has none to replace: its edges go to a temporary table, unindexed, and at the
+end into `relationships` in the order of its key, 100,000 to a transaction, and the index
+on their targets is made after them. Edges lead from one end of a project to the other, so
+in the order they are found, each would go to a page of its own, and once those outgrow
+SQLite's cache, each costs a read and two writes.
+
+Memory stays bounded at any repository size: one chunk's references and three
+groups' edges are resident at a time, and the definitions and imports already read
 are kept for the following chunks, which name many of the same ones, up to 500,000
 definitions. The groups matter in test-heavy code: in a Flutter checkout, three
 chunks of widget tests make ten times the references of the others, about 400,000
 edges each, and holding a whole chunk's edges with the copy its write takes would
-raise the scan's peak from 730 MB to 1.3 GB. A fresh index inserts its edges
-without looking for edges to replace. `devscriptor --verbose scan` logs where the
-derivation spent its time ("Derived the edges of N sources: references read in …,
-M definitions in …, resolved in …, written in …").
+raise the scan's peak from 730 MB to 1.3 GB. After each chunk the memory freed is given
+back to the system (`release_freed_memory`): glibc keeps it in an arena for each of many
+threads, where a scan of Druid that uses 300 MB would hold 1 GB. `devscriptor --verbose
+scan` logs where the derivation spent its time ("Derived the edges of N sources:
+references read in …, M definitions in …, receivers in …, resolved in …; written
+meanwhile in …").
 
 `scan.cross_file: auto` (the default) resolves calls across files below 500,000
 entities under the scan root, and only within the caller's file above it
@@ -224,9 +248,9 @@ ORDER BY fts.rank
 The `MATCH` text comes from `fts_query::match_query`, which quotes every term (so
 no input is FTS5 syntax), ORs them, drops stop words, adds an identifier's parts
 and prefix-matches word stems. Three triggers keep the table in step with
-`entities`; `scan --bulk-load` drops them for a fresh scan and rebuilds the index
-once at the end (`INSERT INTO entities_fts(entities_fts) VALUES('rebuild')`), which
-is several times faster than a trigger per row.
+`entities`. A first scan rebuilds the index once its files are stored instead
+(`INSERT INTO entities_fts(entities_fts) VALUES('rebuild')`), and so does `scan
+--bulk-load`, which is several times faster than a trigger per row.
 
 ## Vector search
 

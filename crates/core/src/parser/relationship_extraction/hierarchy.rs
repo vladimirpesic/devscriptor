@@ -243,18 +243,15 @@ pub(super) fn build_uses_rels(
     // A name a table uses, like any `uses` reference, prefers type
     // definitions: what resolving the reference across files does too.
     let (targets, candidates) = names.type_candidates(to);
-    let now = OffsetDateTime::now_utc();
     targets
         .iter()
         .filter(|target| target.id() != source.id())
         .map(|target| {
             let mut relationship = Relationship {
-                id: Uuid::new_v4(),
                 source_id: source.id(),
                 target_id: target.id(),
                 relationship_type: RelationshipType::Uses,
                 metadata: Some(serde_json::json!({ "from": from, "to": to })),
-                created_at: now,
             };
             relationship.mark_ambiguous(candidates);
             relationship
@@ -307,7 +304,6 @@ fn link_supertypes(
     out: &mut Extraction,
 ) {
     let (parents, candidates) = names.capped(parents);
-    let now = OffsetDateTime::now_utc();
     // Never to itself.
     for parent in parents.iter().filter(|parent| parent.id() != child.id()) {
         let relationship_type = if supertype.implemented {
@@ -316,7 +312,6 @@ fn link_supertypes(
             extended_kind(child.entity_type(), parent.entity_type())
         };
         let mut relationship = Relationship {
-            id: Uuid::new_v4(),
             source_id: child.id(),
             target_id: parent.id(),
             relationship_type,
@@ -324,7 +319,6 @@ fn link_supertypes(
                 "child": child.name(),
                 "parent": supertype.name,
             })),
-            created_at: now,
         };
         relationship.mark_ambiguous(candidates);
         out.relationships.push(relationship);

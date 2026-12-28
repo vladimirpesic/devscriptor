@@ -34,6 +34,18 @@ unsafe extern "C" fn sqlite_vec_auto_extension(
     rusqlite::ffi::SQLITE_OK
 }
 
+/// How large a statement's journal grows in memory before SQLite moves it to a
+/// file. It holds each page a statement changes that may fail half way, which
+/// an insert of an entity is: its triggers write the full-text index too. At
+/// SQLite's 64 KB one long entity moves the journal to a file for the rest of
+/// the transaction, and every page the others change is written to it.
+const STATEMENT_JOURNAL_BYTES: std::ffi::c_int = 4 * 1024 * 1024;
+
+/// How many pages of 4 KB the write-ahead log takes before a commit copies them
+/// into the database file: 64 MB rather than SQLite's 4. A page that several
+/// transactions change is copied once for each copy made between them.
+const CHECKPOINT_PAGES: u32 = 16_384;
+
 /// Thread-safe connection pool for SQLite database access
 ///
 /// This pool manages a set of database connections that can be reused
@@ -73,6 +85,14 @@ impl ConnectionPool {
         // Uses a proper C-ABI wrapper to avoid unsafe transmute between
         // incompatible function-pointer types.
         SQLITE_VEC_INIT.call_once(|| unsafe {
+            // Before anything initializes SQLite, which refuses it afterwards.
+            let result = rusqlite::ffi::sqlite3_config(
+                rusqlite::ffi::SQLITE_CONFIG_STMTJRNL_SPILL,
+                STATEMENT_JOURNAL_BYTES,
+            );
+            if result != rusqlite::ffi::SQLITE_OK {
+                tracing::debug!("SQLite keeps its statement journals' limit: error code {result}");
+            }
             let result = rusqlite::ffi::sqlite3_auto_extension(Some(sqlite_vec_auto_extension));
             if result != rusqlite::ffi::SQLITE_OK {
                 tracing::error!(
@@ -104,6 +124,7 @@ impl ConnectionPool {
             conn.execute_batch(&format!(
                 "PRAGMA busy_timeout=5000;
                  PRAGMA synchronous=NORMAL;
+                 PRAGMA wal_autocheckpoint={CHECKPOINT_PAGES};
                  PRAGMA cache_size={cache_size};
                  PRAGMA temp_store=FILE;
                  PRAGMA foreign_keys=ON;"

@@ -11,7 +11,6 @@ pub(super) fn extract_hierarchical_relationships(
     id_map: &std::collections::HashMap<Uuid, &str>,
 ) -> Vec<Relationship> {
     let mut relationships = Vec::new();
-    let now = OffsetDateTime::now_utc();
 
     // For each entity, check if it is contained within a larger entity
     for entity in entities {
@@ -38,7 +37,6 @@ pub(super) fn extract_hierarchical_relationships(
             let parent_name = id_map.get(&parent).copied().unwrap_or("");
             // Create HasMethod: parent -> child
             relationships.push(Relationship {
-                id: Uuid::new_v4(),
                 source_id: parent,
                 target_id: entity_id,
                 relationship_type: RelationshipType::HasMethod,
@@ -47,12 +45,10 @@ pub(super) fn extract_hierarchical_relationships(
                     "contained_name": entity.name(),
                     "contained_type": entity.entity_type(),
                 })),
-                created_at: now,
             });
 
             // Create MethodOf: child -> parent
             relationships.push(Relationship {
-                id: Uuid::new_v4(),
                 source_id: entity_id,
                 target_id: parent,
                 relationship_type: RelationshipType::MethodOf,
@@ -60,7 +56,6 @@ pub(super) fn extract_hierarchical_relationships(
                     "member_name": entity.name(),
                     "parent_name": parent_name,
                 })),
-                created_at: now,
             });
         }
     }
@@ -87,17 +82,14 @@ pub(super) fn extract_hierarchical_relationships(
 /// bidirectional pair, so reversing them again would produce duplicates.
 pub(crate) fn generate_reverse_relationships(relationships: &[Relationship]) -> Vec<Relationship> {
     let mut reverse = Vec::with_capacity(relationships.len());
-    let now = OffsetDateTime::now_utc();
 
     for rel in relationships {
         if let Some(reverse_type) = reverse_of(&rel.relationship_type) {
             reverse.push(Relationship {
-                id: Uuid::new_v4(),
                 source_id: rel.target_id,
                 target_id: rel.source_id,
                 relationship_type: reverse_type,
                 metadata: rel.metadata.clone(),
-                created_at: now,
             });
         }
     }

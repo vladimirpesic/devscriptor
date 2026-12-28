@@ -825,12 +825,10 @@ mod tests {
         // Relationship struct doesn't have confidence_score field
         // so we just test that it validates successfully
         let relationship = Relationship {
-            id: Uuid::new_v4(),
             source_id: Uuid::new_v4(),
             target_id: Uuid::new_v4(),
             relationship_type: crate::entities::RelationshipType::Calls,
             metadata: None,
-            created_at: OffsetDateTime::now_utc(),
         };
 
         // Currently Relationship has no fields that need validation

@@ -64,11 +64,9 @@ pub struct PipelineConfig {
     pub incremental: bool,
     /// Free-RAM threshold in MB for back-pressure throttling
     pub memory_guard_mb: u64,
-    /// Bulk-load mode: drop FTS5 sync triggers before parsing, then rebuild
-    /// the full-text index once at the end.  Significantly faster for fresh
-    /// scans because per-row FTS trigger overhead is replaced by a single
-    /// `INSERT INTO entities_fts(entities_fts) VALUES('rebuild')` call.
-    /// Do NOT enable on incremental scans — the index would lose existing rows.
+    /// Leave the full-text index until the files are stored and make it anew
+    /// then, rather than follow each row: faster when a scan re-parses much of
+    /// what the index holds. A scan into an empty index always does.
     pub bulk_load: bool,
 
     /// Unload the ONNX model from RAM immediately after all embeddings are
@@ -256,6 +254,19 @@ struct ParseOutput {
     /// When references resolve across files, the ids of the entities stored
     /// for the parsed files, in the order they were parsed.
     stored: Vec<EntityId>,
+}
+
+/// What a run changed in the index, whose edges it then derives
+/// ([`CodebasePipeline::relink`]).
+struct Changed<'a> {
+    /// The files it parsed or removed.
+    files: &'a [String],
+    /// What they said before ([`CodebasePipeline::definitions_before`]).
+    before: Option<Said>,
+    /// The entities it stored, in the order they were parsed.
+    stored: Vec<EntityId>,
+    /// Whether the edges of every entity under the root may be missing.
+    all: bool,
 }
 
 /// The changes on disk a run found: each file it read (path and content
@@ -587,18 +598,14 @@ impl CodebasePipeline {
         // mode: each re-parsed file then has its own edges replaced and its
         // vanished entities dropped, and files gone since the last scan are
         // deleted. A fresh index (empty database) has nothing to replace.
-        let reindex = self.config.incremental
-            || self
-                .db
-                .get_stats()
-                .await
-                .map(|(_, e, _)| e > 0)
-                .unwrap_or(false);
+        let empty = matches!(self.db.get_stats().await, Ok((_, 0, _)));
+        let reindex = !empty;
 
         let mut hash_map: HashMap<PathBuf, String> = HashMap::new();
 
         // The manifest by path: what the last run read of each file.
-        let manifest_map: HashMap<String, ScanManifestEntry> = if reindex {
+        let manifest_map: HashMap<String, ScanManifestEntry> = if reindex || self.config.incremental
+        {
             self.db
                 .load_scan_manifest()
                 .await?
@@ -730,11 +737,27 @@ impl CodebasePipeline {
             entries
         };
 
-        // ========== PHASE 1d: BULK-LOAD SETUP ==========
-        if self.config.bulk_load && !self.config.incremental {
-            info!("Bulk-load mode: dropping FTS5 sync triggers for fast batch insert");
-            self.db.begin_bulk_load().await?;
+        // ========== PHASE 1d: RECORD THE RUN ==========
+        // From here until every edge is stored, a run that ends early leaves
+        // files whose rows and manifest say they are done, without their edges.
+        let changes = !entries.is_empty() || !removed_paths.is_empty();
+        let run = if changes || self.db.has_unended_run(root).await? {
+            Some(self.db.begin_run(root, true).await?)
+        } else {
+            None
+        };
+        let derive_all = run.as_ref().is_some_and(|run| run.follows_unfinished);
+        if derive_all {
+            warn!(
+                "An earlier scan of {} did not finish: deriving all its relationships again",
+                root.display()
+            );
         }
+        let load = if changes && (empty || self.config.bulk_load) {
+            Some(self.db.begin_load(empty).await?)
+        } else {
+            None
+        };
 
         // ========== PHASE 2: PARSE FILES (parallel, bounded) ==========
         // On a re-index, each batch replaces its files' own edges and then drops
@@ -774,19 +797,29 @@ impl CodebasePipeline {
         // manifest says what the previous scan saw.
         self.remove_files(&removed_paths).await?;
         result.files_removed = removed_paths.len();
+        if let Some(load) = &load {
+            load.files_stored().await?;
+        }
 
         // ========== PHASE 3: RELATIONSHIPS FROM REFERENCES ==========
         if self.resolves_references() {
-            self.relink(root, &files, before, stored, &mut reindexing, &mut result)
+            let changed = Changed {
+                files: &files,
+                before,
+                stored,
+                all: derive_all,
+            };
+            self.relink(root, changed, &mut reindexing, &mut result)
                 .await?;
         }
 
-        // ========== PHASE 3b: FTS REBUILD (bulk-load mode) ==========
-        if self.config.bulk_load && !self.config.incremental {
-            info!("Bulk-load mode: rebuilding FTS5 index and restoring triggers");
-            if let Err(e) = self.db.end_bulk_load().await {
-                warn!("FTS5 rebuild failed: {e}");
-            }
+        // ========== PHASE 3b: WHAT A LOAD LEFT FOR THE END ==========
+        match load {
+            Some(load) => load.finish().await?,
+            None => self.db.repair_text_index().await?,
+        }
+        if let Some(run) = run {
+            self.db.end_run(run).await?;
         }
 
         // `devscriptor mcp` watches the scanned root it runs in.
@@ -994,6 +1027,7 @@ impl CodebasePipeline {
         let mut reindexing = self.db.reindexing(files.clone());
         let before = self.definitions_before(root, &files).await?;
         let roots = self.embedding_roots(root).await?;
+        let run = self.db.begin_run(root, false).await?;
 
         let ParseOutput { processed, stored } = self
             .parse_and_insert(changed, Some(root), &roots, Some(&hashes), &mut result)
@@ -1003,9 +1037,17 @@ impl CodebasePipeline {
         self.remove_files(&removed).await?;
         result.files_removed = removed.len();
         if self.resolves_references() {
-            self.relink(root, &files, before, stored, &mut reindexing, &mut result)
+            let changed = Changed {
+                files: &files,
+                before,
+                stored,
+                all: false,
+            };
+            self.relink(root, changed, &mut reindexing, &mut result)
                 .await?;
         }
+        self.db.repair_text_index().await?;
+        self.db.end_run(run).await?;
         Ok(result)
     }
 
@@ -1394,26 +1436,30 @@ impl CodebasePipeline {
         })
     }
 
-    /// Phase 3 of a run over `files` (parsed or removed, under `root`): derive
-    /// from the stored references every edge the run may have changed. Those
-    /// are the edges of the entities it stored (`stored`, in the order they
-    /// were parsed), and of every other entity under `root` with a reference
-    /// to a name whose definitions in `files` the run changed (`before`, from
-    /// [`Self::definitions_before`]), or in a file whose references were
-    /// resolved by what a name gives there, which it changed. The files of the latter join the run in
-    /// `reindexing`. Without `before`, every source is new: its edges are only
-    /// inserted ([`derive_edges_for_new_sources`]).
+    /// Phase 3 of a run that changed `changed` under `root`: derive from the
+    /// stored references every edge the run may have changed. Those are the
+    /// edges of the entities it stored, and of every other entity under `root`
+    /// with a reference to a name whose definitions in the run's files it
+    /// changed, or in a file whose references were resolved by what a name
+    /// gives there, which it changed; or of all of them. The files of the
+    /// latter join the run in `reindexing`. With nothing under `root` before,
+    /// every source is new: its edges are only inserted
+    /// ([`derive_edges_for_new_sources`]).
     async fn relink(
         &self,
         root: &Path,
-        files: &[String],
-        before: Option<Said>,
-        mut sources: Vec<EntityId>,
+        changed: Changed<'_>,
         reindexing: &mut ReindexGuard<'_>,
         result: &mut PipelineResult,
     ) -> Result<()> {
         info!("Phase 3: Deriving relationships from references...");
         let started = std::time::Instant::now();
+        let Changed {
+            files,
+            before,
+            stored: mut sources,
+            all,
+        } = changed;
         let parsed = sources.len();
         // Nothing was indexed under the root before: every source is new.
         let fresh = before.is_none();
@@ -1430,7 +1476,7 @@ impl CodebasePipeline {
             }
             None => (Vec::new(), Vec::new()),
         };
-        if !changed.is_empty() || !given.is_empty() {
+        if !fresh && (all || !changed.is_empty() || !given.is_empty()) {
             // A file that failed to parse keeps its entities, so its
             // references count as made elsewhere.
             let mut seen: std::collections::HashSet<EntityId> = sources.iter().copied().collect();
@@ -1438,8 +1484,13 @@ impl CodebasePipeline {
             // A name given another type may be another definition's, too: an
             // extension method's, or a field's that hides one.
             let named: Vec<String> = changed.iter().chain(&given).cloned().collect();
-            let mut referring = self.db.get_sources_referring_to(root, &named).await?;
-            referring.extend(self.db.get_sources_resolved_by(root, &given).await?);
+            let referring = if all {
+                self.db.get_referring_sources(root).await?
+            } else {
+                let mut referring = self.db.get_sources_referring_to(root, &named).await?;
+                referring.extend(self.db.get_sources_resolved_by(root, &given).await?);
+                referring
+            };
             for (source, file) in referring {
                 if seen.insert(source) {
                     sources.push(source);

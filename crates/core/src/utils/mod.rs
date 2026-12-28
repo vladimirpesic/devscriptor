@@ -22,7 +22,7 @@ pub use security::{
 
 // Internal-only re-exports (pub(crate) via the module visibility above).
 // Not exposed publicly because no downstream crate consumes them.
-pub use memory_guard::{MemoryGuard, free_ram_mb, total_ram_mb};
+pub use memory_guard::{MemoryGuard, free_ram_mb, release_freed_memory, total_ram_mb};
 pub use performance::{MemoryMonitor, PerformanceMonitor, PerformanceProfiler, PerformanceTimer};
 pub use validation::{
     PathValidationOptions, escape_like, sanitize_filename, validate_database_url,

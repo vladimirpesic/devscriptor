@@ -219,6 +219,19 @@ impl MemoryGuard {
     }
 }
 
+/// Give the memory this process has freed back to the system. glibc keeps it, in
+/// an arena for each of many threads, where what one thread freed serves no
+/// other: a scan then holds several times what it uses. Other allocators do it
+/// unasked.
+pub fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: gives back pages no allocation is on, and takes the allocator's
+    // own locks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

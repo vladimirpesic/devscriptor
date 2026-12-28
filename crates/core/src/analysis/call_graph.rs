@@ -1327,12 +1327,10 @@ mod tests {
 
     fn create_test_relationship(source: EntityId, target: EntityId) -> Relationship {
         Relationship {
-            id: EntityId::new_v4(),
             source_id: source,
             target_id: target,
             relationship_type: RelationshipType::Calls,
             metadata: None,
-            created_at: OffsetDateTime::now_utc(),
         }
     }
 

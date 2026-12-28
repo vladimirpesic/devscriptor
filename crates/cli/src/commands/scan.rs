@@ -54,7 +54,7 @@ pub struct ScanArgs {
     /// Force `skip_embeddings = true` even if `--embed` was specified and RAM
     /// would otherwise allow embedding.
     pub skip_embeddings: bool,
-    /// Enable bulk-load mode (faster FTS5 rebuild for fresh scans).
+    /// Rebuild the full-text index once, after the files are stored.
     pub bulk_load: bool,
     /// Unload the ONNX model immediately after all embeddings are stored.
     /// Recommended for one-shot CLI scans.  Defaults to true when `--embed`

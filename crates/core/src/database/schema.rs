@@ -50,9 +50,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             updated_at TEXT NOT NULL
         );
 
-        -- `path` is UNIQUE, which indexes it.
-        CREATE INDEX IF NOT EXISTS idx_files_language ON files(language);
-
         -- Entities table (polymorphic via type column)
         CREATE TABLE IF NOT EXISTS entities (
             id TEXT PRIMARY KEY,
@@ -63,7 +60,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             -- FTS trigger uses this column so `getUserById` matches `get user by id`.
             name_tokens TEXT NOT NULL DEFAULT '',
             file_path TEXT NOT NULL,
-            body TEXT NOT NULL,
+            body TEXT NOT NULL,      -- not repeated in `data`
             start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL,
             start_column INTEGER NOT NULL,
@@ -74,21 +71,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             updated_at TEXT NOT NULL,
             FOREIGN KEY (file_path) REFERENCES files(path) ON DELETE CASCADE
         );
-
-        CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(name);
-        CREATE INDEX IF NOT EXISTS idx_entities_file ON entities(file_path);
-        CREATE INDEX IF NOT EXISTS idx_entities_language ON entities(language);
-        CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
-
-        -- Composite indexes for common multi-column filter patterns
-        -- (e.g. "all functions in Python", "all classes in TypeScript")
-        CREATE INDEX IF NOT EXISTS idx_entities_lang_type ON entities(language, type);
-
-        -- Speeds up range queries for source location lookups
-        CREATE INDEX IF NOT EXISTS idx_entities_lines ON entities(start_line, end_line);
-
-        -- Speeds up incremental processing (files modified since last scan)
-        CREATE INDEX IF NOT EXISTS idx_files_modified ON files(last_modified);
 
         -- Full-text search for entities.
         -- tokenize: 'unicode61 separators ...' splits on common code separators
@@ -106,11 +88,13 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
 
         -- FTS5 sync triggers: external content tables do NOT auto-update.
         -- These triggers keep the full-text index synchronized with the
-        -- canonical `entities` table on every INSERT, UPDATE, and DELETE.
+        -- canonical `entities` table on every INSERT, UPDATE, and DELETE,
+        -- except while the index is marked as behind it (`mark_text_index`).
         -- name_tokens is pre-computed by Rust (split_identifier_tokens)
         -- and stored in entities.name_tokens; triggers use it for code-aware FTS.
         CREATE TRIGGER IF NOT EXISTS entities_fts_insert
         AFTER INSERT ON entities
+        WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
             INSERT INTO entities_fts(rowid, name, name_tokens, body)
             VALUES (new.rowid, new.name, new.name_tokens, new.body);
@@ -118,6 +102,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
 
         CREATE TRIGGER IF NOT EXISTS entities_fts_delete
         AFTER DELETE ON entities
+        WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
             INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
             VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
@@ -125,6 +110,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
 
         CREATE TRIGGER IF NOT EXISTS entities_fts_update
         AFTER UPDATE ON entities
+        WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
             INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
             VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
@@ -132,29 +118,20 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             VALUES (new.rowid, new.name, new.name_tokens, new.body);
         END;
 
-        -- Relationships table
+        -- Relationships table: one edge per source, kind and target, so a
+        -- per-file and a cross-file pass that resolve the same reference store
+        -- it once. The edges of a source, all or of a kind, are found by the
+        -- key. Most of what a scan writes are edges: each index on them is one
+        -- more page to change for every row.
         CREATE TABLE IF NOT EXISTS relationships (
-            id TEXT PRIMARY KEY,
             source_id TEXT NOT NULL,
-            target_id TEXT NOT NULL,
             relationship_type TEXT NOT NULL,
+            target_id TEXT NOT NULL,
             metadata JSON,
-            created_at TEXT NOT NULL,
+            PRIMARY KEY (source_id, relationship_type, target_id),
             FOREIGN KEY (source_id) REFERENCES entities(id) ON DELETE CASCADE,
             FOREIGN KEY (target_id) REFERENCES entities(id) ON DELETE CASCADE
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_rel_source ON relationships(source_id);
-        CREATE INDEX IF NOT EXISTS idx_rel_target ON relationships(target_id);
-        CREATE INDEX IF NOT EXISTS idx_rel_type ON relationships(relationship_type);
-
-        -- Composite index for cross-reference lookups ("find all imports of X")
-        CREATE INDEX IF NOT EXISTS idx_rel_source_type ON relationships(source_id, relationship_type);
-
-        -- One edge per (source, target, type): a per-file and a cross-file pass
-        -- that resolve the same reference store it once.
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_rel_dedup
-            ON relationships(source_id, target_id, relationship_type);
+        ) WITHOUT ROWID;
 
         -- References: each call, type use, inheritance or implementation
         -- found in a source entity, resolved or not. Edges are derived from
@@ -162,7 +139,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS symbol_refs (
             id INTEGER PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-            file_path TEXT NOT NULL,
             kind TEXT NOT NULL,      -- RelationshipType::as_str() of the forward edge
             target_name TEXT NOT NULL,
             qualifier TEXT,          -- receiver, or path ending in `::`, when the parser has one
@@ -172,9 +148,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             language TEXT NOT NULL,
             line INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_symbol_refs_target ON symbol_refs(target_name);
-        CREATE INDEX IF NOT EXISTS idx_symbol_refs_source ON symbol_refs(source_id);
-        CREATE INDEX IF NOT EXISTS idx_symbol_refs_file ON symbol_refs(file_path);
 
         -- The imports of each file, against which its references resolve.
         CREATE TABLE IF NOT EXISTS file_imports (
@@ -184,10 +157,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             alias TEXT,
             line INTEGER             -- where it names the import
         );
-        CREATE INDEX IF NOT EXISTS idx_file_imports_file ON file_imports(file_path);
-        -- The files that import a name, whose references may resolve to it
-        -- through an alias.
-        CREATE INDEX IF NOT EXISTS idx_file_imports_name ON file_imports(imported_name);
 
         -- What each file says its names give: a type's supertypes and
         -- parameters, a field's or a variable's value, what calling a function
@@ -201,8 +170,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             kind TEXT NOT NULL,      -- FactKind::as_str()
             gives TEXT NOT NULL      -- the steps to its value
         );
-        CREATE INDEX IF NOT EXISTS idx_type_facts_name ON type_facts(name);
-        CREATE INDEX IF NOT EXISTS idx_type_facts_file ON type_facts(file_path);
 
         -- The files whose references were resolved by what is said of a name,
         -- whether or not anything is: hashes of the name and of the path.
@@ -211,7 +178,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             file INTEGER NOT NULL,
             PRIMARY KEY (name, file)
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS idx_type_dependents_file ON type_dependents(file);
 
         -- Metadata table
         CREATE TABLE IF NOT EXISTS metadata (
@@ -262,7 +228,87 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    create_indexes(conn, FILE_INDEXES)?;
+    create_indexes(conn, EDGE_INDEXES)
+}
 
+/// The indexes, by name, on what each file holds. Those SQLite makes for a
+/// table's keys are not among them.
+pub const FILE_INDEXES: &[(&str, &str)] = &[
+    ("idx_files_language", "files(language)"),
+    // What changed since a scan.
+    ("idx_files_modified", "files(last_modified)"),
+    ("idx_entities_name", "entities(name)"),
+    ("idx_entities_file", "entities(file_path)"),
+    ("idx_entities_type", "entities(type)"),
+    // All functions in Python, all classes in TypeScript; and the language alone.
+    ("idx_entities_lang_type", "entities(language, type)"),
+    ("idx_symbol_refs_target", "symbol_refs(target_name)"),
+    ("idx_symbol_refs_source", "symbol_refs(source_id)"),
+    ("idx_file_imports_file", "file_imports(file_path)"),
+    // The files that import a name, whose references may resolve to it through
+    // an alias.
+    ("idx_file_imports_name", "file_imports(imported_name)"),
+    ("idx_type_facts_name", "type_facts(name)"),
+    ("idx_type_facts_file", "type_facts(file_path)"),
+];
+
+/// The indexes on what is derived from the files' references.
+pub const EDGE_INDEXES: &[(&str, &str)] = &[
+    ("idx_rel_target", "relationships(target_id)"),
+    ("idx_type_dependents_file", "type_dependents(file)"),
+];
+
+/// Create those of `indexes` that are missing.
+///
+/// # Errors
+/// Returns an error if a statement fails.
+pub fn create_indexes(conn: &Connection, indexes: &[(&str, &str)]) -> Result<()> {
+    for (name, columns) in indexes {
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {name} ON {columns}"))?;
+    }
+    Ok(())
+}
+
+/// `metadata` key present while the full-text index does not follow the
+/// entities; the triggers that keep it in step name it.
+const TEXT_INDEX_BEHIND_KEY: &str = "text_index_behind";
+
+/// Mark the full-text index as behind the entities, whose rows it then does not
+/// take, until [`rebuild_text_index`]. Every connection sees the mark, and it
+/// outlives a process that ends before the index is rebuilt.
+///
+/// # Errors
+/// Returns an error if a statement fails.
+pub fn mark_text_index(conn: &Connection) -> Result<()> {
+    set_metadata(conn, TEXT_INDEX_BEHIND_KEY, "1")
+}
+
+/// Make the full-text index anew from the entities, if it is behind them.
+///
+/// # Errors
+/// Returns an error if a statement fails; nothing is changed then.
+pub fn rebuild_text_index(conn: &Connection) -> Result<()> {
+    let behind = |conn: &Connection| -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM metadata WHERE key = ?1)",
+            [TEXT_INDEX_BEHIND_KEY],
+            |row| row.get(0),
+        )?)
+    };
+    if !behind(conn)? {
+        return Ok(());
+    }
+    let tx = super::operations::begin_write_transaction(conn)?;
+    tx.execute(
+        "INSERT INTO entities_fts(entities_fts) VALUES('rebuild')",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM metadata WHERE key = ?1",
+        [TEXT_INDEX_BEHIND_KEY],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -413,7 +459,7 @@ pub fn align_embedding_space(conn: &Connection, space: &str) -> Result<usize> {
 }
 
 /// Set `metadata` key `key` to `value`.
-fn set_metadata(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(super) fn set_metadata(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO metadata (key, value, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

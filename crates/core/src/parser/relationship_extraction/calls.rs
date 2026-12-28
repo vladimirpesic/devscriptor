@@ -407,7 +407,6 @@ pub(super) fn record_call(
         line: start_line(node),
     });
 
-    let now = OffsetDateTime::now_utc();
     let source_location = format!(
         "{}:{}-{}:{}",
         node.start_position().row + 1,
@@ -417,7 +416,6 @@ pub(super) fn record_call(
     );
     out.relationships.extend(targets.iter().map(|target| {
         let mut relationship = Relationship {
-            id: Uuid::new_v4(),
             source_id,
             target_id: target.id(),
             relationship_type: RelationshipType::Calls,
@@ -425,7 +423,6 @@ pub(super) fn record_call(
                 "called_name": called_name,
                 "source_location": source_location,
             })),
-            created_at: now,
         };
         relationship.mark_ambiguous(candidates);
         relationship

@@ -103,9 +103,10 @@ pub async fn store_embedding_cache(
 }
 
 /// Convert database row data to Entity.
-/// The `data` column stores the inner struct (e.g. `Function`), not the `Entity` enum wrapper.
+/// The `data` column stores the inner struct (e.g. `Function`), not the `Entity` enum wrapper,
+/// without the text, which the `body` column has.
 /// This is the single canonical place that maps type strings to entity variants.
-pub(crate) fn data_to_entity(entity_type: &str, data: &str) -> Result<Entity> {
+pub(crate) fn data_to_entity(entity_type: &str, body: String, data: &str) -> Result<Entity> {
     macro_rules! map_entity {
         (
             $data:expr,
@@ -122,7 +123,7 @@ pub(crate) fn data_to_entity(entity_type: &str, data: &str) -> Result<Entity> {
         };
     }
 
-    let entity = map_entity! {
+    let mut entity = map_entity! {
         data,
         "function"      => Function,
         "class"         => Class,
@@ -144,6 +145,7 @@ pub(crate) fn data_to_entity(entity_type: &str, data: &str) -> Result<Entity> {
         "decorator"     => Decorator,
         "section"       => Section,
     };
+    entity.set_body(body);
     Ok(entity)
 }
 
@@ -326,12 +328,12 @@ pub async fn search_similar_filtered(
     tokio::task::spawn_blocking(move || {
         let conn = pool.get()?;
 
-        // Only the columns the row-mapper reads: the entity is rebuilt from the
-        // `data` JSON, so `type`/`data`/`distance` suffice.
+        // Only the columns the row-mapper reads: the entity is rebuilt from
+        // its text and the `data` JSON.
         let row_to_result = |row: &rusqlite::Row| {
             let entity_type_col: String = row.get("type")?;
             let entity_json: String = row.get("data")?;
-            let entity = data_to_entity(&entity_type_col, &entity_json)
+            let entity = data_to_entity(&entity_type_col, row.get("body")?, &entity_json)
                 .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
             let distance: f32 = row.get("distance")?;
             Ok((entity, distance))
@@ -341,7 +343,7 @@ pub async fn search_similar_filtered(
             // sqlite-vec requires a `k = ?` constraint in the WHERE clause for KNN.
             let mut stmt = conn.prepare_cached(
                 r#"
-                SELECT e.type, e.data, v.distance
+                SELECT e.type, e.body, e.data, v.distance
                 FROM entity_vectors v
                 JOIN entities e ON v.entity_id = e.id
                 WHERE v.embedding MATCH ?1 AND k = ?2
@@ -355,7 +357,7 @@ pub async fn search_similar_filtered(
 
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT e.type, e.data, v.distance
+            SELECT e.type, e.body, e.data, v.distance
             FROM entity_vectors v
             JOIN entities e ON v.entity_id = e.id
             WHERE v.embedding MATCH ?1 AND k = ?2 AND e.type = ?3
@@ -375,7 +377,7 @@ pub async fn search_similar_filtered(
 
         let mut stmt = conn.prepare_cached(
             r#"
-            SELECT e.type, e.data, vec_distance_cosine(v.embedding, ?1) AS distance
+            SELECT e.type, e.body, e.data, vec_distance_cosine(v.embedding, ?1) AS distance
             FROM entities e
             JOIN entity_vectors v ON v.entity_id = e.id
             WHERE e.type = ?2

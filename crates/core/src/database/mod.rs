@@ -4,10 +4,11 @@ pub mod cache;
 pub mod connection;
 pub mod embeddings;
 pub mod fts_query;
+pub(crate) mod load;
 pub mod operations;
 mod reindex_log;
 pub mod schema;
-mod type_facts;
+pub(crate) mod type_facts;
 pub mod vector;
 
 use std::sync::Arc;
@@ -18,6 +19,8 @@ use crate::graph::typing::StoredFact;
 use crate::parser::ImportInfo;
 use crate::parser::typing::TypeFact;
 use crate::utils::{path_like, path_pattern};
+
+pub use load::{Load, Run};
 
 /// Compute a SQLite cache size based on total system RAM.
 ///
@@ -382,20 +385,6 @@ impl Database {
         operations::insert_entities(&self.pool, entities).await
     }
 
-    /// Insert `relationships` in one transaction, skipping any already stored
-    /// (same source, target and kind) and any whose source or target is not
-    /// stored. Returns, for each, whether it was inserted. The edges derived
-    /// for entities just stored replace nothing, and are inserted this way.
-    ///
-    /// # Errors
-    /// Returns an error if the database write fails; nothing is changed then.
-    pub async fn insert_relationships(
-        &self,
-        relationships: Vec<Relationship>,
-    ) -> Result<Vec<bool>> {
-        operations::insert_relationships(&self.pool, relationships).await
-    }
-
     /// Batch-insert parsed files in a single transaction: each file's row,
     /// entities, relationships, references and imports. A file's references
     /// and imports replace the ones stored for it.
@@ -491,7 +480,7 @@ impl Database {
             // One JOIN query that keeps BM25's rank order: the entities are joined to
             // the ranked FTS rows and ordered by their rank.
             let mut stmt = conn.prepare(
-                "SELECT e.type, e.data
+                "SELECT e.type, e.body, e.data
                  FROM entities e
                  INNER JOIN (
                      SELECT rowid, rank
@@ -694,13 +683,15 @@ impl Database {
         type_facts::get_indexed_among(&self.pool, paths).await
     }
 
-    /// Record, for each file, the names whose facts its references were
-    /// resolved by, for [`Self::get_sources_resolved_by`].
+    /// The entities under `root` that refer to anything, each with its file.
     ///
     /// # Errors
-    /// Returns an error if the database write fails.
-    pub async fn add_type_dependents(&self, dependents: Vec<(String, Vec<String>)>) -> Result<()> {
-        type_facts::add_type_dependents(&self.pool, dependents).await
+    /// Returns an error if the database query fails.
+    pub async fn get_referring_sources(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<Vec<(EntityId, String)>> {
+        operations::get_referring_sources(&self.pool, root).await
     }
 
     /// The entities under `root`, each with its file, of the files whose
@@ -786,23 +777,6 @@ impl Database {
     /// Returns an error if the database query fails.
     pub async fn count_entities_under(&self, root: &std::path::Path) -> Result<usize> {
         operations::count_entities_under(&self.pool, root).await
-    }
-
-    /// Replace the edges derived from the references of `source_ids` with
-    /// `edges`, in one transaction: their forward edges other than the
-    /// nesting of members in types (`has_method`, `method_of`, which come from
-    /// the file's structure), and the reverse rows whose target they are.
-    /// Returns, for each of `edges`, whether it was inserted; one already
-    /// stored, or whose ends are not, is skipped.
-    ///
-    /// # Errors
-    /// Returns an error if the database write fails; nothing is changed then.
-    pub async fn replace_edges_of_sources(
-        &self,
-        source_ids: &[EntityId],
-        edges: Vec<Relationship>,
-    ) -> Result<Vec<bool>> {
-        operations::replace_edges_of_sources(&self.pool, source_ids, edges).await
     }
 
     /// The directories scanned into this database ([`Self::add_indexed_root`]).
@@ -1005,14 +979,14 @@ impl Database {
             let sql = if force {
                 format!(
                     "SELECT e.id FROM entities e WHERE {selected} \
-                     ORDER BY length(e.data) DESC, e.rowid"
+                     ORDER BY length(e.body) DESC, e.rowid"
                 )
             } else {
                 format!(
                     "SELECT e.id FROM entities e \
                      LEFT JOIN entity_vectors v ON v.entity_id = e.id \
                      WHERE v.entity_id IS NULL AND {selected} \
-                     ORDER BY length(e.data) DESC, e.rowid"
+                     ORDER BY length(e.body) DESC, e.rowid"
                 )
             };
 
@@ -1057,8 +1031,9 @@ impl Database {
 
             for chunk in id_strings.chunks(900) {
                 let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                let sql =
-                    format!("SELECT id, type, data FROM entities WHERE id IN ({placeholders})");
+                let sql = format!(
+                    "SELECT id, type, body, data FROM entities WHERE id IN ({placeholders})"
+                );
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let params: Vec<&dyn rusqlite::ToSql> =
                     chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
@@ -1067,19 +1042,20 @@ impl Database {
                     .query_map(&params[..], |row| {
                         let id_str: String = row.get(0)?;
                         let entity_type: String = row.get(1)?;
-                        let data_json: String = row.get(2)?;
-                        Ok((id_str, entity_type, data_json))
+                        let body: String = row.get(2)?;
+                        let data_json: String = row.get(3)?;
+                        Ok((id_str, entity_type, body, data_json))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
 
-                for (id_str, entity_type, data_json) in rows {
+                for (id_str, entity_type, body, data_json) in rows {
                     let entity_id = match uuid::Uuid::parse_str(&id_str) {
                         Ok(id) => id,
                         Err(_) => continue,
                     };
 
                     // Deserialise then convert to text via the canonical function.
-                    match vector::data_to_entity(&entity_type, &data_json) {
+                    match vector::data_to_entity(&entity_type, body, &data_json) {
                         Ok(entity) => {
                             let text = embeddings::entity_to_text(&entity, &roots);
                             result.push((entity_id, text));
@@ -1262,65 +1238,54 @@ impl Database {
         .map_err(|e| Error::task_join("get entity start lines for ids", e))?
     }
 
-    /// Drop the FTS5 sync triggers to speed up bulk inserts.
+    /// Begin a run that fills the index: until the load finishes, the
+    /// full-text index does not follow the entities, and is then made anew
+    /// from them, in a fraction of the time. `empty` says the index holds
+    /// nothing: its other indexes are then made at the end too.
     ///
-    /// Call this before a fresh (non-incremental) pipeline run, then call
-    /// [`end_bulk_load`](Self::end_bulk_load) afterwards to rebuild the index.
-    ///
-    /// **Do not use on incremental scans** — dropping triggers discards
-    /// intermediate index updates and `rebuild` replaces the whole index.
-    pub async fn begin_bulk_load(&self) -> Result<()> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            conn.execute_batch(
-                "DROP TRIGGER IF EXISTS entities_fts_insert;
-                 DROP TRIGGER IF EXISTS entities_fts_delete;
-                 DROP TRIGGER IF EXISTS entities_fts_update;",
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| Error::task_join("begin bulk load", e))?
+    /// # Errors
+    /// Returns an error if a database write fails.
+    pub async fn begin_load(&self, empty: bool) -> Result<Load> {
+        Load::start(&self.pool, empty).await
     }
 
-    /// Rebuild the FTS5 index from the canonical `entities` table and
-    /// re-create the sync triggers.
+    /// Make the full-text index anew if a load that did not finish left it
+    /// behind the entities.
     ///
-    /// Must be called after [`begin_bulk_load`](Self::begin_bulk_load).
-    pub async fn end_bulk_load(&self) -> Result<()> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            // Rebuild FTS index from scratch.
-            conn.execute_batch("INSERT INTO entities_fts(entities_fts) VALUES('rebuild');")?;
-            // Re-create sync triggers (use pre-computed name_tokens column).
-            conn.execute_batch(
-                "CREATE TRIGGER IF NOT EXISTS entities_fts_insert
-                 AFTER INSERT ON entities
-                 BEGIN
-                   INSERT INTO entities_fts(rowid, name, name_tokens, body)
-                   VALUES (new.rowid, new.name, new.name_tokens, new.body);
-                 END;
-                 CREATE TRIGGER IF NOT EXISTS entities_fts_delete
-                 AFTER DELETE ON entities
-                 BEGIN
-                   INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
-                   VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
-                 END;
-                 CREATE TRIGGER IF NOT EXISTS entities_fts_update
-                 AFTER UPDATE ON entities
-                 BEGIN
-                   INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
-                   VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
-                   INSERT INTO entities_fts(rowid, name, name_tokens, body)
-                   VALUES (new.rowid, new.name, new.name_tokens, new.body);
-                 END;",
-            )?;
-            Ok(())
-        })
+    /// # Errors
+    /// Returns an error if a database write fails.
+    pub async fn repair_text_index(&self) -> Result<()> {
+        load::on(
+            &self.pool,
+            "rebuild the text index",
+            schema::rebuild_text_index,
+        )
         .await
-        .map_err(|e| Error::task_join("end bulk load", e))?
+    }
+
+    /// Record a run over files under `root`, until [`Self::end_run`]; `whole`,
+    /// over all of them, which makes good the runs over some that did not end.
+    ///
+    /// # Errors
+    /// Returns an error if a database write fails.
+    pub async fn begin_run(&self, root: &std::path::Path, whole: bool) -> Result<Run> {
+        Run::begin(&self.pool, root, whole).await
+    }
+
+    /// Whether a run over files under `root` began and did not end.
+    ///
+    /// # Errors
+    /// Returns an error if the database query fails.
+    pub async fn has_unended_run(&self, root: &std::path::Path) -> Result<bool> {
+        Run::is_unended(&self.pool, root).await
+    }
+
+    /// Record that `run` stored all it was to store.
+    ///
+    /// # Errors
+    /// Returns an error if a database write fails.
+    pub async fn end_run(&self, run: Run) -> Result<()> {
+        run.end(&self.pool).await
     }
 
     /// Get all functions from the database

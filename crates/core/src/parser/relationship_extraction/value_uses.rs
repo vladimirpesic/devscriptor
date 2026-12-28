@@ -113,6 +113,32 @@ pub(super) struct ValueUse {
     line: u32,
 }
 
+/// A node with the nodes around it, the root first. Tree-sitter looks for a
+/// node's parent from the root down, past the children of each node on the way,
+/// so asking it for the parents of every name in a file of many definitions
+/// takes a time quadratic in them; a walk of the tree knows them already.
+#[derive(Clone, Copy)]
+pub(super) struct NodeIn<'s, 't> {
+    node: Node<'t>,
+    around: &'s [Node<'t>],
+}
+
+impl<'t> std::ops::Deref for NodeIn<'_, 't> {
+    type Target = Node<'t>;
+
+    fn deref(&self) -> &Node<'t> {
+        &self.node
+    }
+}
+
+impl NodeIn<'_, '_> {
+    /// The node right around this one, in those around it.
+    pub(super) fn parent(&self) -> Option<Self> {
+        let (&node, around) = self.around.split_last()?;
+        Some(Self { node, around })
+    }
+}
+
 /// The names a file's code uses as values, and what [`value_use`] reads them
 /// with: the names each function binds, read once per function.
 pub(super) struct ValueUses<'n, 'a> {
@@ -159,12 +185,13 @@ pub(super) fn record_value_uses<'a>(
         bound: std::collections::HashMap::new(),
     };
     let mut seen = std::collections::HashSet::<(Uuid, String, Option<String>, u32)>::new();
-    let now = OffsetDateTime::now_utc();
     let mut stack = vec![(tree.root_node(), 0usize)];
+    let mut around: Vec<Node<'a>> = Vec::new();
     while let Some((node, depth)) = stack.pop() {
         if depth > MAX_TRAVERSE_DEPTH {
             continue;
         }
+        around.truncate(depth);
         // What an import names is recorded as the import (`file_imports`);
         // the shell's `$(...)`, listed with its imports, is a command.
         if (language != "bash" && matches_node_type(node.kind(), &config.import_nodes))
@@ -172,7 +199,11 @@ pub(super) fn record_value_uses<'a>(
         {
             continue;
         }
-        if let Some(mut found) = uses.value_use(node)
+        let place = NodeIn {
+            node,
+            around: &around,
+        };
+        if let Some(mut found) = uses.value_use(place)
             && let Some(source_id) = find_containing_entity(node, line_index)
             && seen.insert((
                 source_id,
@@ -200,7 +231,7 @@ pub(super) fn record_value_uses<'a>(
                 .then(|| names.value_named(&found.name, node.start_byte()))
                 .flatten();
             let seen = of_function.as_deref().or(placed.as_deref());
-            link_value_use(source_id, &found, seen, names, now, out);
+            link_value_use(source_id, &found, seen, names, out);
             out.refs.push(SymbolRef {
                 source_id,
                 kind: RelationshipType::References,
@@ -215,6 +246,7 @@ pub(super) fn record_value_uses<'a>(
         let mut cursor = node.walk();
         let children: Vec<Node> = node.named_children(&mut cursor).collect();
         stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+        around.push(node);
     }
 }
 
@@ -226,7 +258,6 @@ pub(super) fn link_value_use(
     found: &ValueUse,
     seen: Option<&[&Entity]>,
     names: &LocalNames,
-    now: OffsetDateTime,
     out: &mut Extraction,
 ) {
     let scope = CallScope::of(
@@ -245,12 +276,10 @@ pub(super) fn link_value_use(
     };
     out.relationships.extend(targets.iter().map(|target| {
         let mut relationship = Relationship {
-            id: Uuid::new_v4(),
             source_id,
             target_id: target.id(),
             relationship_type: RelationshipType::References,
             metadata: Some(serde_json::json!({ "used_name": found.name })),
-            created_at: now,
         };
         relationship.mark_ambiguous(candidates);
         relationship
@@ -261,8 +290,8 @@ impl<'a> ValueUses<'_, 'a> {
     /// The value use `node` is, if any: a member or path not called, by its
     /// name and what it is of, or a bare name in an expression that no
     /// enclosing function binds.
-    fn value_use(&mut self, node: Node<'a>) -> Option<ValueUse> {
-        if let Some(name) = member_name(node) {
+    fn value_use(&mut self, node: NodeIn<'_, 'a>) -> Option<ValueUse> {
+        if let Some(name) = member_name(*node) {
             let text = node_text(name, self.content).trim().trim_start_matches('$');
             if text.is_empty()
                 || VALUE_KEYWORDS.contains(&text)
@@ -274,8 +303,8 @@ impl<'a> ValueUses<'_, 'a> {
             }
             return Some(ValueUse {
                 name: text.to_string(),
-                qualifier: qualifier_of(node, self.config, self.content),
-                receiver: self.names.bindings.object_of(node),
+                qualifier: qualifier_of(*node, self.config, self.content),
+                receiver: self.names.bindings.object_of(*node),
                 line: start_line(name),
             });
         }
@@ -295,22 +324,22 @@ impl<'a> ValueUses<'_, 'a> {
         {
             return None;
         }
-        let text = node_text(node, self.content).trim();
-        let line = start_line(node);
+        let text = node_text(*node, self.content).trim();
+        let line = start_line(*node);
         // A macro's arguments are tokens, a member's name among them.
         let qualifier = (parent.kind() == "token_tree")
-            .then(|| qualifier_before(node, self.content))
+            .then(|| qualifier_before(*node, self.content))
             .flatten();
         // A built-in's name is the built-in, unless the file defines it
         // (`xs.map(::format)` of its own `format`).
         // What a whole-module import binds is the object of its members
         // (`config.DocCutoff`, `fmt.Println`): the import is recorded. A
         // name an import binds read on its own (`LIMIT`) is a use of it.
-        let module_object = member_name(parent).is_some() && self.names.bound.contains(text);
+        let module_object = member_name(*parent).is_some() && self.names.bound.contains(text);
         // A parameter's own name, but not its default value.
         let parameter = parent.kind().contains("parameter")
-            && !in_field(node, "value")
-            && !in_field(node, "default_value");
+            && !is_in_field(*node, *parent, "value")
+            && !is_in_field(*node, *parent, "default_value");
         // An Objective-C method's declaration names it in no field.
         let declared = parent.kind() == "method_declaration" && self.language == "objc";
         if text.is_empty()
@@ -333,9 +362,9 @@ impl<'a> ValueUses<'_, 'a> {
         }
         let receiver = qualifier
             .as_ref()
-            .and_then(|_| self.names.bindings.before_token(node));
+            .and_then(|_| self.names.bindings.before_token(*node));
         if let Some(namespaces) = &self.names.namespaces {
-            let (of, path) = namespaces::read(node, self.content)?;
+            let (of, path) = namespaces::read(*node, self.content)?;
             let (namespace, name) = namespaces.named(text, path, of, line);
             return Some(ValueUse {
                 name,
@@ -354,7 +383,7 @@ impl<'a> ValueUses<'_, 'a> {
 
     /// Whether a function around `node` binds `name`: a parameter or local of
     /// its own or, for a closure, of the function it is in.
-    fn is_bound(&mut self, node: Node, name: &str) -> bool {
+    fn is_bound(&mut self, node: NodeIn, name: &str) -> bool {
         let mut ancestor = node.parent();
         while let Some(function) = ancestor {
             if matches_node_type(function.kind(), &self.config.function_nodes) {
@@ -362,7 +391,7 @@ impl<'a> ValueUses<'_, 'a> {
                 if self
                     .bound
                     .entry(function.id())
-                    .or_insert_with(|| locally_bound_names(function, content))
+                    .or_insert_with(|| locally_bound_names(*function, content))
                     .contains(name)
                 {
                     return true;
@@ -381,9 +410,12 @@ impl<'a> ValueUses<'_, 'a> {
 /// walks every sibling before it, which for each name in a module of many
 /// definitions made a file's extraction quadratic.
 pub(super) fn in_field(node: Node, field: &str) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
+    node.parent()
+        .is_some_and(|parent| is_in_field(node, parent, field))
+}
+
+/// [`in_field`] of a `node` whose `parent` is known.
+fn is_in_field(node: Node, parent: Node, field: &str) -> bool {
     match parent.child_by_field_name(field) {
         None => false,
         Some(first) if first == node => true,
@@ -412,19 +444,11 @@ pub(super) fn children_and_fields<'t>(node: Node<'t>) -> Vec<(Node<'t>, Option<&
     children
 }
 
-/// The first of `fields` that `node` is in, if any ([`in_field`]).
-pub(super) fn field_among<'f>(
-    node: Node,
-    fields: impl IntoIterator<Item = &'f str>,
-) -> Option<&'f str> {
-    fields.into_iter().find(|field| in_field(node, field))
-}
-
 /// Whether `node` is bound by a pattern around it — a destructuring, a
 /// match arm, F#'s `let MAX = 3` (`identifier_pattern`) — or named on the
 /// left of F#'s function declaration. A constant matched against (C#'s
 /// `constant_pattern`) is a use.
-pub(super) fn in_binding_pattern(node: Node) -> bool {
+fn in_binding_pattern(node: NodeIn) -> bool {
     /// The name, its wrappers, the pattern.
     const MAX_ASCENT: usize = 3;
     let mut ancestor = node.parent();
@@ -445,7 +469,7 @@ pub(super) fn in_binding_pattern(node: Node) -> bool {
 
 /// Whether `node` names a supertype of the type around it
 /// ([`SUPERTYPE_CLAUSES`]).
-pub(super) fn in_supertypes(node: Node) -> bool {
+fn in_supertypes(node: NodeIn) -> bool {
     /// The name, its wrappers, the clause.
     const MAX_ASCENT: usize = 3;
     let mut ancestor = node.parent();
@@ -453,10 +477,12 @@ pub(super) fn in_supertypes(node: Node) -> bool {
         let Some(around) = ancestor else {
             return false;
         };
-        if SUPERTYPE_CLAUSES.contains(&around.kind()) || in_field(around, "superclasses") {
+        ancestor = around.parent();
+        if SUPERTYPE_CLAUSES.contains(&around.kind())
+            || ancestor.is_some_and(|parent| is_in_field(*around, *parent, "superclasses"))
+        {
             return true;
         }
-        ancestor = around.parent();
     }
     false
 }
@@ -482,7 +508,7 @@ pub(super) fn is_loop(kind: &str) -> bool {
 
 /// The node a value stands for in its parent: `node`, or what wraps it alone
 /// (Solidity's and VB's `expression`, F#'s `long_identifier_or_op`).
-pub(super) fn unwrapped(node: Node) -> Node {
+fn unwrapped<'s, 't>(node: NodeIn<'s, 't>) -> NodeIn<'s, 't> {
     let mut node = node;
     while let Some(parent) = node.parent() {
         if parent.named_child_count() == 1
@@ -498,10 +524,7 @@ pub(super) fn unwrapped(node: Node) -> Node {
 
 /// Whether `node` is what a call calls, its callee read as
 /// [`extract_called_function_name`] reads it: a call, recorded as one.
-pub(super) fn is_callee(
-    node: Node,
-    config: &crate::parser::language_config::LanguageNodeConfig,
-) -> bool {
+fn is_callee(node: NodeIn, config: &crate::parser::language_config::LanguageNodeConfig) -> bool {
     let node = unwrapped(node);
     node.parent().is_some_and(|call| {
         matches_node_type(call.kind(), &config.call_nodes)
@@ -509,20 +532,24 @@ pub(super) fn is_callee(
                 .iter()
                 .find_map(|field| call.child_by_field_name(field))
                 .or_else(|| call.named_child(0))
-                == Some(node)
+                == Some(*node)
     })
 }
 
 /// Whether `node` declares, binds or labels a name where it is
 /// ([`DECLARING_FIELDS`]); an assignment's or a loop's `left` binds a name, as
 /// a loop's `variable` or `item` does, and writes a member, which is a use.
-pub(super) fn declares(node: Node) -> bool {
+fn declares(node: NodeIn) -> bool {
     let node = unwrapped(node);
     // The fields that bind only in some parents, then those that always do.
-    let fields = ["left", "variable", "item", "key"]
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let Some(field) = ["left", "variable", "item", "key"]
         .into_iter()
-        .chain(DECLARING_FIELDS.iter().copied());
-    let (Some(parent), Some(field)) = (node.parent(), field_among(node, fields)) else {
+        .chain(DECLARING_FIELDS.iter().copied())
+        .find(|field| is_in_field(*node, *parent, field))
+    else {
         return false;
     };
     let parent_kind = parent.kind();
@@ -532,7 +559,7 @@ pub(super) fn declares(node: Node) -> bool {
             let binds = parent_kind.contains("assignment")
                 || parent_kind.contains("declaration")
                 || is_loop(parent_kind);
-            binds && member_name(node).is_none()
+            binds && member_name(*node).is_none()
         }
         // An annotation's argument name (Java's `@Size(max = …)`); a
         // dictionary's key (a `pair`'s) may be a constant.
@@ -544,7 +571,7 @@ pub(super) fn declares(node: Node) -> bool {
 /// Whether `node` is in a type: its parent or grandparent is one
 /// (`user_type`, `type_annotation`, `type_arguments`), which a signature's
 /// types are recorded from.
-pub(super) fn in_type_position(node: Node) -> bool {
+fn in_type_position(node: NodeIn) -> bool {
     let is_type = |kind: &str| {
         kind == "type"
             || kind.ends_with("_type")

@@ -130,7 +130,7 @@ pub(super) fn member_name(node: Node) -> Option<Node> {
 
 /// Whether `node` is the name of a member or path around it, however its
 /// grammar wraps the name (Swift's `navigation_suffix`).
-pub(super) fn is_member_name(node: Node) -> bool {
+pub(super) fn is_member_name(node: NodeIn) -> bool {
     /// The name, its wrapper, the member.
     const MAX_ASCENT: usize = 3;
     let mut ancestor = node.parent();
@@ -138,7 +138,7 @@ pub(super) fn is_member_name(node: Node) -> bool {
         let Some(member) = ancestor else {
             return false;
         };
-        if member_name(member) == Some(node) {
+        if member_name(*member) == Some(*node) {
             return true;
         }
         ancestor = member.parent();

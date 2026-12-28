@@ -688,6 +688,10 @@ impl<'t> Bindings<'t> {
                             .iter()
                             .rev()
                             .take(2)
+                            .take_while(|(node, _)| {
+                                node.kind().contains("declaration")
+                                    || node.kind() == "initialized_identifier_list"
+                            })
                             .find_map(|(node, _)| self.declared_type(*node))
                     })
                     .flatten()

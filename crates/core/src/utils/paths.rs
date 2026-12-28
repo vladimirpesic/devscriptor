@@ -40,6 +40,23 @@ pub fn slashed(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// How many leading parts — folders, and the root — `a` and `b` share. Read
+/// from the paths' text, which stored paths have one form of: definitions are
+/// compared by it for every reference that several fit.
+pub fn shared_parts(a: &Path, b: &Path) -> usize {
+    let is_separator = |byte: &u8| std::path::is_separator(char::from(*byte));
+    let (a, b) = (
+        a.as_os_str().as_encoded_bytes(),
+        b.as_os_str().as_encoded_bytes(),
+    );
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let parts = a[..same].iter().filter(|byte| is_separator(byte)).count();
+    let ends = |path: &[u8]| path.get(same).is_none_or(is_separator);
+    // The part both end in, or that one goes on below.
+    let is_whole = same > 0 && !is_separator(&a[same - 1]) && ends(a) && ends(b);
+    parts + usize::from(is_whole)
+}
+
 /// Whether `fragment` is part of `path`, `/` and `\` being the same.
 #[must_use]
 pub fn path_contains(path: &str, fragment: &str) -> bool {
@@ -84,6 +101,32 @@ mod tests {
         for path in [WINDOWS, UNIX] {
             for (fragment, part) in FRAGMENTS {
                 assert_eq!(path_contains(path, fragment), part, "{fragment} in {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_parts_are_the_components_two_paths_start_with() {
+        let paths = [
+            "/",
+            "/a",
+            "/a/b",
+            "/a/bc",
+            "/a/b/c.rs",
+            "/ab/b/c.rs",
+            "a/b",
+            "a/c",
+            "a",
+            "",
+        ];
+        for a in paths.map(Path::new) {
+            for b in paths.map(Path::new) {
+                let shared = a
+                    .components()
+                    .zip(b.components())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                assert_eq!(shared_parts(a, b), shared, "{a:?} and {b:?}");
             }
         }
     }

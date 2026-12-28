@@ -88,8 +88,9 @@ enum Commands {
         /// Useful for CI / resource-constrained environments.
         #[arg(long)]
         skip_embeddings: bool,
-        /// Use bulk-load FTS mode (drops FTS5 triggers, faster for fresh
-        /// full scans, not safe for incremental).
+        /// Rebuild the full-text index once the files are stored, instead of
+        /// following each change: faster when much of an index is scanned
+        /// again. A first scan always does.
         #[arg(long)]
         bulk_load: bool,
         /// Print an extended quality-metrics summary after scanning:

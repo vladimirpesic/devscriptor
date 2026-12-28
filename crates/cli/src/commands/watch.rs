@@ -76,7 +76,7 @@ pub async fn execute(args: WatchArgs) -> Result<()> {
         // stale/deleted entities are reconciled.
         incremental: true,
         enable_cross_file: true,
-        // bulk_load is unsafe on incremental scans (it would drop FTS rows).
+        // A few files at a time: the text index follows each.
         bulk_load: false,
         ..PipelineConfig::default()
     };
