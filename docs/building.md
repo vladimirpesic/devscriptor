@@ -118,8 +118,8 @@ rustfmt; the license texts of the libraries each release target links; clippy an
 tests on each supported platform — Linux x64 and ARM64, macOS on Apple Silicon and
 Intel, Windows x64; `cargo doc`, on Linux x64; the extension's `npm audit`, lint and
 unit tests; and `cargo audit`. A failed clippy, test or `cargo doc` step is reported as
-annotations: each compiler error, each failed test's output and the failed targets
-(`.github/scripts/annotate-failures.py`). The nightly workflow
+annotations: each compiler error, each failed build script's and test's output, and the
+failed targets (`.github/scripts/annotate-failures.py`). The nightly workflow
 (`.github/workflows/nightly.yml`) runs the slow tests with the real model, every
 extension test in VS Code, and the measurement of real projects for the languages whose
 toolchains the runner has ([Accuracy](#accuracy)).

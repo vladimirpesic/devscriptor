@@ -3,10 +3,10 @@
 Usage: annotate-failures.py <title> <log>
 
 Annotations stay readable after the run, in the job's summary and through
-the checks API, without downloading the log. The compiler errors and the
-failed tests' output fill them, several to one, and a last one lists the
-failed tests and targets; a log with none of them is reported by its last
-lines.
+the checks API, without downloading the log. The compiler errors, the
+failed build scripts and the failed tests' output fill them, several to one,
+and a last one lists the failed tests and targets; a log with none of them is
+reported by its last lines.
 """
 
 import re
@@ -17,12 +17,17 @@ MAX_DETAILS = 9
 MAX_CHARS = 4000
 MAX_DETAIL_CHARS = 1500
 HEAD_CHARS = 500
+# The compiler's command line, which a build script prints after the error.
+MAX_BUILD_SCRIPT_LINE = 300
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 COMPILER_ERROR = re.compile(r"^error(\[E\d+\])?: ")
 NOT_A_DIAGNOSTIC = re.compile(
     r"^error: (could not (compile|document)|test failed|\d+ targets? failed|aborting|build failed)"
 )
+BUILD_SCRIPT_FAILED = "error: failed to run custom build command"
+# What a build script tells cargo, and the environment cc-rs prints with it.
+BUILD_SCRIPT_NOISE = re.compile(r"^\s*(cargo::?[\w-]+=.*|[\w-]+ = (None|Some\(.*))?$")
 TEST_OUTPUT = re.compile(r"^---- (.+) (stdout|stderr) ----$")
 FAILED_TEST = re.compile(r"^test (.+) \.\.\. FAILED$")
 BACKTRACE_FRAME = re.compile(r"^\s+(\d+: |at )")
@@ -55,12 +60,23 @@ def without_backtraces(lines):
 
 
 def details(lines):
-    """The compiler errors and failed tests' output, in log order."""
+    """The compiler errors, failed build scripts' and tests' output, in log order."""
     found = []
     i = 0
     while i < len(lines):
         line = lines[i]
-        if COMPILER_ERROR.match(line) and not NOT_A_DIAGNOSTIC.match(line):
+        if line.startswith(BUILD_SCRIPT_FAILED):
+            end = i + 1
+            while end < len(lines) and not lines[end].startswith(("error", "warning")):
+                end += 1
+            output = [
+                l if len(l) <= MAX_BUILD_SCRIPT_LINE else l[:MAX_BUILD_SCRIPT_LINE] + " [...]"
+                for l in lines[i:end]
+                if not BUILD_SCRIPT_NOISE.match(l)
+            ]
+            found.append(("\n".join(output), line))
+            i = end
+        elif COMPILER_ERROR.match(line) and not NOT_A_DIAGNOSTIC.match(line):
             end = i + 1
             while end < len(lines) and lines[end].strip():
                 end += 1
