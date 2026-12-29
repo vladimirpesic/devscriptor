@@ -5,14 +5,12 @@
 //! Scanning and embedding are **separate phases**:
 //!
 //! ```text
-//! devscriptor scan .          # fast: parse → entities → FTS5 → done (<30s typical)
+//! devscriptor scan .          # fast: parse → entities → FTS5 → done
 //! devscriptor embed           # slow: load ONNX → embed → unload (background/overnight)
 //! ```
 //!
-//! `scan` is always fast because it defaults to `--skip-embeddings`.  Users who
-//! want a single combined run can pass `--embed` to generate vectors inline.
-//! The adaptive model selector will refuse to load the model if free RAM is
-//! insufficient, printing a clear recovery message.
+//! `scan` loads no model unless told to with `--embed`, which generates the
+//! vectors inline, and which it skips with a message when too little RAM is free.
 
 use std::path::PathBuf;
 
@@ -291,7 +289,7 @@ fn print_results(
 /// Print the extended quality-metrics summary emitted by `--metrics`.
 ///
 /// Covers: full entity-type and language distributions, embedding cache-hit
-/// rate, and peak RSS read from `/proc/self/status` (Linux).
+/// rate, and the peak resident memory (Linux only).
 fn print_metrics(result: &PipelineResult) {
     println!();
     println!("📈 Quality metrics");
@@ -320,22 +318,55 @@ fn print_metrics(result: &PipelineResult) {
         }
     }
 
-    // --- Embedding cache-hit rate ---
-    let total_embedding_ops = result.embedding_count + result.embedding_cache_hits;
-    if let Some(hit_pct) = (result.embedding_cache_hits * 100).checked_div(total_embedding_ops) {
+    if let Some(hits) = cache_hits(result) {
         println!();
-        println!(
-            "   Embedding cache hits : {} / {}  ({}%)",
-            result.embedding_cache_hits, total_embedding_ops, hit_pct
-        );
+        println!("   Embedding cache hits : {hits}");
     }
 
-    // --- Peak RSS (Linux only) ---
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if line.starts_with("VmRSS:") || line.starts_with("VmPeak:") {
-                println!("   {line}");
-            }
-        }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(peak) = peak_resident_memory(&status)
+    {
+        println!("   Peak resident memory : {peak}");
+    }
+}
+
+/// How many of the vectors a scan stored came from the embedding cache; `None`
+/// when it stored none.
+fn cache_hits(result: &PipelineResult) -> Option<String> {
+    let (hits, stored) = (result.embedding_cache_hits, result.embedding_count);
+    let percent = (hits * 100).checked_div(stored)?;
+    Some(format!("{hits} / {stored}  ({percent}%)"))
+}
+
+/// The peak resident memory in the text of `/proc/self/status`, unit included.
+fn peak_resident_memory(status: &str) -> Option<&str> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .map(str::trim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PipelineResult, cache_hits, peak_resident_memory};
+
+    #[test]
+    fn cache_hits_are_a_share_of_the_vectors_stored() {
+        let result = |stored, hits| PipelineResult {
+            embedding_count: stored,
+            embedding_cache_hits: hits,
+            ..PipelineResult::default()
+        };
+        assert_eq!(cache_hits(&result(0, 0)), None);
+        assert_eq!(cache_hits(&result(8, 0)).as_deref(), Some("0 / 8  (0%)"));
+        assert_eq!(cache_hits(&result(8, 2)).as_deref(), Some("2 / 8  (25%)"));
+        assert_eq!(cache_hits(&result(8, 8)).as_deref(), Some("8 / 8  (100%)"));
+    }
+
+    #[test]
+    fn peak_memory_is_the_resident_one() {
+        let status = "Name:\tdevscriptor\nVmPeak:\t 9000 kB\nVmHWM:\t  700 kB\nVmRSS:\t  500 kB\n";
+        assert_eq!(peak_resident_memory(status), Some("700 kB"));
+        assert_eq!(peak_resident_memory("Name:\tdevscriptor\n"), None);
     }
 }

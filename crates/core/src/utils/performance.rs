@@ -188,14 +188,15 @@ impl MemoryMonitor {
         current
     }
 
-    /// Get current memory usage
+    /// The process's resident memory in bytes; 0 where it cannot be read.
     pub fn current() -> usize {
-        // Try to get resident set size from /proc/self/statm on Linux
+        // The second number of /proc/self/statm, in pages; the first is the
+        // virtual size.
         #[cfg(target_os = "linux")]
         {
             if let Ok(contents) = std::fs::read_to_string("/proc/self/statm")
-                && let Some(first) = contents.split_whitespace().next()
-                && let Ok(pages) = first.parse::<usize>()
+                && let Some(resident) = contents.split_whitespace().nth(1)
+                && let Ok(pages) = resident.parse::<usize>()
             {
                 // Use the runtime page size for correctness on non-standard kernels
                 let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -553,6 +554,23 @@ mod tests {
         let report = timer.report();
         assert_eq!(report.checkpoints.len(), 2);
         assert!(report.total_time >= Duration::from_millis(20));
+    }
+
+    /// Reserved but untouched memory is part of the virtual size, not of the
+    /// resident one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_memory_is_the_resident_size() {
+        const RESERVED: usize = 2 * 1024 * 1024 * 1024;
+        let untouched: Vec<u8> = std::hint::black_box(Vec::with_capacity(RESERVED));
+        let current = MemoryMonitor::current();
+        assert!(current > 0);
+        assert!(
+            current < RESERVED,
+            "{} counts memory that is only reserved",
+            format_bytes(current)
+        );
+        drop(untouched);
     }
 
     #[test]
