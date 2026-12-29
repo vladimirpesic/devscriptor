@@ -1,5 +1,6 @@
 // Where a line ends a statement, where it goes on with a query, and XML.
 
+#include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
 
 enum TokenType {
@@ -10,17 +11,33 @@ enum TokenType {
     ERROR_SENTINEL,
 };
 
-void *tree_sitter_vb_dotnet_external_scanner_create(void) { return NULL; }
-void tree_sitter_vb_dotnet_external_scanner_destroy(void *payload) { (void)payload; }
+/// How many XML literals may have no end before none is looked for: each is
+/// read to the end of the file.
+#define MAX_UNENDED 8
+
+/// How many of the file had none so far. The parser puts a scanner back to an
+/// earlier state, and what was found out since stays true.
+typedef struct {
+    unsigned char unended;
+} Scanner;
+
+void *tree_sitter_vb_dotnet_external_scanner_create(void) { return ts_calloc(1, sizeof(Scanner)); }
+
+void tree_sitter_vb_dotnet_external_scanner_destroy(void *payload) { ts_free(payload); }
+
 unsigned tree_sitter_vb_dotnet_external_scanner_serialize(void *payload, char *buffer) {
-    (void)payload;
-    (void)buffer;
-    return 0;
+    buffer[0] = (char)((Scanner *)payload)->unended;
+    return 1;
 }
+
 void tree_sitter_vb_dotnet_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
-    (void)payload;
-    (void)buffer;
-    (void)length;
+    Scanner *scanner = payload;
+    if (length == 0) {
+        // Another file.
+        scanner->unended = 0;
+    } else if ((unsigned char)buffer[0] > scanner->unended) {
+        scanner->unended = (unsigned char)buffer[0];
+    }
 }
 
 static bool is_blank(int32_t c) {
@@ -234,7 +251,7 @@ static bool scan_xml(TSLexer *lexer) {
 }
 
 bool tree_sitter_vb_dotnet_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid) {
-    (void)payload;
+    Scanner *scanner = payload;
     if (valid[NEWLINE] || valid[QUERY_NEWLINE]) {
         if (scan_newline(lexer, valid)) {
             return true;
@@ -248,7 +265,12 @@ bool tree_sitter_vb_dotnet_external_scanner_scan(void *payload, TSLexer *lexer, 
             lexer->advance(lexer, true);
         }
         if (valid[XML_LITERAL] && lexer->lookahead == '<') {
-            return scan_xml(lexer);
+            if (scanner->unended >= MAX_UNENDED) {
+                return false;
+            }
+            bool is_read = scan_xml(lexer);
+            scanner->unended += !is_read && lexer->eof(lexer);
+            return is_read;
         }
         if (valid[END] && lower(lexer->lookahead) == 'e') {
             return scan_end(lexer);

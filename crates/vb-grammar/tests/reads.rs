@@ -263,3 +263,23 @@ fn an_error_stays_where_it_is() {
     );
     assert_eq!(texts(tree.root_node(), "class_block", source).len(), 1);
 }
+
+/// Each XML literal without an end is looked for to the end of the file, which
+/// a file of nothing else does not take a time quadratic in its length for.
+#[test]
+fn many_literals_without_an_end_are_given_up_on() {
+    let time = |literals: usize| {
+        let source = format!(
+            "Class A\nSub B()\n{}End Sub\nEnd Class\n",
+            "x = <a>\n".repeat(literals)
+        );
+        let started = std::time::Instant::now();
+        parse(&source);
+        started.elapsed()
+    };
+    let (few, many) = (time(2_000), time(16_000));
+    assert!(many < few * 32, "{few:?} for 2,000 and {many:?} for 16,000");
+    // One that has an end is read still, in the next file.
+    let source = "Class A\nSub B()\nDim x = <a>b</a>\nEnd Sub\nEnd Class\n";
+    assert_eq!(unread(parse(source).root_node()), None);
+}
