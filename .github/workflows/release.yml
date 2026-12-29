@@ -129,6 +129,8 @@ jobs:
           mkdir -p "dist/$name"
           cp "${{ steps.version.outputs.bin }}" "dist/$name/${{ steps.version.outputs.exe }}"
           cp LICENSE "dist/$name/"
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/third-party-licenses.py "${{ matrix.target }}" "dist/$name/THIRD-PARTY-LICENSES.txt"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
             archive=$name.zip

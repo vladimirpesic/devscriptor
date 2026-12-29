@@ -32,6 +32,19 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  licenses:
+    name: Third-party licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      # What each release archive holds beside the executable: fails on a
+      # library whose license text is not known.
+      - run: |
+          for target in {x86_64,aarch64}-unknown-linux-gnu {x86_64,aarch64}-apple-darwin x86_64-pc-windows-msvc; do
+            python3 scripts/third-party-licenses.py "$target" "$RUNNER_TEMP/$target.txt"
+          done
+
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

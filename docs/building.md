@@ -183,9 +183,12 @@ and checks them without publishing them. The sections below build the same
 archives by hand.
 
 A release is one archive per platform, each holding a directory
-`devscriptor-<version>-<target>/` with two files, `devscriptor` (`devscriptor.exe`
-on Windows) and the `LICENSE`, and a `.sha256` beside it naming the archive
-without a path. Devscriptor links no C++ runtime and no system library besides
+`devscriptor-<version>-<target>/` with three files, and a `.sha256` beside it naming
+the archive without a path: `devscriptor` (`devscriptor.exe` on Windows), the
+`LICENSE`, and `THIRD-PARTY-LICENSES.txt`, the licenses of the libraries compiled into
+the executable. `scripts/third-party-licenses.py` (Python 3.9 or newer) writes it from
+the packages Cargo builds for the target and the code vendored under `crates/`, and
+fails on one whose license text it cannot find. Devscriptor links no C++ runtime and no system library besides
 libc, so the only portability concern on Linux is the **glibc floor**, pinned with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild).
 
@@ -233,6 +236,7 @@ for TARGET in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
   rm -rf "dist/${NAME}" && mkdir -p "dist/${NAME}"
   cp "target/${TARGET}/release/devscriptor" "dist/${NAME}/devscriptor"
   cp LICENSE "dist/${NAME}/"
+  python3 scripts/third-party-licenses.py "${TARGET}" "dist/${NAME}/THIRD-PARTY-LICENSES.txt"
   rm -f "dist/${NAME}.tar.gz"
   tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
   ( cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
@@ -267,6 +271,7 @@ for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
   rm -rf "dist/${NAME}" && mkdir -p "dist/${NAME}"
   cp "target/${TARGET}/release/devscriptor" "dist/${NAME}/devscriptor"
   cp LICENSE "dist/${NAME}/"
+  python3 scripts/third-party-licenses.py "${TARGET}" "dist/${NAME}/THIRD-PARTY-LICENSES.txt"
   rm -f "dist/${NAME}.tar.gz"
   COPYFILE_DISABLE=1 tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"   # no ._AppleDouble files
   ( cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
@@ -300,6 +305,7 @@ Remove-Item -Recurse -Force "dist\$NAME" -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "dist\$NAME" | Out-Null
 Copy-Item "target\$TARGET\release\devscriptor.exe" "dist\$NAME\devscriptor.exe"
 Copy-Item LICENSE "dist\$NAME\"
+python scripts\third-party-licenses.py $TARGET "dist\$NAME\THIRD-PARTY-LICENSES.txt"
 Remove-Item -Force "dist\$NAME.zip" -ErrorAction SilentlyContinue
 Compress-Archive -Path "dist\$NAME" -DestinationPath "dist\$NAME.zip"
 (Get-FileHash -Algorithm SHA256 "dist\$NAME.zip").Hash.ToLower() + "  $NAME.zip" |

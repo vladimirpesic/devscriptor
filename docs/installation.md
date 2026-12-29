@@ -80,7 +80,7 @@ build also runs on Apple Silicon through Rosetta 2, but prefer the native one th
 
 1. Download `devscriptor-<version>-x86_64-pc-windows-msvc.zip` from the
    [release page](https://github.com/vladimirpesic/devscriptor/releases/latest) and extract it. It holds a folder,
-   `devscriptor-<version>-x86_64-pc-windows-msvc`, with `devscriptor.exe` and the `LICENSE` in it.
+   `devscriptor-<version>-x86_64-pc-windows-msvc`, with `devscriptor.exe`, the `LICENSE` and `THIRD-PARTY-LICENSES.txt` in it.
 2. Move it to a folder on your `PATH`, or add the extracted folder to it.
 3. Open a new PowerShell or Command Prompt window and run `devscriptor --version`.
 
