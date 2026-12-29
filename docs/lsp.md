@@ -88,8 +88,9 @@ finds:
    under `~/.vscode/extensions/` (or, when that does not exist, the extensions
    directory of VS Code Server, Cursor, Windsurf or Code - OSS).
 
-volar is looked for in places 1 and 2 only: it does not start until it is told where
-a TypeScript is, which Devscriptor's own install has beside it.
+volar is looked for in places 1 and 2 only. Devscriptor installs its version 2, with
+the TypeScript it needs beside it; version 3 answers only a client that runs a
+TypeScript server for it, and Devscriptor does not.
 
 `lsp status`, `detect`, `check` and `setup` report where each server resolves in
 places 2 to 4; they do not read the configuration file.

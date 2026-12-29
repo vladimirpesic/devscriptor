@@ -149,10 +149,7 @@ pub const VSCODE_EXTENSIONS: &[VsCodeExtension] = &[
         publisher: "vscode",
         extension_name: "typescript-language-features",
         lsp_binary_path: "server/typescript-language-server",
-        alt_binary_paths: &[
-            "server/tsserver",
-            "node_modules/.bin/typescript-language-server",
-        ],
+        alt_binary_paths: &["node_modules/.bin/typescript-language-server"],
         languages: &["typescript", "javascript", "tsx", "jsx"],
     },
     VsCodeExtension {

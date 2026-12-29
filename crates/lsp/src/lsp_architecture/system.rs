@@ -13,7 +13,9 @@ use tracing::{debug, trace};
 pub struct SystemLspInfo {
     /// Server ID
     pub server_id: &'static str,
-    /// Binary names to try (in order of preference)
+    /// The commands that start the language server (in order of preference). A
+    /// package's other commands, such as TypeScript's `tsserver` and Pyright's
+    /// `pyright`, do not speak the protocol.
     pub binary_names: &'static [&'static str],
     /// Known SDK paths to check (platform-specific)
     pub sdk_paths: &'static [SdkPath],
@@ -391,9 +393,10 @@ const PHP_SDK_PATHS: &[SdkPath] = &[
     },
 ];
 
-/// The servers looked for on the system: all but volar, which does not
-/// initialize until it is told where a TypeScript is. Devscriptor's own install
-/// has one beside it; one found elsewhere need not.
+/// The servers looked for on the system: all but volar. Its version 2, which
+/// Devscriptor installs, does not initialize until it is told where a TypeScript
+/// is, and one found elsewhere need not have one beside it; version 3 answers
+/// only a client that runs a TypeScript server for it.
 pub const SYSTEM_LSP_REGISTRY: &[SystemLspInfo] = &[
     // ========== Systems Languages ==========
     SystemLspInfo {
@@ -427,7 +430,7 @@ pub const SYSTEM_LSP_REGISTRY: &[SystemLspInfo] = &[
     // ========== Python ==========
     SystemLspInfo {
         server_id: "pyright",
-        binary_names: &["pyright-langserver", "pyright"],
+        binary_names: &["pyright-langserver"],
         sdk_paths: PYRIGHT_SDK_PATHS,
         env_var: None,
         special_detector: None,
@@ -435,7 +438,7 @@ pub const SYSTEM_LSP_REGISTRY: &[SystemLspInfo] = &[
     // ========== Web Languages ==========
     SystemLspInfo {
         server_id: "typescript-language-server",
-        binary_names: &["typescript-language-server", "tsserver"],
+        binary_names: &["typescript-language-server"],
         sdk_paths: TYPESCRIPT_SDK_PATHS,
         env_var: None,
         special_detector: None,

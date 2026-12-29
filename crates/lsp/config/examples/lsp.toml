@@ -71,8 +71,8 @@ args = ["--stdio"]
 extensions = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]
 heuristics = { markers = ["package.json", "tsconfig.json"], max_depth = 3 }
 
-# Vue. Set `tsdk` to the `lib` directory of a TypeScript installation: the server
-# does not start without one.
+# Vue, with version 2 of @vue/language-server: version 3 does not answer. Set `tsdk`
+# to the `lib` directory of a TypeScript installation, which the server needs to start.
 [[lsp_servers]]
 language_id = "vue"
 command = "vue-language-server"

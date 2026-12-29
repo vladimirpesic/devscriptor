@@ -117,7 +117,7 @@ enum Prerequisite {
 | ruby-lsp | Ruby | Ruby ≥ 3.0, gem | shopify.ruby-lsp |
 | phpactor | PHP | PHP ≥ 8.2 with mbstring, posix, tokenizer | phpactor.vscode-phpactor |
 
-volar is used only from Devscriptor's own install: it does not initialize until it is told where a TypeScript is, which that install has beside it, so it is looked for neither on the system nor in an editor's extensions.
+volar is used only from Devscriptor's own install, and looked for neither on the system nor in an editor's extensions. That install is of its version 2 with a TypeScript beside it, and version 2 does not initialize until it is told where one is. Version 3 leaves the TypeScript work to its client, which it asks to run a TypeScript server; Devscriptor does not, so its requests would get no answer.
 
 The prerequisites (`prerequisites.rs`) are what `lsp check`, `lsp setup` and the install itself test for: what a server needs on the host to run. dart-ls's install is the Dart SDK itself, and the Kotlin LSP's archive bundles its Java runtime, so neither needs anything. Objective-C++ (`.mm`) files go to clangd, and so do Objective-C `.m` files, told from MATLAB's by their content (`languages::is_objective_c`: `@interface`, `@implementation` or `#import` in the first 4 KiB). VB.NET files have no server: csharp-ls serves C# only.
 
