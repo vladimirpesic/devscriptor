@@ -54,7 +54,11 @@ features (`lang-rust`, `lang-python`, …) instead of `full-lang`, and without
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
+
+`cargo doc` runs for its warnings, such as a comment's link to an item that does not
+exist.
 
 The workspace's tests embed with `MockEmbeddingProvider`, which needs no model.
 The tests of the scripts run the Linux ones on Linux only; on macOS, the macOS
@@ -110,10 +114,11 @@ npm test               # every test, in a VS Code it downloads (needs a display;
 ```
 
 CI (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request:
-rustfmt; clippy and the tests on each supported platform — Linux x64 and ARM64,
-macOS on Apple Silicon and Intel, Windows x64; the extension's `npm audit`, lint and
-unit tests; and `cargo audit`. A failed clippy or test step is reported as annotations: each
-compiler error, each failed test's output and the failed targets
+rustfmt; the license texts of the libraries each release target links; clippy and the
+tests on each supported platform — Linux x64 and ARM64, macOS on Apple Silicon and
+Intel, Windows x64; `cargo doc`, on Linux x64; the extension's `npm audit`, lint and
+unit tests; and `cargo audit`. A failed clippy, test or `cargo doc` step is reported as
+annotations: each compiler error, each failed test's output and the failed targets
 (`.github/scripts/annotate-failures.py`). The nightly workflow
 (`.github/workflows/nightly.yml`) runs the slow tests with the real model, every
 extension test in VS Code, and the measurement of real projects for the languages whose

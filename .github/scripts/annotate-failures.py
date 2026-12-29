@@ -21,7 +21,7 @@ HEAD_CHARS = 500
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 COMPILER_ERROR = re.compile(r"^error(\[E\d+\])?: ")
 NOT_A_DIAGNOSTIC = re.compile(
-    r"^error: (could not compile|test failed|\d+ targets? failed|aborting|build failed)"
+    r"^error: (could not (compile|document)|test failed|\d+ targets? failed|aborting|build failed)"
 )
 TEST_OUTPUT = re.compile(r"^---- (.+) (stdout|stderr) ----$")
 FAILED_TEST = re.compile(r"^test (.+) \.\.\. FAILED$")

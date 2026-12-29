@@ -15,9 +15,10 @@ describes how they fit together, and [docs/decisions.md](docs/decisions.md) why.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
 
-All three pass, with no new warning from rustc, clippy or rust-analyzer. A change
+All four pass, with no new warning from rustc, clippy or rust-analyzer. A change
 to the extension also passes `npm run lint` and `npm run test:unit` in
 `vscode-extension/`. [docs/building.md](docs/building.md#tests) lists the slow and
 ignored suites.

@@ -90,17 +90,28 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # A link in the code's comments that leads nowhere fails CI. The comments
+      # are the same on every platform, so one checks them.
+      - name: Documentation
+        id: doc
+        if: ${{ !cancelled() && matrix.name == 'Linux x64' }}
+        shell: bash
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items --locked 2>&1 | tee "$RUNNER_TEMP/doc.log"
       - name: Report failures
         if: failure()
         shell: bash
         env:
           CLIPPY: ${{ steps.clippy.outcome }}
           TEST: ${{ steps.test.outcome }}
+          DOC: ${{ steps.doc.outcome }}
         run: |
           py=$(command -v python3 || command -v python)
           report() { "$py" .github/scripts/annotate-failures.py "${{ matrix.name }} $1" "$RUNNER_TEMP/$1.log"; }
           if [ "$CLIPPY" = failure ]; then report clippy; fi
           if [ "$TEST" = failure ]; then report test; fi
+          if [ "$DOC" = failure ]; then report doc; fi
 
   extension:
     name: VS Code extension

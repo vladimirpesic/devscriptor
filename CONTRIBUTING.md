@@ -7,13 +7,14 @@ channels in [SECURITY.md](SECURITY.md), not to an issue.
 
 [Building](docs/building.md) sets up the toolchain, and [AGENTS.md](AGENTS.md)
 gives the workspace's layout and the rules its code follows. A change is ready
-when these pass, with no new warning, as CI runs them on Linux, macOS and
-Windows:
+when these pass, with no new warning, as CI runs them — clippy and the tests on
+Linux, macOS and Windows:
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 ```
 
 A change to the VS Code extension also passes, in `vscode-extension/`:
