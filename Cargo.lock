@@ -635,6 +635,7 @@ dependencies = [
  "anyhow",
  "clap",
  "devscriptor-sqlite-sync",
+ "devscriptor-vb-grammar",
  "dirs",
  "dunce",
  "futures",
@@ -695,7 +696,6 @@ dependencies = [
  "tree-sitter-svelte-next",
  "tree-sitter-swift",
  "tree-sitter-typescript",
- "tree-sitter-vb-dotnet",
  "tree-sitter-vue-next",
  "uuid",
  "walkdir",
@@ -773,6 +773,15 @@ dependencies = [
  "getrandom 0.4.4",
  "libsqlite3-sys",
  "rusqlite",
+]
+
+[[package]]
+name = "devscriptor-vb-grammar"
+version = "1.3.1"
+dependencies = [
+ "cc",
+ "tree-sitter",
+ "tree-sitter-language",
 ]
 
 [[package]]
@@ -3941,16 +3950,6 @@ name = "tree-sitter-typescript"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
-name = "tree-sitter-vb-dotnet"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "180e4a199378505f9305c3d01d6ece8a8d34035f310de1c727693f8a2296025e"
 dependencies = [
  "cc",
  "tree-sitter-language",

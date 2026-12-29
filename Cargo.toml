@@ -40,7 +40,6 @@ tree-sitter = "0.27"
 #   - tree-sitter-solidity  1.2
 #   - tree-sitter-svelte-next 0.1
 #   - tree-sitter-swift     0.7
-#   - tree-sitter-vb-dotnet 0.1
 #   - tree-sitter-vue-next  0.1
 tree-sitter-bash = "0.25"
 tree-sitter-typescript = "0.23"
@@ -66,8 +65,9 @@ tree-sitter-sequel = "0.3"
 tree-sitter-solidity = "1.2"
 tree-sitter-svelte-next = "0.1"
 tree-sitter-swift = "0.7"
-tree-sitter-vb-dotnet = "0.1"
 tree-sitter-vue-next = "0.1"
+# What the parsers have in common, for the grammar in `crates/vb-grammar`.
+tree-sitter-language = "0.1"
 
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "serde_json", "uuid", "time", "functions"] }

@@ -8,9 +8,10 @@
 
 use tree_sitter::Node;
 
-use super::arity::{argument_nodes, is_trailing_function};
+use super::arity::{EXTENSION, argument_nodes, is_trailing_function};
 use super::typing::Chain;
 use super::typing::written::split_top;
+use crate::entities::Function;
 
 /// Between a stored call's arguments.
 const ARGUMENT_END: char = '\u{1e}';
@@ -134,8 +135,23 @@ pub(crate) struct Parameter<'a> {
     pub(crate) is_optional: bool,
     /// Whether it takes any number of arguments.
     pub(crate) is_variadic: bool,
-    /// Whether it is what C#'s extension method is called on.
+    /// Whether it is what an extension method is called on, where its own text
+    /// says so: C#'s `this Cart cart`.
     pub(crate) is_receiver: bool,
+}
+
+/// The type that `function` is called on as a member, as C#'s and VB.NET's
+/// extension methods are: that of its first parameter.
+pub(crate) fn extends(function: &Function) -> Option<&str> {
+    let is_marked = || {
+        let modifiers = function.modifiers.as_deref().unwrap_or_default();
+        modifiers.split(", ").any(|modifier| modifier == EXTENSION)
+    };
+    let first = parameters_of(function.parameters.as_deref()?, &function.language)
+        .into_iter()
+        .next()?;
+    let is_extension = first.is_receiver || (function.language == "vb_net" && is_marked());
+    is_extension.then_some(first.ty)
 }
 
 /// The parameters in the list a function of `language` declares.
@@ -186,8 +202,13 @@ fn read_parameter<'a>(parameter: &'a str, language: &str) -> Option<Parameter<'a
     };
     let (mut is_optional, mut is_variadic, mut is_receiver) = (default, false, false);
     loop {
+        // VB.NET's `<Out> total As Integer`, `[String] As String`.
+        if language == "vb_net" && text.starts_with('<') {
+            text = text.split_once('>')?.1.trim_start();
+            continue;
+        }
         // `@NonNull`, `@Named("cart")`, `[FromBody]`.
-        if text.starts_with(['@', '[']) {
+        if text.starts_with(['@', '[']) && language != "vb_net" {
             let end = match text.find(|c: char| !(c.is_alphanumeric() || "@_.".contains(c))) {
                 Some(open) if text[open..].starts_with(['(', '[']) => {
                     open + closing(&text[open..])? + 1
@@ -221,7 +242,8 @@ fn read_parameter<'a>(parameter: &'a str, language: &str) -> Option<Parameter<'a
         }
         "vb_net" => {
             let (name, ty) = text.split_once(" As ")?;
-            (Some(name.trim_end_matches("()").trim()), ty.trim())
+            let name = name.trim_end_matches("()").trim();
+            (Some(name.trim_matches(['[', ']'])), ty.trim())
         }
         _ => {
             // `const Order& order`, `Order... orders`, `int`, `Order *`.

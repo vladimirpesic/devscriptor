@@ -320,6 +320,16 @@ pub(super) fn narrow(
             return;
         };
         let mut parameters = parameters_of(list, &entry.language);
+        // VB.NET's list does not say that the first is what it is called on.
+        let needed = parameters.iter().filter(|it| !it.is_optional).count();
+        if entry.language == "vb_net"
+            && entry
+                .arity
+                .is_some_and(|arity| usize::from(arity.0) < needed)
+            && let Some(first) = parameters.first_mut()
+        {
+            first.is_receiver = true;
+        }
         // One that overrides another has its defaults, which are not written.
         if entry.arity.is_some_and(|arity| arity.takes(0)) {
             for parameter in &mut parameters {

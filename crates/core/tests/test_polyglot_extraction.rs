@@ -3304,4 +3304,30 @@ internal actual constructor(
         named(kotlin, "kotlin", "Bytes.kt"),
         [entity("class", "Bytes", 1), entity("function", "size", 5),]
     );
+
+    let visual_basic = "\
+Public Class Till
+    Public Sub Run(count As Integer)
+#If NET Then
+        If count > 1 Then
+#ElseIf MONO Then
+        If count > 2 Then
+#Else
+        If count > 3 Then
+#End If
+            Clear()
+        End If
+    End Sub
+    Public Sub Clear()
+    End Sub
+End Class
+";
+    assert_eq!(
+        named(visual_basic, "vb_net", "Till.vb"),
+        [
+            entity("class", "Till", 1),
+            entity("function", "Run", 2),
+            entity("function", "Clear", 13),
+        ]
+    );
 }

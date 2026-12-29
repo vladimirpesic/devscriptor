@@ -1,0 +1,22 @@
+[package]
+name = "devscriptor-vb-grammar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A tree-sitter grammar for Visual Basic .NET"
+repository.workspace = true
+publish = false
+
+[dependencies]
+tree-sitter-language = { workspace = true }
+
+[dev-dependencies]
+tree-sitter = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[lints.rust]
+missing_docs = "warn"

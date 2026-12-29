@@ -1,5 +1,6 @@
-//! C's `#if` where its grammar has none: around half a statement, a part of an
-//! expression, or what the grammar does not take between two declarations.
+//! The `#if` of C and VB.NET where their grammars have none: around half a
+//! statement, a part of an expression, or what the grammar does not take between
+//! two declarations.
 //!
 //! [`without`] puts spaces in the place of the directives of such conditionals,
 //! and of the branches that are not read, which leaves every other byte where
@@ -64,6 +65,8 @@ pub(super) fn without(
         let Some(directive) = line.trim_start().strip_prefix('#').map(str::trim) else {
             continue;
         };
+        // Visual Basic's in any case, `#ElseIf`, `#End If`.
+        let directive = directive.to_ascii_lowercase();
         let word = directive
             .split(|c: char| !c.is_ascii_alphanumeric())
             .next()
@@ -71,14 +74,15 @@ pub(super) fn without(
         match word {
             "if" | "ifdef" | "ifndef" => open.push(Conditional {
                 directives: vec![place],
-                is_never: is_never(directive, language),
+                is_never: is_never(&directive, language),
             }),
-            "elif" | "elifdef" | "elifndef" | "else" => {
+            "elif" | "elifdef" | "elifndef" | "else" | "elseif" => {
                 if let Some(conditional) = open.last_mut() {
                     conditional.directives.push(place);
                 }
             }
-            "endif" => {
+            "end" if !directive[3..].trim_start().starts_with("if") => {}
+            "endif" | "end" => {
                 let Some(mut conditional) = open.pop() else {
                     continue;
                 };

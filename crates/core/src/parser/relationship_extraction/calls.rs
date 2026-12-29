@@ -26,8 +26,6 @@ pub(super) fn extract_call_relationships<'a>(
     // Try to find the function name being called
     let mut called_name = if language == "graphql" {
         graphql_called_name(node, content)
-    } else if node.kind() == "as_clause" {
-        type_made_by(node, content)
     } else if node.kind() == "implicit_object_creation_expression" {
         type_wanted(node, content)
     } else {
@@ -445,22 +443,6 @@ pub(super) fn graphql_called_name(node: Node, content: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The type a VB.NET declaration makes one of (`Dim basket As New Cart()`),
-/// which the grammar reads as a type with an error before it; empty for one
-/// that only names its type (`Dim basket As Cart`).
-fn type_made_by(as_clause: Node, content: &str) -> String {
-    let mut words = node_text(as_clause, content).split_whitespace().skip(1);
-    if !words
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("new"))
-    {
-        return String::new();
-    }
-    let made = words.next().unwrap_or_default();
-    let name = made.split('(').next().unwrap_or_default();
-    last_segment(name).to_string()
-}
-
 /// The path before the name of the type that `node`, a `new` of its language's,
 /// makes: `Cart` of Java's `new Cart.Item()`.
 fn path_of_made<'c>(node: Node, content: &'c str) -> Option<&'c str> {
@@ -562,9 +544,11 @@ fn graphql_selected_type(node: Node, content: &str) -> Option<String> {
 /// (Java `method_invocation`, PHP member calls: `name`; Ruby `call`:
 /// `method`) is read there; otherwise the callee expression is.
 pub(super) fn extract_called_function_name(node: Node, content: &str) -> String {
-    // C++'s `new (place) Cart(1)`; `new char[8]` calls nothing.
+    // C++'s `new (place) Cart(1)`; `new char[8]` and VB.NET's `New Cart(8) {}`
+    // call nothing.
     if let ("new_expression", Some(made)) = (node.kind(), node.child_by_field_name("type")) {
-        return if made.kind() == "primitive_type" {
+        let is_array = || named_child_of_kind(node, "array_literal").is_some();
+        return if made.kind() == "primitive_type" || is_array() {
             String::new()
         } else {
             callee_name(made, content)
@@ -639,7 +623,7 @@ pub(super) fn node_text<'a>(node: Node, content: &'a str) -> &'a str {
     let start = node.start_byte();
     let end = node.end_byte();
     if start <= end && end <= content.len() {
-        &content[start..end]
+        without_escape(node, &content[start..end])
     } else {
         ""
     }

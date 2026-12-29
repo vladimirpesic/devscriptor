@@ -330,10 +330,15 @@ fn resolve_member(
         if is_own {
             continue;
         }
+        // One is given what it is called on besides the arguments.
+        let takes_on = |entry: &SymbolEntry| match (entry.arity, reference.arguments) {
+            (Some(arity), Some(arguments)) => arity.takes(arguments.saturating_add(1)),
+            _ => true,
+        };
         for (owner, file) in types.extensions(name, of) {
             let file = types.path(file);
             let found = member_of(&owner, file, given, &|entry| {
-                fits(entry) && entry.file_path == file
+                fits(entry) && takes_on(entry) && entry.file_path == file
             });
             if found.is_some() {
                 return found;

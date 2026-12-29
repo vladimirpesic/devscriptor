@@ -307,12 +307,19 @@ fn parse_namespace_import(node: Node, content: &str) -> Vec<ImportInfo> {
             (!module.is_empty()).then(|| ImportInfo {
                 local_name: alias.clone().unwrap_or_else(|| "*".to_string()),
                 source_module: module.to_string(),
-                original_name: None,
+                original_name: alias.as_ref().map(|_| last_part(module)),
                 is_wildcard: alias.is_none(),
                 line: line_of(node),
             })
         })
         .collect()
+}
+
+/// What .NET's alias of `module` stands for, which may be a type:
+/// `Orders` of `Imports Placed = Shop.Orders`.
+fn last_part(module: &str) -> String {
+    let path = module.split(['<', '(']).next().unwrap_or(module);
+    path.rsplit('.').next().unwrap_or(path).trim().to_string()
 }
 
 /// Parse a Solidity `import`: `import "./A.sol";`, every name the file

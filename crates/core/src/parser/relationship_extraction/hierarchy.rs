@@ -355,19 +355,6 @@ pub(crate) fn collect_supertypes(class_node: Node, content: &str) -> Vec<Superty
     {
         push_supertypes(superclass, content, false, &mut out);
     }
-    if matches!(
-        class_node.kind(),
-        "class_block" | "structure_block" | "interface_block"
-    ) {
-        let heritage = crate::parser::vb_source::heritage(node_text(class_node, content));
-        out.extend(heritage.map(|(name, path, implemented)| Supertype {
-            name: name.to_string(),
-            written: name.to_string(),
-            path,
-            at: class_node.start_byte(),
-            implemented,
-        }));
-    }
     let mut cursor = class_node.walk();
     let children: Vec<Node> = class_node.children(&mut cursor).collect();
     for child in children {
@@ -577,12 +564,15 @@ fn path_before(content: &str, at: usize) -> Option<String> {
 }
 
 /// The type arguments written at the byte `at`, right after a type's name:
-/// `<Order>`, `[Order]`, or nothing.
+/// `<Order>`, `[Order]`, `(Of Order)`, or nothing.
 fn type_arguments_at(content: &str, at: usize) -> &str {
     /// Longer ones are no arguments of a type.
     const MAX_LEN: usize = 200;
     let rest = content.get(at..).unwrap_or_default();
-    if !rest.starts_with(['<', '[']) {
+    let is_visual_basic = rest
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("(of "));
+    if !rest.starts_with(['<', '[']) && !is_visual_basic {
         return "";
     }
     let mut depth = 0usize;

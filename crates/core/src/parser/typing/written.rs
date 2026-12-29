@@ -17,6 +17,9 @@ pub(crate) const MAP: &str = "map";
 /// The name of a tuple: `(Order, error)`.
 pub(crate) const TUPLE: &str = "()";
 
+/// The type every enum is recorded to extend, in whatever language.
+pub(crate) const ENUM: &str = "Enum";
+
 /// The name of a function's type: `(Order) => void`, `func(int) error`.
 pub(crate) const FUNCTION: &str = "fn";
 
@@ -353,6 +356,11 @@ fn read_at(text: &str, language: &str, depth: usize) -> Option<Written> {
         return of(Some(Written::named(MAP, vec![inner(key), inner(value)])));
     }
 
+    // VB.NET's `[Enum]` is the type `Enum`.
+    if language == "vb_net" && text.contains('[') {
+        return of(inner(&text.replace(['[', ']'], "")));
+    }
+
     // A name with its arguments: `Vec<Order>`, `list[Order]`, `List(Of Order)`,
     // `Vec::<Order>`; what follows them names a member of the type.
     let (head, args) = match text.find(['<', '[', '(']) {
@@ -454,9 +462,14 @@ pub(crate) fn full_name<'n>(name: &'n str, language: &str) -> &'n str {
         ("c_sharp", "bool") => "Boolean",
         ("c_sharp", "char") => "Char",
         ("c_sharp", "byte") => "Byte",
-        ("c_sharp", "short") => "Int16",
+        ("c_sharp", "sbyte") => "SByte",
+        ("c_sharp", "short") | ("vb_net", "Short") => "Int16",
+        ("c_sharp", "ushort") | ("vb_net", "UShort") => "UInt16",
         ("c_sharp", "int") | ("vb_net", "Integer") => "Int32",
+        ("c_sharp", "uint") | ("vb_net", "UInteger") => "UInt32",
         ("c_sharp", "long") | ("vb_net", "Long") => "Int64",
+        ("c_sharp", "ulong") | ("vb_net", "ULong") => "UInt64",
+        ("vb_net", "Date") => "DateTime",
         ("c_sharp", "float") => "Single",
         ("c_sharp", "double") => "Double",
         ("c_sharp", "decimal") => "Decimal",
@@ -467,12 +480,14 @@ pub(crate) fn full_name<'n>(name: &'n str, language: &str) -> &'n str {
 /// The type a number written in `language`'s code is of, as far as its code
 /// calls members of one: Kotlin's `fun Int.cents()`.
 pub(crate) fn number_type(text: &str, language: &str) -> &'static str {
+    if matches!(language, "c_sharp" | "vb_net") {
+        return dotnet_number_type(text, language == "vb_net");
+    }
     let is_whole =
         !text.contains(['.', 'f', 'F', 'd', 'D', 'm', 'M', 'e', 'E']) || text.starts_with("0x");
     match (language, is_whole) {
         ("kotlin" | "scala" | "swift", true) => "Int",
-        ("kotlin" | "scala" | "swift", false) | ("c_sharp", false) => "Double",
-        ("c_sharp", true) => "Int32",
+        ("kotlin" | "scala" | "swift", false) => "Double",
         ("ruby", true) => "Integer",
         ("ruby", false) => "Float",
         ("dart", true) => "int",
@@ -482,9 +497,39 @@ pub(crate) fn number_type(text: &str, language: &str) -> &'static str {
         ("java" | "cpp" | "cuda", false) if text.ends_with(['f', 'F']) => "float",
         ("java" | "cpp" | "cuda", false) => "double",
         ("solidity", _) => "uint256",
-        ("vb_net", true) => "Int32",
-        ("vb_net", false) => "Double",
         _ => "number",
+    }
+}
+
+/// [`number_type`] of C# and VB.NET, whose numbers may end in what type they
+/// are of: C#'s `1L`, `1.5m`; VB.NET's `1US`, `1.5D`, `&HFFL`.
+fn dotnet_number_type(text: &str, is_basic: bool) -> &'static str {
+    let number = text.to_ascii_uppercase();
+    let is_hex = number.starts_with("0X") || number.starts_with("&H");
+    let is_whole = is_hex || !number.contains(['.', 'E']);
+    if is_whole {
+        for (ending, ty) in [
+            ("UL", "UInt64"),
+            ("LU", "UInt64"),
+            ("US", "UInt16"),
+            ("UI", "UInt32"),
+            ("U", "UInt32"),
+            ("L", "Int64"),
+            ("&", "Int64"),
+            ("S", "Int16"),
+        ] {
+            if number.ends_with(ending) {
+                return ty;
+            }
+        }
+    }
+    match number.chars().last() {
+        Some('F' | '!') if !is_hex => "Single",
+        Some('M' | '@') => "Decimal",
+        Some('D') if !is_hex && is_basic => "Decimal",
+        Some('D' | 'R' | '#') if !is_hex => "Double",
+        _ if is_whole => "Int32",
+        _ => "Double",
     }
 }
 

@@ -792,10 +792,12 @@ pub(super) fn implemented_supertype(node: Node, content: &str, language: &str) -
             last_segment(node_text(ty, content))
         }
         "vb_net" => {
-            let after = signatures::after_name(node, content)?;
-            let clause = crate::parser::vb_source::header(after).implements?;
-            let member = clause.split(',').next().unwrap_or(clause).trim();
-            last_segment(member.rsplit_once('.')?.0)
+            let mut cursor = node.walk();
+            let clause = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "implements_member_clause")?;
+            let (of, _member) = node_text(clause.named_child(0)?, content).rsplit_once('.')?;
+            last_segment(of.split('(').next().unwrap_or(of).trim())
         }
         _ => return None,
     };
@@ -820,7 +822,7 @@ pub(super) fn dart_member_owner(node: Node) -> Option<Node> {
 }
 
 /// The first named child of `node` of kind `kind`.
-pub(super) fn named_child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
+pub(crate) fn named_child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .find(|child| child.kind() == kind)

@@ -40,7 +40,7 @@ tree-sitter-sequel = { workspace = true, optional = true }
 tree-sitter-solidity = { workspace = true, optional = true }
 tree-sitter-svelte-next = { workspace = true, optional = true }
 tree-sitter-swift = { workspace = true, optional = true }
-tree-sitter-vb-dotnet = { workspace = true, optional = true }
+devscriptor-vb-grammar = { path = "../vb-grammar", optional = true }
 tree-sitter-vue-next = { workspace = true, optional = true }
 
 # Database
@@ -139,7 +139,7 @@ lang-sql = ["dep:tree-sitter-sequel"]
 lang-solidity = ["dep:tree-sitter-solidity"]
 lang-svelte = ["dep:tree-sitter-svelte-next"]
 lang-swift = ["dep:tree-sitter-swift"]
-lang-vb = ["dep:tree-sitter-vb-dotnet"]
+lang-vb = ["dep:devscriptor-vb-grammar"]
 lang-vue = ["dep:tree-sitter-vue-next"]
 
 # Meta-feature: enable all language parsers

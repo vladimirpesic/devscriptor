@@ -6,6 +6,7 @@ use crate::entities::{
     Macro, Module, Namespace, SourceLocation, Struct, Trait, TypeAlias, Union,
 };
 use crate::parser::TRUNCATION_MARKER;
+use crate::parser::arity::EXTENSION;
 use crate::parser::language_config::{LanguageNodeConfig, get_language_config, matches_node_type};
 use crate::parser::relationship_extraction::base_type_name;
 use std::collections::HashMap;
@@ -30,10 +31,10 @@ use constants::*;
 use functions::*;
 pub(crate) use modules::file_module;
 use modules::*;
-pub(crate) use names::js_object_name;
 use names::*;
-pub(crate) use nodes::get_source_location;
+pub(crate) use names::{js_object_name, named_child_of_kind};
 use nodes::*;
+pub(crate) use nodes::{get_source_location, without_escape};
 use other_kinds::*;
 use types::*;
 

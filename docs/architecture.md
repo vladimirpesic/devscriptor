@@ -28,7 +28,7 @@ processes. The reasons behind these choices are in
 
 Devscriptor is a high-performance local code analysis platform built in Rust, providing:
 
-- **26 languages** parsed with tree-sitter 0.27 — 26 grammar crates, 27 parsers, as the TypeScript crate provides both the TypeScript and TSX grammars — plus Markdown, a section at a time
+- **26 languages** parsed with tree-sitter 0.27 — 26 grammar crates, VB.NET's in this repository, and 27 parsers, as the TypeScript crate provides both the TypeScript and TSX grammars — plus Markdown, a section at a time
 - **Two-phase indexing**: fast structural scan + optional semantic embedding
 - **76 MCP Tools** (33 Core + 38 LSP + 5 Architecture)
 - **Real-time watcher** (`core::watcher`) keeping the graph current on file changes via the incremental pipeline
@@ -72,7 +72,8 @@ devscriptor/
 │   ├── cli/         # devscriptor binary
 │   ├── mcp/         # Model Context Protocol server
 │   ├── lsp/         # Language Server Protocol integration
-│   └── sqlite-sync/ # The sqlite-sync extension, built into the binary
+│   ├── sqlite-sync/ # The sqlite-sync extension, built into the binary
+│   └── vb-grammar/  # The tree-sitter grammar for VB.NET
 └── vscode-extension/  # VS Code extension (TypeScript)
 ```
 
@@ -146,7 +147,7 @@ crates/core/src/
 │   ├── prose.rs                # Markdown → documentation sections
 │   ├── python_comments.rs      # Long Python comment runs, left out of the parse
 │   ├── macros.rs               # C's, C++'s and Objective-C's macros a declaration cannot be read through, left out of the parse
-│   ├── conditionals.rs         # C's `#if` around parts of a statement, read as met where that leaves less unread
+│   ├── conditionals.rs         # C's and VB.NET's `#if` around parts of a statement, read as met where that leaves less unread
 │   ├── rust_macros.rs          # Rust macros that take expressions, read as calls
 │   ├── csharp_directives.rs    # C# `#if` around parts of a declaration, left out of the parse
 │   ├── kotlin_constructors.rs  # Kotlin constructors with several modifiers below their class's name

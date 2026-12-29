@@ -170,6 +170,9 @@ pub(super) fn extract_modifiers(
                 "overrides",
                 "overloads",
                 "shadows",
+                "async",
+                "iterator",
+                "partial",
             ],
         ),
         "php" => (
@@ -216,6 +219,17 @@ pub(super) fn extract_modifiers(
 
     if language == "python" && node_text(node, content).contains("@property") {
         modifiers.push("property".to_string());
+    }
+    // What C#'s `this` before the first parameter says, VB.NET's attribute does.
+    if language == "vb_net"
+        && collect_inner_annotations(node, content).iter().any(|name| {
+            matches!(
+                name.rsplit('.').next(),
+                Some("Extension" | "ExtensionAttribute")
+            )
+        })
+    {
+        modifiers.push(EXTENSION.to_string());
     }
     if matches!(language, "javascript" | "typescript" | "tsx") && is_exported(node, content) {
         access_mods.push("export".to_string());
@@ -269,15 +283,15 @@ pub(super) fn declaration_header<'a>(node: Node, content: &'a str, language: &st
 
 /// The annotations a declaration holds among its own parts rather than before
 /// it: Java's and Kotlin's in its `modifiers` (`@GetMapping`, `@Test`), C#'s
-/// attribute lists (`[HttpGet]`), PHP's attribute groups (`#[Route]`),
-/// Swift's attributes, Dart's (`@override`). Without them, no Java, Kotlin,
-/// C#, PHP or Dart method would have a decorator.
+/// attribute lists (`[HttpGet]`) and VB.NET's (`<HttpGet>`), PHP's attribute
+/// groups (`#[Route]`), Swift's attributes, Dart's (`@override`). Without them,
+/// no Java, Kotlin, C#, VB.NET, PHP or Dart method would have a decorator.
 pub(super) fn collect_inner_annotations(node: Node, content: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "modifiers" | "attribute_list" | "attributes" => {
+            "modifiers" | "attribute_list" | "attributes" | "attribute_block" => {
                 let mut parts = child.walk();
                 for part in child.children(&mut parts) {
                     match part.kind() {

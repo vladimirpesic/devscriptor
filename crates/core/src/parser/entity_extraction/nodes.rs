@@ -42,8 +42,19 @@ pub(super) fn node_text<'a>(node: Node, content: &'a str) -> &'a str {
         );
         ""
     } else {
-        &content[range]
+        without_escape(node, &content[range])
     }
+}
+
+/// The name `text`, that of `node`, without the brackets VB.NET writes one that
+/// is a word of the language in: `Get` of `[Get]`.
+pub(crate) fn without_escape<'a>(node: Node, text: &'a str) -> &'a str {
+    if node.kind() != "identifier" {
+        return text;
+    }
+    text.strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(text)
 }
 
 /// Get source location from a node

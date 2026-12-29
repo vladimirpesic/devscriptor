@@ -23,7 +23,7 @@ use crate::parser::symbol_table::{
     ModuleFiles, SymbolTable, UNNAMED, is_the_module_file, language_family, same_type_name,
 };
 use crate::parser::typing::written::{
-    self, ANYTHING, ARRAY, CLASS_OF, FUNCTION, MAP, SELF, TUPLE, Written,
+    self, ANYTHING, ARRAY, CLASS_OF, ENUM, FUNCTION, MAP, SELF, TUPLE, Written,
 };
 use crate::parser::typing::{ANY_TYPE, Chain, FactKind, Step, TypeFact, UNTOLD};
 use crate::utils::paths::shared_parts;
@@ -1067,6 +1067,24 @@ impl<'a> Types<'a> {
             .unwrap_or_default()
     }
 
+    /// `found`, or the other type `name` of the project's that takes `given`
+    /// types: .NET's `Collection(Of T)` and `Collection` are two types. `None`
+    /// when types are given and none of the project's takes as many.
+    fn of_arity(&self, name: &str, given: usize, found: &'a Fact) -> Option<&'a Fact> {
+        let language = self.language(found.file);
+        let takes = |fact: &Fact| {
+            let parameters = self.parameter_names(name, fact.file);
+            fact.kind == FactKind::Type
+                && language_family(self.language(fact.file)) == "dotnet"
+                && parameters.len() == given
+        };
+        if language_family(language) != "dotnet" || takes(found) {
+            return Some(found);
+        }
+        let other = self.said(name).iter().find(|&fact| takes(fact));
+        other.or_else(|| (given == 0).then_some(found))
+    }
+
     /// Follow `chain`, written at `place`.
     fn follow(&self, chain: &Chain, place: &Place<'_>, steps: &mut usize) -> Value {
         let mut value = Value::Unknown;
@@ -1090,8 +1108,10 @@ impl<'a> Types<'a> {
                 lost = value == Value::Unknown;
                 continue;
             }
-            // Java's `found.getClass()`, whatever `found` is.
-            if let Step::Method(name) = step
+            // Java's `found.getClass()`, VB.NET's `found.GetType`, whatever
+            // `found` is.
+            if let (Step::Method(name), _) | (Step::Member(name), "vb_net") =
+                (step, self.language(place.file))
                 && let Some(ty) = universal(name, self.language(place.file))
                 && !matches!(&value, Value::Of(ty) | Value::Itself(ty) if ty.home.is_some())
                 && self.said(name).is_empty()
@@ -1252,7 +1272,10 @@ impl<'a> Types<'a> {
                 Chain::decode(&fact.gives)
                     .map_or(Value::Unknown, |chain| self.follow(&chain, &there, steps))
             }
-            Ok((fact, name)) => Value::Of(Type::at(name, args, fact.file)),
+            Ok((fact, name)) => match self.of_arity(name, args.len(), fact) {
+                Some(fact) => Value::Of(Type::at(name, args, fact.file)),
+                None => Value::Of(Type::outside(name, args)),
+            },
             Err(_) if !built_in && is_parameter(&written.name, self.language(place.file)) => {
                 Value::Unknown
             }
@@ -1820,10 +1843,11 @@ impl<'a> Types<'a> {
             {
                 found = self.said_of_member(&ty, property);
             }
-            // Ruby and Scala read and call alike: `cart` is what its reader
-            // gives.
+            // Ruby, Scala and VB.NET read and call alike: `cart` is what its
+            // reader gives.
             if let Some((fact, holder)) = found.iter().find(|(fact, _)| {
-                (fact.kind == FactKind::Function) == called || matches!(language, "ruby" | "scala")
+                (fact.kind == FactKind::Function) == called
+                    || matches!(language, "ruby" | "scala" | "vb_net")
             }) {
                 let given = self.given_by(fact, holder, steps);
                 return if called { called_value(given) } else { given };
@@ -2006,6 +2030,29 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// What `name` is in `namespace`, which .NET code names a namespace by or
+    /// its last part: a type in a folder of that name, or a namespace again
+    /// when a folder is called so.
+    fn in_namespace_of(&self, namespace: &str, name: &str) -> Option<Value> {
+        let is_in = |fact: &Fact| {
+            fact.kind == FactKind::Type
+                && fact.owner.is_none()
+                && language_family(self.language(fact.file)) == "dotnet"
+                && self
+                    .facts
+                    .path(fact.file)
+                    .parent()
+                    .and_then(|folder| folder.file_name())
+                    .is_some_and(|folder| folder == namespace)
+        };
+        let fact = self.said(name).iter().find(|fact| is_in(fact))?;
+        Some(Value::Itself(Type::at(
+            name,
+            self.parameters_of(name, fact.file),
+            fact.file,
+        )))
+    }
+
     /// The member `name` of `value`, or what it gives when `called`.
     fn member(&self, value: Value, name: &str, called: bool, steps: &mut usize) -> Value {
         let (ty, is_type) = match value {
@@ -2050,6 +2097,25 @@ impl<'a> Types<'a> {
         }
         if !said.is_empty() {
             return Value::Unknown;
+        }
+        // An enum's own values: `Status.Paid`.
+        if is_type
+            && !called
+            && ty.home.is_some()
+            && self
+                .lineage(&ty)
+                .iter()
+                .any(|above| above.home.is_none() && above.name == ENUM)
+        {
+            return Value::Of(ty);
+        }
+        // .NET's `Services.Cart`, a type in a namespace.
+        if is_type
+            && !called
+            && ty.home.is_none()
+            && let Some(found) = self.in_namespace_of(&ty.name, name)
+        {
+            return found;
         }
         // What makes a value of the type itself, or gives back the value.
         let makes = is_type
@@ -2142,11 +2208,12 @@ impl<'a> Types<'a> {
     /// What the member `name` of `ty`, a type no file here defines, gives: what
     /// is known of the containers, promises and optionals every language has.
     fn of_outside(ty: &Type, name: &str) -> Value {
-        // C#'s `limit.Value`, of an `int? limit`; `Convert.ToInt32(text)`.
+        // C#'s `limit.Value`, of an `int? limit`; `Convert.ToInt32(text)`,
+        // `value.ToInt32(null)` of an `IConvertible value`.
         if ty.args.is_empty() && matches!(name, "Value" | "GetValueOrDefault") {
             return Value::Of(ty.clone());
         }
-        if ty.name == "Convert"
+        if matches!(ty.name.as_str(), "Convert" | "IConvertible")
             && let Some(to) = name.strip_prefix("To")
         {
             return Value::Of(Type::outside(to, Vec::new()));
@@ -2451,7 +2518,10 @@ fn is_standard(path: &str, language: &str) -> bool {
             head,
             "java" | "javax" | "jakarta" | "kotlin" | "kotlinx" | "scala" | "android" | "androidx"
         ),
-        "c_sharp" | "fsharp" | "vb_net" => head == "System",
+        // VB.NET's `IO.File` is `System.IO.File`, whose `System` every project
+        // imports.
+        "vb_net" => head == "System" || SYSTEM_NAMESPACES.contains(&head),
+        "c_sharp" | "fsharp" => head == "System",
         "c" | "cpp" | "cuda" => head == "std",
         "javascript" | "typescript" | "tsx" | "vue" | "svelte" => path.starts_with("node:"),
         "dart" => path.starts_with("dart:"),
@@ -2460,6 +2530,26 @@ fn is_standard(path: &str, language: &str) -> bool {
         _ => false,
     }
 }
+
+/// The namespaces in .NET's `System` that hold most of what code uses.
+const SYSTEM_NAMESPACES: &[&str] = &[
+    "Collections",
+    "ComponentModel",
+    "Data",
+    "Diagnostics",
+    "Drawing",
+    "Globalization",
+    "IO",
+    "Linq",
+    "Net",
+    "Reflection",
+    "Runtime",
+    "Security",
+    "Text",
+    "Threading",
+    "Windows",
+    "Xml",
+];
 
 /// The first parts of the paths of Go's standard packages.
 const GO_STANDARD: &[&str] = &[

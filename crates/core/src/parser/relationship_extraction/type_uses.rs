@@ -269,6 +269,17 @@ impl<'a> TypeUses<'_, 'a> {
             if name.kind() == "qualified_name" {
                 self.named(name);
             } else {
+                if self.language == "vb_net" && is_made(node) {
+                    return;
+                }
+                // VB.NET's `Cart.Line` names `Cart` too.
+                if self.language == "vb_net"
+                    && let Some(around) = name.prev_named_sibling()
+                    && around.kind() == "identifier"
+                {
+                    let path = self.between(node.start_byte(), around.start_byte());
+                    self.found.push((around, path, None));
+                }
                 let path = self.between(node.start_byte(), name.start_byte());
                 self.found.push((name, path, None));
             }
@@ -356,12 +367,21 @@ impl<'a> TypeUses<'_, 'a> {
         };
         let Some(name) = name else { return };
         if name.kind() != "type_identifier"
-            && node_text(name, self.content).starts_with(char::is_uppercase)
+            && self.is_named_as_type(node_text(name, self.content))
             && (name == object || self.is_path(object))
         {
             let path = self.between(object.start_byte(), name.start_byte());
             self.found.push((name, path, None));
         }
+    }
+
+    /// Whether `text` is written as types are, with a capital, or is one of the
+    /// file's own .NET types that is not: a `vbErrors` of older code.
+    fn is_named_as_type(&self, text: &str) -> bool {
+        text.starts_with(char::is_uppercase)
+            || (matches!(self.language, "c_sharp" | "vb_net")
+                && self.names.types_by_name.contains_key(text)
+                && !self.names.bound.contains(text))
     }
 
     /// Whether the member `object` may be a type's path rather than read of a
@@ -502,8 +522,13 @@ fn is_made(node: Node) -> bool {
             | "nested_type_identifier"
             | "qualified_identifier"
                 if parent.end_byte() == named.end_byte() => {}
+            // VB.NET's `type`, around its name.
+            "type" => {}
             "object_creation_expression" | "instance_expression" | "new_expression" => {
-                return true;
+                // VB.NET's `As New Cart()` is a type written too, and its
+                // `New Cart(8) {}` an array.
+                return named_child_of_kind(parent, "array_literal").is_none()
+                    && parent.parent().is_none_or(|of| of.kind() != "as_clause");
             }
             _ => return false,
         }

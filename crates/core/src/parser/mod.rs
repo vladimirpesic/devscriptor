@@ -51,7 +51,6 @@ pub mod symbol_table;
 mod typescript_members;
 pub mod typing;
 pub mod validation;
-mod vb_source;
 
 // Re-export cross-file analysis types
 pub use cross_file::{CrossFileMode, ExternalSymbol, SymbolResolution};
@@ -557,11 +556,10 @@ impl TreeSitterParser {
             }
             None => {
                 // F#'s are read with a comment at the end of a line taken for
-                // code, and C#'s and VB.NET's with parts taken for errors.
+                // code, and C#'s with parts taken for errors.
                 let without = match language {
                     "c_sharp" => csharp_directives::blanked(content),
                     "fsharp" => fsharp_comments::blanked(content),
-                    "vb_net" => vb_source::blanked(content),
                     _ => None,
                 };
                 let tree = parse(without.as_deref().unwrap_or(content))?;
@@ -596,9 +594,10 @@ impl TreeSitterParser {
             }
         }
         // One conditional in another goes first.
+        let has_conditionals = is_c || language == "vb_net";
         const MAX_DEPTH: usize = 4;
         for _ in 0..MAX_DEPTH {
-            if !is_c || !tree.root_node().has_error() {
+            if !has_conditionals || !tree.root_node().has_error() {
                 break;
             }
             let unread = unread_ranges(tree.root_node());
@@ -628,9 +627,6 @@ impl TreeSitterParser {
             language,
             path.to_string_lossy().as_ref(),
         )?;
-        if language == "vb_net" {
-            entities.extend(vb_source::enums(content, path.to_string_lossy().as_ref()));
-        }
 
         // Discard standalone Decorator entities unless the caller
         // explicitly opted in.  The decorated function/class is still extracted

@@ -132,7 +132,7 @@ static LANGUAGE_LOADERS: LazyLock<HashMap<&'static str, LanguageLoader>> = LazyL
 
     // VB.NET
     #[cfg(feature = "lang-vb")]
-    map.insert("vb_net", || tree_sitter_vb_dotnet::LANGUAGE.into());
+    map.insert("vb_net", || devscriptor_vb_grammar::LANGUAGE.into());
 
     map
 });

@@ -625,7 +625,7 @@ pub(super) fn extract_enum(
                 if (kind.contains("variant")
                     || kind.contains("constant")
                     || kind.contains("enumerator")
-                    || kind == "enum_variant")
+                    || matches!(kind, "enum_variant" | "enum_member"))
                     && let Some(variant_name) = extract_node_name(child, content, language)
                 {
                     variants.push(variant_name);
@@ -644,11 +644,16 @@ pub(super) fn extract_enum(
         language: language.to_string(),
         variants: Some(serde_json::json!(variants)),
         parent_class: None,
-        // `NS_ENUM(NSInteger, Status)`, which the parser is given as an enum.
-        backed_type: node_text(node, content)
-            .split_once('{')
-            .and_then(|(declared, _)| enum_macro_arguments(declared))
-            .map(|(backing, _)| backing.to_string()),
+        // Visual Basic's `Enum Status As Byte`, and `NS_ENUM(NSInteger, Status)`,
+        // which the parser is given as an enum.
+        backed_type: node
+            .child_by_field_name("underlying_type")
+            .map(|ty| node_text(ty, content))
+            .or_else(|| {
+                let (declared, _) = node_text(node, content).split_once('{')?;
+                enum_macro_arguments(declared).map(|(backing, _)| backing)
+            })
+            .map(str::to_string),
         implements: {
             let (_, implemented) = declared_supertypes(node, content);
             (!implemented.is_empty()).then(|| implemented.join(", "))

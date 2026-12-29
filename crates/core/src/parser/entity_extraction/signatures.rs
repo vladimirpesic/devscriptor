@@ -2,7 +2,6 @@
 //! writes them, in every grammar's shape: `None` where it writes none.
 
 use super::*;
-use crate::parser::vb_source;
 
 /// The parameters of `node`, with the parentheses a language has around them:
 /// `(cart: Cart, count: Int)`; F#'s `(cart: Cart) count`; an Objective-C
@@ -18,9 +17,6 @@ pub(super) fn parameters(node: Node, content: &str, language: &str) -> Option<St
             }
         }
         "objc" | "objective_c" => objc_parameters(node, content),
-        "vb_net" => vb_source::header(after_name(node, content)?)
-            .parameters
-            .map(str::to_string),
         "kotlin" => named_child_of_kind(node, "function_value_parameters").map(text),
         // Their parameters are the declaration's own children.
         "swift" | "solidity" => parenthesized(node, "parameter", content),
@@ -66,9 +62,16 @@ pub(super) fn return_type(node: Node, content: &str, language: &str) -> Option<S
             }
             _ => c_declarators::return_type(node, content),
         },
-        "vb_net" => vb_source::header(after_name(node, content)?)
-            .gives
-            .map(str::to_string),
+        // `As New List(Of Cart)`, of a property, makes what it gives.
+        "vb_net" => node
+            .child_by_field_name("return_type")
+            .or_else(|| {
+                let clause = named_child_of_kind(node, "as_clause")?;
+                clause
+                    .child_by_field_name("type")
+                    .or_else(|| clause.named_child(0)?.child_by_field_name("type"))
+            })
+            .map(text),
         "kotlin" => {
             let mut cursor = node.walk();
             node.named_children(&mut cursor)
@@ -160,17 +163,4 @@ fn objc_parameters(node: Node, content: &str) -> Option<String> {
     content
         .get(parameters.first()?.start_byte()..parameters.last()?.end_byte())
         .map(|text| text.trim().to_string())
-}
-
-/// What is written after the name of the VB.NET member `node` declares.
-pub(super) fn after_name<'c>(node: Node, content: &'c str) -> Option<&'c str> {
-    let at = match node.child_by_field_name("name") {
-        Some(name) => name.end_byte(),
-        // `Sub New(…)`, a constructor, is named by its keyword.
-        None => {
-            let text = node_text(node, content).to_ascii_lowercase();
-            node.start_byte() + text.find("new")? + "new".len()
-        }
-    };
-    content.get(at..)
 }

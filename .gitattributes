@@ -1,0 +1,5 @@
+# Generated from the grammar beside it.
+crates/vb-grammar/src/parser.c linguist-generated -diff
+crates/vb-grammar/src/tree_sitter/** linguist-generated
+# SQLite Cloud's, kept as they are.
+crates/sqlite-sync/vendor/** linguist-vendored

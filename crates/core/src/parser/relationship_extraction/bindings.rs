@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::parser::entity_extraction::js_object_name;
+use crate::parser::overloads::extends;
 use crate::parser::symbol_table::UNNAMED;
+use crate::parser::typing::written::ENUM;
 use crate::parser::typing::{Chain, FactKind, Step, TypeFact};
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -599,6 +601,45 @@ impl<'t> Bindings<'t> {
         )
     }
 
+    /// The type of what `node` declares in Visual Basic: `As Order`,
+    /// `As New Order()`, `orders() As Order`, and of all but the last name in
+    /// `first, second As Order` the last one's.
+    fn visual_basic_type(&self, node: Node<'t>) -> Option<String> {
+        let clause_of = |node: Node<'t>| {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|child| child.kind() == "as_clause")
+        };
+        let mut declared = node;
+        let clause = loop {
+            if let Some(clause) = clause_of(declared) {
+                break clause;
+            }
+            let is_bare = declared.kind() == "variable_declarator"
+                && declared.child_by_field_name("initializer").is_none();
+            if !is_bare {
+                return None;
+            }
+            declared = declared.next_named_sibling()?;
+        };
+        let ty = clause.child_by_field_name("type").or_else(|| {
+            clause
+                .named_child(0)
+                .filter(|made| made.kind() == "new_expression")?
+                .child_by_field_name("type")
+        })?;
+        let mut cursor = declared.walk();
+        let is_array = declared
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "array_rank_specifier");
+        let ty = self.text(ty);
+        Some(if is_array {
+            format!("{ty}()")
+        } else {
+            ty.to_string()
+        })
+    }
+
     /// The type `node` declares, as written, where its grammar has it.
     fn declared_type(&self, node: Node<'t>) -> Option<Given<'t>> {
         let typed = |text: &str| {
@@ -609,11 +650,7 @@ impl<'t> Bindings<'t> {
             })
         };
         if self.language == "vb_net" {
-            let mut cursor = node.walk();
-            let clause = node
-                .named_children(&mut cursor)
-                .find(|child| child.kind() == "as_clause")?;
-            return typed(&vb_type(self.content.get(clause.start_byte()..)?));
+            return typed(&self.visual_basic_type(node)?);
         }
         let ty = node.child_by_field_name("type").or_else(|| {
             let mut cursor = node.walk();
@@ -2012,17 +2049,6 @@ impl<'t> Bindings<'t> {
                         .then_some(*through),
                 )
             }
-            // The grammar reads the type of `For Each item As Order In orders`
-            // as the variable, and the variable as an error before it.
-            ("vb_net", _) => (
-                named(&["ERROR"])
-                    .filter(|error| {
-                        Some(error.end_byte()) <= field("variable").map(|v| v.start_byte())
-                    })
-                    .and_then(|error| error.named_child(0))
-                    .or_else(|| field("variable")),
-                field("collection"),
-            ),
             // Objective-C's `for (Order *order in orders)`.
             ("objc" | "objective_c", "for_statement") if field("type").is_some() => {
                 let parts = named_children(node);
@@ -2055,17 +2081,6 @@ impl<'t> Bindings<'t> {
         }
         let typed = match self.language {
             "kotlin" => self.declared_type(names),
-            // The grammar loses the type of `For Each order As Order In orders`.
-            "vb_net" => self
-                .content
-                .get(names.end_byte()..through.start_byte())
-                .filter(|between| {
-                    between
-                        .trim_start()
-                        .get(..3)
-                        .is_some_and(|word| word.eq_ignore_ascii_case("as "))
-                })
-                .map(|between| Source::Typed(vb_type(between)).into()),
             _ => self.declared_type(node),
         };
         if let Some(typed) =
@@ -2668,18 +2683,7 @@ impl<'t> Bindings<'t> {
                         });
                     }
                     // C#'s `this Cart cart` makes it a member of `Cart`.
-                    if self.language == "c_sharp"
-                        && let Some(first) = function.parameters.as_deref().and_then(|list| {
-                            list.trim_start_matches('(').trim().strip_prefix("this ")
-                        })
-                        && let Some((ty, _)) = crate::parser::typing::written::split_top(
-                            first.trim_end_matches(')'),
-                            ',',
-                        )[0]
-                        .trim()
-                        .rsplit_once(' ')
-                        && let Some(chain) = Chain::typed(ty)
-                    {
+                    if let Some(chain) = extends(function).and_then(Chain::typed) {
                         facts.push(TypeFact {
                             name: function.name.clone(),
                             owner: function.parent_class.clone(),
@@ -2741,6 +2745,15 @@ impl<'t> Bindings<'t> {
                         kind: FactKind::Type,
                         gives: parameters.get(entity.name()).cloned().unwrap_or_default(),
                     });
+                    // `Status.Paid` is a `Status`.
+                    if matches!(entity, Entity::Enum(_)) {
+                        facts.extend(Chain::typed(ENUM).map(|chain| TypeFact {
+                            name: entity.name().to_string(),
+                            owner: member_of(entity),
+                            kind: FactKind::Supertype,
+                            gives: chain.encode(),
+                        }));
+                    }
                     let doc = documents.then(|| doc_of(&entity.location())).flatten();
                     let members = doc.map(|doc| documented::members(doc, self.language));
                     for (kind, name, ty) in members.into_iter().flatten() {
@@ -3017,48 +3030,6 @@ fn innermost_name(node: Node) -> Option<Node> {
     None
 }
 
-/// The type VB.NET's `As New List(Of Order)(10)` names, read from its text to
-/// the end of its declaration, as the grammar loses parts of it.
-fn vb_type(clause: &str) -> String {
-    let line = clause.lines().next().unwrap_or_default();
-    let mut words = line.trim_start();
-    let mut is_new = false;
-    for word in ["As", "New"] {
-        if let Some(rest) = words
-            .get(..word.len())
-            .filter(|start| start.eq_ignore_ascii_case(word))
-            .and(words.get(word.len()..))
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-        {
-            words = rest.trim_start();
-            is_new = word == "New";
-        }
-    }
-    let name = words
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
-        .unwrap_or(words.len());
-    let (name, rest) = words.split_at(name);
-    let generic = rest
-        .get(..4)
-        .is_some_and(|start| start.eq_ignore_ascii_case("(of "));
-    // `New Order()` makes one; without `New`, `Order()` is an array of them.
-    if generic || (rest.starts_with("()") && !is_new) {
-        let mut depth = 0usize;
-        for (at, c) in rest.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return format!("{name}{}", &rest[..=at]);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    name.to_string()
-}
 /// Whether the C-family parameter `node` is one of a function that is only
 /// declared, or of a function's type: it names nothing anywhere.
 fn is_of_a_declared_function(node: Node) -> bool {

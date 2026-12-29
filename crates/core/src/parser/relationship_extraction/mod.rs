@@ -7,6 +7,7 @@
 use crate::entities::{Entity, Relationship, RelationshipType, SymbolRef};
 use crate::error::Result;
 use crate::parser::cross_file::is_common_builtin;
+use crate::parser::entity_extraction::{named_child_of_kind, without_escape};
 use crate::parser::import_extraction::ImportInfo;
 use crate::parser::language_config::{get_language_config, matches_node_type};
 use crate::parser::symbol_table::{

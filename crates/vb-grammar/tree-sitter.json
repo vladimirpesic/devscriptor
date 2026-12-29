@@ -1,0 +1,6 @@
+{
+  "grammars": [
+    { "name": "vb_dotnet", "camelcase": "VbDotnet", "scope": "source.vb", "path": ".", "file-types": ["vb"] }
+  ],
+  "metadata": { "version": "1.0.0", "license": "GPL-3.0-only", "description": "Visual Basic .NET grammar for tree-sitter", "links": {"repository": "https://github.com/vladimirpesic/devscriptor"} }
+}

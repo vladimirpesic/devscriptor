@@ -152,6 +152,8 @@ impl<'t> Bindings<'t> {
             }
             "class_literal" if self.language == "java" => return Chain::typed("Class"),
             "typeof_expression" if self.language == "c_sharp" => return Chain::typed("Type"),
+            "get_type_expression" => return Chain::typed("Type"),
+            "type_of_expression" => return Chain::typed("Boolean"),
             "relative_scope" => {
                 return match self.text(node).trim() {
                     "parent" => Chain::own().then(Step::Super),
@@ -191,9 +193,17 @@ impl<'t> Bindings<'t> {
                 let is_truth = matches!(
                     between,
                     "==" | "!=" | "===" | "!==" | "<" | ">" | "<=" | ">="
-                ) || (matches!(between, "&&" | "||") && !is_scripted(self.language));
+                ) || (matches!(between, "&&" | "||") && !is_scripted(self.language))
+                    || (self.language == "vb_net"
+                        && matches!(
+                            between,
+                            "=" | "<>" | "Is" | "IsNot" | "Like" | "AndAlso" | "OrElse"
+                        ));
                 if is_truth {
                     return Chain::typed("Boolean");
+                }
+                if between == "&" && self.language == "vb_net" {
+                    return Chain::typed("String");
                 }
                 // `"total " + total` is a text.
                 if between == "+"
@@ -281,7 +291,7 @@ impl<'t> Bindings<'t> {
         if kind.starts_with("boolean") {
             return Chain::typed("Boolean");
         }
-        if kind == "predefined_type" {
+        if kind == "predefined_type" || (kind == "primitive_type" && self.language == "vb_net") {
             return Chain::name(full_name(self.text(node), self.language));
         }
         if MAKERS.contains(&kind) {
@@ -572,6 +582,15 @@ impl<'t> Bindings<'t> {
     /// What the call or the member `node` is made on, as written: `cart` of
     /// `cart.total()` and of `cart.total`.
     pub(super) fn object(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let object = self.object_node(node)?;
+        // VB.NET's grammar has every value in an `expression`.
+        Some(match object.kind() {
+            "expression" if object.named_child_count() == 1 => object.named_child(0)?,
+            _ => object,
+        })
+    }
+
+    fn object_node(&self, node: Node<'t>) -> Option<Node<'t>> {
         ["object", "receiver", "scope"]
             .iter()
             .find_map(|field| node.child_by_field_name(field))
@@ -752,8 +771,7 @@ impl<'t> Bindings<'t> {
         }
         // A type given as an argument: Go's `make([]Order, 3)` and `new(Cart)`,
         // C++'s `std::make_unique<Cart>()` and `static_cast<Cart*>(found)`,
-        // Scala's `found.asInstanceOf[Cart]`, VB.NET's `CType(found, Cart)`,
-        // Python's `cast(Cart, found)`.
+        // Scala's `found.asInstanceOf[Cart]`, Python's `cast(Cart, found)`.
         let arguments = || {
             node.child_by_field_name("arguments")
                 .or_else(|| last_named_child(node))
@@ -762,8 +780,10 @@ impl<'t> Bindings<'t> {
             ("go", "make" | "new") => return self.typed(arguments()?.named_child(0)?),
             ("python", "cast") => return self.typed(arguments()?.named_child(0)?),
             ("python", "super") => return Chain::own().then(Step::Super),
-            ("vb_net", "CType" | "DirectCast" | "TryCast") => {
-                return self.typed(last_named_child(arguments()?)?);
+            ("vb_net", name) => {
+                if let Some(ty) = converted_to(name) {
+                    return Chain::typed(ty);
+                }
             }
             ("javascript" | "typescript" | "tsx", _) => {
                 if let Some(held) = self.kept(node, &name, depth) {
@@ -1010,4 +1030,27 @@ fn callee_with_arguments(node: Node) -> Option<Node> {
         .iter()
         .find_map(|field| node.child_by_field_name(field))
         .or_else(|| node.named_child(0))
+}
+
+/// The type VB.NET's conversion function `name` gives: `CInt(text)`.
+fn converted_to(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "CBool" => "Boolean",
+        "CByte" => "Byte",
+        "CChar" => "Char",
+        "CDate" => "Date",
+        "CDbl" => "Double",
+        "CDec" => "Decimal",
+        "CInt" => "Integer",
+        "CLng" => "Long",
+        "CObj" => "Object",
+        "CSByte" => "SByte",
+        "CShort" => "Short",
+        "CSng" => "Single",
+        "CStr" => "String",
+        "CUInt" => "UInteger",
+        "CULng" => "ULong",
+        "CUShort" => "UShort",
+        _ => return None,
+    })
 }
