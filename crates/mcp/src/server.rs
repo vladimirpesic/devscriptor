@@ -312,10 +312,9 @@ impl DevscriptorServerState {
 
         // Enable on-demand embedding so `semantic_search` embeds BM25 candidates
         // (cache-first) that lack vectors before the dense channel runs. Without
-        // it, an agent that scans then immediately calls `semantic_search` over
-        // the MCP interface gets no vector matches, because `scan_codebase` does
-        // not embed and the MCP surface has no separate embed step. The explicit
-        // `generate_embeddings` tool remains available to pre-build the full index.
+        // it, an agent that scans and then calls `semantic_search` gets no vector
+        // matches: `scan_codebase` does not embed, and nothing requires a call of
+        // `generate_embeddings`, which embeds the whole index.
         let searcher = CodebaseSearcher::with_embedding_service(
             database.conn_pool().clone(),
             embedding_service,
