@@ -811,6 +811,7 @@ async fn notes_that_come_with_a_repository_are_used_once_the_user_says_so() {
     assert_eq!(ann.sharing().unapproved().unwrap(), None);
     ann.share(&repository_folder(&ann.project));
     ann.add("First").await;
+    ann.edit("First", "created_at", "2026-01-05 09:00:00");
     ann.add("Second").await;
     ann.sync().await;
     // Those of one's own need no approval.
