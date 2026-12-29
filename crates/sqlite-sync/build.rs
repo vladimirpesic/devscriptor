@@ -19,6 +19,7 @@ const SOURCES: &[&str] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=msvc");
     println!("cargo:rerun-if-changed=vendor");
     let vendor = PathBuf::from("vendor");
     let sqlite = std::env::var_os("DEP_SQLITE3_INCLUDE")
@@ -44,7 +45,12 @@ fn main() {
     match system.as_str() {
         "windows" => {
             if environment == "msvc" {
-                build.define("strcasecmp", "_stricmp");
+                build
+                    .include("msvc")
+                    .define("strcasecmp", "_stricmp")
+                    // fractional-indexing defines its own in GNU C, unless
+                    // there is one; `__max` is the C library's.
+                    .define("max", "__max");
             }
             // The randomness of its ids, and `htonl`.
             println!("cargo:rustc-link-lib=bcrypt");

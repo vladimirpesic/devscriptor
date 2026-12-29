@@ -7,6 +7,7 @@
 
 The files are the projects' own, unchanged. Of sqlite-sync these are `src/` and
 `src/sqlite/` without what only its network layer, its PostgreSQL extension and its
-command line use. To take another version, replace the files, name the version here and
-in `src/lib.rs`, and run `cargo test -p devscriptor-sqlite-sync` and
+command line use. They are written for GCC and Clang; what MSVC lacks for them is in
+`../build.rs` and `../msvc/`. To take another version, replace the files, name the
+version here and in `src/lib.rs`, and run `cargo test -p devscriptor-sqlite-sync` and
 `cargo test -p devscriptor-core --test test_shared_notes`.
