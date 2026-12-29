@@ -430,6 +430,97 @@ extensions = ["test"]
         assert!(config.validate().is_err());
     }
 
+    /// The example file lists every server as Devscriptor runs one installed
+    /// elsewhere: what the registry holds, without what names Devscriptor's own
+    /// directories.
+    #[test]
+    fn the_example_file_matches_the_registry() {
+        use crate::generated_registry;
+        use crate::lsp_architecture::system::find_system_lsp;
+        use crate::manager::registry::ServerRegistry;
+
+        let config = Config::parse(include_str!("../../config/examples/lsp.toml")).unwrap();
+        let defaults = WorkspaceConfig::default();
+        assert_eq!(config.workspace.roots, defaults.roots);
+        assert_eq!(
+            config.workspace.heuristics_max_depth,
+            defaults.heuristics_max_depth
+        );
+        assert_eq!(config.lifecycle, LifecycleConfig::default());
+
+        let registry = ServerRegistry::load().unwrap();
+        assert_eq!(config.servers.len(), generated_registry::SERVER_IDS.len());
+        for id in generated_registry::SERVER_IDS {
+            let language = generated_registry::language_id(id).unwrap();
+            let example = config
+                .servers
+                .iter()
+                .find(|s| s.language_id == language)
+                .unwrap_or_else(|| panic!("{id}: no entry for {language}"));
+            let server = registry.get_server(id).unwrap();
+
+            let command = example.command.as_str();
+            let known = match find_system_lsp(id) {
+                Some(system) => system.binary_names.contains(&command),
+                None => Path::new(&server.bin_path).ends_with(command),
+            };
+            assert!(known, "{id}: {command}");
+            let own = |s: &str| s.contains("{server_dir}") || s.contains("{cache_dir}");
+            let args: Vec<&String> = server.args.iter().filter(|a| !own(a)).collect();
+            assert_eq!(example.args.iter().collect::<Vec<_>>(), args, "{id}: args");
+            let env: std::collections::HashMap<&String, &String> =
+                server.env.iter().filter(|(_, v)| !own(v)).collect();
+            assert_eq!(
+                example
+                    .env
+                    .iter()
+                    .collect::<std::collections::HashMap<_, _>>(),
+                env,
+                "{id}: env"
+            );
+            assert_eq!(
+                example.extensions,
+                generated_registry::extensions(id).unwrap(),
+                "{id}: extensions"
+            );
+            let markers = |h: &ServerHeuristics| (h.markers.clone(), h.max_depth);
+            assert_eq!(
+                example.heuristics.as_ref().map(markers),
+                generated_registry::heuristics(id).as_ref().map(markers),
+                "{id}: heuristics"
+            );
+            assert_eq!(
+                example.settings.timeout_seconds,
+                server
+                    .timeout_seconds
+                    .unwrap_or(ServerSettings::default().timeout_seconds),
+                "{id}: timeout"
+            );
+            assert_eq!(
+                example.configuration, server.configuration,
+                "{id}: configuration"
+            );
+
+            // The options that name a file: volar's, which it needs, has the
+            // reader fill in where that file is.
+            let options = server
+                .initialization_options
+                .clone()
+                .and_then(|mut options| {
+                    if *id == "typescript-language-server" {
+                        options.as_object_mut()?.remove("tsserver")?;
+                    }
+                    let filled = options.to_string().replace("{server_dir}", "/path/to");
+                    let options: serde_json::Value = serde_json::from_str(&filled).unwrap();
+                    options
+                        .as_object()
+                        .is_some_and(|o| !o.is_empty())
+                        .then_some(options)
+                });
+            assert_eq!(example.initialization_options, options, "{id}: options");
+        }
+    }
+
     /// The servers of a minimal configuration file, before its `[lifecycle]`.
     const SERVERS: &str = "[workspace]\nroots = [\".\"]\n\n\
                            [[lsp_servers]]\nlanguage_id = \"rust\"\n\

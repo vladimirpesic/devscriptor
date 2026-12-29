@@ -174,20 +174,6 @@ const TYPESCRIPT_SDK_PATHS: &[SdkPath] = &[
     },
 ];
 
-/// Get Vue/Volar SDK paths
-const VOLAR_SDK_PATHS: &[SdkPath] = &[
-    SdkPath {
-        base: "~/.npm-global/bin",
-        relative: "vue-language-server",
-        description: "npm global",
-    },
-    SdkPath {
-        base: "/usr/local/bin",
-        relative: "vue-language-server",
-        description: "System local",
-    },
-];
-
 /// Get Svelte SDK paths
 const SVELTE_SDK_PATHS: &[SdkPath] = &[
     SdkPath {
@@ -405,7 +391,9 @@ const PHP_SDK_PATHS: &[SdkPath] = &[
     },
 ];
 
-/// Complete system detection registry for 21 languages
+/// The servers looked for on the system: all but volar, which does not
+/// initialize until it is told where a TypeScript is. Devscriptor's own install
+/// has one beside it; one found elsewhere need not.
 pub const SYSTEM_LSP_REGISTRY: &[SystemLspInfo] = &[
     // ========== Systems Languages ==========
     SystemLspInfo {
@@ -449,13 +437,6 @@ pub const SYSTEM_LSP_REGISTRY: &[SystemLspInfo] = &[
         server_id: "typescript-language-server",
         binary_names: &["typescript-language-server", "tsserver"],
         sdk_paths: TYPESCRIPT_SDK_PATHS,
-        env_var: None,
-        special_detector: None,
-    },
-    SystemLspInfo {
-        server_id: "volar",
-        binary_names: &["vue-language-server"],
-        sdk_paths: VOLAR_SDK_PATHS,
         env_var: None,
         special_detector: None,
     },
@@ -769,6 +750,21 @@ mod tests {
         let expanded = expand_home("~/.cargo/bin");
         assert!(expanded.is_some());
         assert!(!expanded.unwrap().to_string_lossy().contains('~'));
+    }
+
+    #[test]
+    fn every_server_but_volar_is_looked_for() {
+        let not_looked_for: Vec<&str> = crate::generated_registry::SERVER_IDS
+            .iter()
+            .copied()
+            .filter(|id| find_system_lsp(id).is_none())
+            .collect();
+        assert_eq!(not_looked_for, ["volar"]);
+        assert!(
+            crate::lsp_architecture::vscode::VSCODE_EXTENSIONS
+                .iter()
+                .all(|extension| extension.server_id != "volar")
+        );
     }
 
     #[test]

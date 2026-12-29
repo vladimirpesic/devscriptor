@@ -88,6 +88,9 @@ finds:
    under `~/.vscode/extensions/` (or, when that does not exist, the extensions
    directory of VS Code Server, Cursor, Windsurf or Code - OSS).
 
+volar is looked for in places 1 and 2 only: it does not start until it is told where
+a TypeScript is, which Devscriptor's own install has beside it.
+
 `lsp status`, `detect`, `check` and `setup` report where each server resolves in
 places 2 to 4; they do not read the configuration file.
 
@@ -403,7 +406,7 @@ language_id = "rust"
 command = "rust-analyzer"
 extensions = ["rs"]
 heuristics = { markers = ["Cargo.toml", "Cargo.lock"], max_depth = 3 }
-initialization_options = { cargo = { features = "all" } }
+initialization_options = { cargo = { features = "all", targetDir = true } }
 
 [lsp_servers.settings]
 timeout_seconds = 30
@@ -438,11 +441,12 @@ fsautocomplete, and 30 s for the rest. A request no answer arrives for is droppe
 after 300 s.
 
 The registry itself, `crates/lsp/src/manager/registry.json`, holds each server's
-install source, version pin, checksums, arguments and environment; in `args`, `env`
-and `initialization_options`, `{server_dir}` is the server's directory and
-`{cache_dir}` Devscriptor's cache directory. `crates/lsp/src/generated_registry.rs`
-holds the ids, languages, extensions and project markers the bridge routes files
-by; a test checks that the two agree.
+install source, version pin, checksums, arguments and environment; in `args`,
+`env` and `initialization_options`, `{server_dir}` is the server's directory and
+`{cache_dir}` Devscriptor's cache directory, and in `args`
+`{compile_commands_dir}` is that of the compilation database it writes for clangd.
+`crates/lsp/src/generated_registry.rs` holds the ids, languages, extensions and
+project markers the bridge routes files by; a test checks that the two agree.
 
 ## CLI commands
 

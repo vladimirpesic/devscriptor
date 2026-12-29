@@ -99,7 +99,7 @@ enum Prerequisite {
 | clangd | C, C++, CUDA, Objective-C, Objective-C++ | — | llvm-vs-code-extensions.vscode-clangd |
 | gopls | Go | Go ≥ 1.20 | golang.go |
 | typescript-language-server | TypeScript, JavaScript | Node.js ≥ 18, npm | vscode.typescript-language-features |
-| volar | Vue | Node.js ≥ 18, npm | vue.volar |
+| volar | Vue | Node.js ≥ 18, npm | — |
 | svelte-language-server | Svelte | Node.js ≥ 18, npm | svelte.svelte-vscode |
 | html-languageserver | HTML | Node.js ≥ 18, npm | vscode.html-language-features |
 | graphql-language-service | GraphQL | Node.js ≥ 18, npm | graphql.vscode-graphql |
@@ -116,6 +116,8 @@ enum Prerequisite {
 | sourcekit-lsp | Swift | Swift toolchain | — |
 | ruby-lsp | Ruby | Ruby ≥ 3.0, gem | shopify.ruby-lsp |
 | phpactor | PHP | PHP ≥ 8.2 with mbstring, posix, tokenizer | phpactor.vscode-phpactor |
+
+volar is used only from Devscriptor's own install: it does not initialize until it is told where a TypeScript is, which that install has beside it, so it is looked for neither on the system nor in an editor's extensions.
 
 The prerequisites (`prerequisites.rs`) are what `lsp check`, `lsp setup` and the install itself test for: what a server needs on the host to run. dart-ls's install is the Dart SDK itself, and the Kotlin LSP's archive bundles its Java runtime, so neither needs anything. Objective-C++ (`.mm`) files go to clangd, and so do Objective-C `.m` files, told from MATLAB's by their content (`languages::is_objective_c`: `@interface`, `@implementation` or `#import` in the first 4 KiB). VB.NET files have no server: csharp-ls serves C# only.
 

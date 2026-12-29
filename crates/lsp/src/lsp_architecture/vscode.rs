@@ -107,7 +107,8 @@ impl VsCodeExtension {
     }
 }
 
-/// Complete mapping of 21 LSP servers to VS Code extensions
+/// The VS Code extensions that bring a language server. Vue's is not among them:
+/// see [`SYSTEM_LSP_REGISTRY`](super::system::SYSTEM_LSP_REGISTRY).
 pub const VSCODE_EXTENSIONS: &[VsCodeExtension] = &[
     // ========== Systems Languages ==========
     VsCodeExtension {
@@ -153,16 +154,6 @@ pub const VSCODE_EXTENSIONS: &[VsCodeExtension] = &[
             "node_modules/.bin/typescript-language-server",
         ],
         languages: &["typescript", "javascript", "tsx", "jsx"],
-    },
-    VsCodeExtension {
-        server_id: "volar",
-        name: "Vue Language Server",
-        extension_pattern: "vue.volar-*",
-        publisher: "vue",
-        extension_name: "volar",
-        lsp_binary_path: "server/vue-language-server",
-        alt_binary_paths: &["node_modules/.bin/vue-language-server"],
-        languages: &["vue"],
     },
     VsCodeExtension {
         server_id: "svelte-language-server",
