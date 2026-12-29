@@ -5,7 +5,7 @@
 //! server and asserts semantic (non-empty, ranked) results.
 //!
 //! Gated behind `slow-tests` because it requires the cached quantized model
-//! (~150 MB) and ≥ 4 GB free RAM.
+//! (~160 MB) and ≥ 4 GB free RAM.
 //!
 //! Run with:
 //! ```sh

@@ -1,27 +1,24 @@
-//! Cache command implementation
+//! `devscriptor cache-stats`
 
 use anyhow::Result;
 
-/// Show cache statistics.
+/// Describe the caches: what each holds and how long it lasts.
 ///
-/// Devscriptor uses SQLite WAL mode and moka in-process caches that are
-/// scoped to the lifetime of each command invocation — there is no persistent
-/// cross-process cache to inspect.  This command reports the relevant
-/// configuration constants so users understand the cache behaviour.
+/// There are no counters to show. The embedding cache keeps none, and the
+/// in-process caches live only as long as the command that fills them.
 pub fn stats() -> Result<()> {
     println!("\n{}", "═".repeat(60));
-    println!(" Cache Statistics");
+    println!(" Caches");
     println!("{}", "═".repeat(60));
 
     println!("\nEmbedding cache (SQLite `embedding_cache` table):");
     println!("  Storage:       persistent (lives in the .db file)");
     println!("  Keyed by:      XXH3 of the entity text");
-    println!("  Eviction:      none (grows unbounded; prune with `devscriptor clean`)");
+    println!("  Eviction:      none (goes with the database, as `devscriptor clean` removes it)");
 
     println!("\nIn-process caches (process-lifetime only):");
-    println!("  Parser cache:  moka LRU — one Language handle per grammar");
-    println!("  Embedding model: one shared tract plan, run concurrently");
-    println!("\nNote: in-process cache counters reset on each command invocation.");
+    println!("  Grammars:        one Tree-sitter language per grammar in use");
+    println!("  Embedding model: one, shared by the runs that go on at once");
 
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Core business logic — protocol agnostic
 //!
-//! This module contains all 28 tool implementations with no protocol dependencies.
-//! The MCP transport (`crate::unified_server`) adapts it to the protocol.
+//! The implementations of the 33 core tools, with no protocol dependencies.
+//! The MCP transport (`crate::unified_server`) adapts them to the protocol.
 //!
 //! Split into domain-specific submodules under [`core_module/`][self].
 

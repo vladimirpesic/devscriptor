@@ -121,7 +121,7 @@ impl EmbeddingService {
         }
     }
 
-    /// Create a service with default configuration (Jina 768-dim, batch=16).
+    /// Create a service with the default configuration.
     #[must_use]
     pub fn default_service() -> Self {
         Self::new(EmbeddingConfig::default())
@@ -159,10 +159,8 @@ impl EmbeddingService {
         self.provider.generate_embedding(text)
     }
 
-    /// Generate embeddings for multiple texts in one batched inference call.
-    ///
-    /// Significantly more efficient than repeated [`generate_embedding`](Self::generate_embedding)
-    /// calls because the batch amortises per-call tokenization and inference setup.
+    /// Generate embeddings for several texts, [`EmbeddingConfig::batch_size`]
+    /// of them in each inference run.
     ///
     /// # Errors
     /// Returns an error if the model cannot be loaded or inference fails.

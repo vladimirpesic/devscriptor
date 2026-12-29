@@ -89,7 +89,7 @@ impl ContextSearch {
     /// Semantic search: the notes nearest the query by meaning.
     ///
     /// Each note is embedded from its title, summary and content into
-    /// `note_vectors` ([`Self::sync_note_vectors`]), so a note is ranked by
+    /// `note_vectors` (`sync_note_vectors`), so a note is ranked by
     /// what it says. Without an embedding service or the vector table (no
     /// sqlite-vec), or when the query cannot be embedded, the search falls
     /// back to FTS5 and marks its results `fallback`.

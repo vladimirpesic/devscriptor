@@ -3,7 +3,7 @@
 //!
 //! A file records what each of a call's arguments is ([`Argument`]), as it
 //! does a receiver, in the languages where functions of one name differ in what
-//! they take ([`has_overloads`]); [`crate::graph::overloads`] compares that
+//! they take ([`has_overloads`]); `crate::graph::overloads` compares that
 //! with the parameters ([`parameters_of`]) once every file is known.
 
 use tree_sitter::Node;

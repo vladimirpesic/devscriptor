@@ -59,7 +59,7 @@ pub struct ConnectionPool {
 impl ConnectionPool {
     /// The connection pool of the SQLite database at `database_path`: the one
     /// made for that file before, under any spelling of its path, else a new
-    /// one of at most `max_size` connections ([`POOL_CACHE`]).
+    /// one of at most `max_size` connections (`POOL_CACHE`).
     ///
     /// # Errors
     ///

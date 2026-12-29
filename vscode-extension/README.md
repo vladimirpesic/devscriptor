@@ -75,7 +75,7 @@ Settings (File > Preferences > Settings, search for "devscriptor"):
 | `devscriptor.binaryPath` | Path to the devscriptor binary | Auto-detected |
 | `devscriptor.databasePath` | Analysis database, relative to the first workspace folder unless absolute | `devscriptor.db` |
 | `devscriptor.autoScan` | Scan the workspace when it opens | `true` |
-| `devscriptor.enableSemanticSearch` | `Search` finds code by meaning, with Devscriptor's embedding model (downloaded on first use, ~150 MB); off, it finds code by name, without the model | `true` |
+| `devscriptor.enableSemanticSearch` | `Search` finds code by meaning, with Devscriptor's embedding model (downloaded on first use, ~160 MB); off, it finds code by name, without the model | `true` |
 | `devscriptor.mcpServer.enabled` | Offer the workspace's Devscriptor to VS Code's AI assistants (see [AI assistants in VS Code](#ai-assistants-in-vs-code)) | `false` |
 | `devscriptor.lsp.enabled` | `Go to Definition (Enhanced)` and `Find References (Enhanced)`; off, they are hidden | `true` |
 
@@ -146,7 +146,7 @@ Run "Devscriptor: Scan Workspace" first to create the analysis database.
 
 ### Semantic search
 
-The first semantic query downloads the embedding model (~150 MB) from Hugging Face, with the
+The first semantic query downloads the embedding model (~160 MB) from Hugging Face, with the
 Devscriptor mirror as a fallback, and caches it for offline use. It needs an internet connection
 the first time and about 256 MB of free disk space. With `devscriptor.enableSemanticSearch` off,
 `Search` finds code by name and never loads the model.

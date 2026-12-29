@@ -23,9 +23,9 @@ Devscriptor did.
 
 [Security](docs/security.md) describes what Devscriptor trusts and what it
 verifies: the files it reads, the embedding model and language servers it
-downloads, each checked against a pinned SHA-256, and the language servers a
-project's configuration can start. A vulnerability is a way around that, for
-example:
+downloads, each checked against a pinned or published SHA-256, and the language
+servers a project's configuration can start. A vulnerability is a way around
+that, for example:
 
 - a file read or written outside the path given to `scan` or `watch`, or outside
   an archive's destination when a download is unpacked;

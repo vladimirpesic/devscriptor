@@ -1173,7 +1173,7 @@ pub struct SymbolRef {
     pub arguments: Option<u8>,
     /// What those are, as far as the file tells, where that may decide which
     /// of a name's functions a call is of, as
-    /// [`crate::parser::overloads`] stores them.
+    /// `crate::parser::overloads` stores them.
     pub given: Option<String>,
     /// The line the reference is on, counted from 1.
     pub line: u32,
@@ -1337,7 +1337,7 @@ impl Entity {
     }
 
     /// The first paragraph of [`Self::docstring`] on one line, at most
-    /// [`MAX_SUMMARY_CHARS`] of it: what an answer that names many entities
+    /// `MAX_SUMMARY_CHARS` of it: what an answer that names many entities
     /// says of each.
     #[must_use]
     pub fn doc_summary(&self) -> Option<String> {

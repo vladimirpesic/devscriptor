@@ -332,7 +332,7 @@ impl AnalysisResults {
         self.add_arc_finding(Arc::new(finding));
     }
 
-    /// Add a pre-wrapped finding (used by [`merge`] to move Arcs without clones).
+    /// Add a pre-wrapped finding (used by `merge` to move Arcs without clones).
     fn add_arc_finding(&mut self, finding: Arc<AnalysisFinding>) {
         let severity_key = finding.severity.to_string();
         let type_key = finding.analysis_type.to_string();

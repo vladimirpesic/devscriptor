@@ -2,12 +2,11 @@
 //!
 //! Devscriptor uses exactly one model: the **INT8-quantized** ONNX export of
 //! `jinaai/jina-embeddings-v2-base-code` (`onnx/model_quantized.onnx`, 768-dim,
-//! ~150 MB on disk, < 1 GB resident). It is loaded by the pure-Rust `tract`
-//! backend ([`TractEmbedder::load`](super::tract_backend::TractEmbedder::load)),
-//! which reads the ONNX + `tokenizer.json` files straight from a local cache, so
-//! once provisioned the model loads fully offline. The quantized model is what
-//! allows semantic search to run within the 4 GB-minimum / 8 GB-recommended
-//! memory targets.
+//! ~160 MB on disk, ~1.3 GB resident with its weights in f32). It is loaded by
+//! the pure-Rust `tract` backend
+//! ([`TractEmbedder::load`](super::tract_backend::TractEmbedder::load)), which
+//! reads the ONNX + `tokenizer.json` files straight from a local cache, so once
+//! provisioned the model loads fully offline.
 //!
 //! # Provisioning order (first run)
 //!
@@ -235,7 +234,7 @@ fn provision_from_sources(cache_dir: &Path, show_progress: bool) -> Result<()> {
 /// Pinned immutable commit SHA for `jinaai/jina-embeddings-v2-base-code`.
 ///
 /// The commit Hugging Face reports for the model:
-///   curl -s "https://huggingface.co/api/models/jinaai/jina-embeddings-v2-base-code" | jq -r .sha
+/// `curl -s https://huggingface.co/api/models/jinaai/jina-embeddings-v2-base-code | jq -r .sha`
 ///
 /// `DEVSCRIPTOR_HF_BASE_URL` overrides the download location.
 const PINNED_HF_REVISION: &str = "516f4baf13dec4ddddda8631e019b5737c8bc250";

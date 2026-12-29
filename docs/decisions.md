@@ -12,10 +12,12 @@ decision here is a change of design, not a fix.
   - [One shared model, concurrent runs](#one-shared-model-concurrent-runs)
 - [The index](#the-index)
   - [Edges are derived from stored references](#edges-are-derived-from-stored-references)
+  - [A receiver's type is read, not inferred](#a-receivers-type-is-read-not-inferred)
   - [A file's dependencies need more than a name](#a-files-dependencies-need-more-than-a-name)
   - [The index keeps itself current](#the-index-keeps-itself-current)
   - [The scan manifest is written on every scan](#the-scan-manifest-is-written-on-every-scan)
   - [An index of another schema version is rebuilt](#an-index-of-another-schema-version-is-rebuilt)
+  - [Notes are shared through a folder](#notes-are-shared-through-a-folder)
   - [Relationship types are canonical](#relationship-types-are-canonical)
   - [SQL tables are their own entity kind](#sql-tables-are-their-own-entity-kind)
   - [Parsing cannot crash a scan](#parsing-cannot-crash-a-scan)
@@ -24,6 +26,7 @@ decision here is a change of design, not a fix.
   - [`definition` and `references` ask a live language server](#definition-and-references-ask-a-live-language-server)
   - [Language servers start on demand](#language-servers-start-on-demand)
   - [Diagnostics include the check a save starts](#diagnostics-include-the-check-a-save-starts)
+  - [rust-analyzer's own checks need the standard library's sources](#rust-analyzers-own-checks-need-the-standard-librarys-sources)
   - [Change impact reads the change from git](#change-impact-reads-the-change-from-git)
   - [One Devscriptor process per workspace](#one-devscriptor-process-per-workspace)
   - [The VS Code extension is an MCP client](#the-vs-code-extension-is-an-mcp-client)
@@ -102,8 +105,8 @@ an unchanged entity's id, its incoming edges and its vector as they were. The
 namespace constant is fixed: changing it would orphan every vector of every index.
 
 - Re-parsing a file **upserts** its entities in place. An entity keeps its vector
-  unless its body changed; a changed body loses it in the same transaction and is
-  embedded again.
+  unless its body or the comments above it changed; a changed one loses it in the
+  same transaction and is embedded again.
 - `entity_vectors` is a `vec0` table with no foreign-key cascade, so vectors are
   deleted explicitly: `delete_entities_by_file_paths` (removed files) and
   `operations::reconcile_file_entities` (entities that vanished from a re-parsed
@@ -174,7 +177,7 @@ ambiguous.
 a project, and a name alone cannot tell which is called; the type can, and most code
 says it within a few steps. Running each language's compiler would tell more, but it
 needs the project built, its dependencies fetched and its toolchain installed, for
-27 languages; the parse of the files as they are needs none of that and works on code
+26 languages; the parse of the files as they are needs none of that and works on code
 that does not compile. Where a language server runs, the LSP tools answer with its
 precision. What each language's parser and rules get right is checked against
 hand-labelled programs on every test run, and against the compilers' own indexes of
@@ -279,7 +282,7 @@ those, through a folder, as files of changes that
 (`crates/core/src/context_graph/sharing/`).
 
 **Why notes only:** the rest of the index is derived from a checkout, and a scan makes
-it anew in seconds. Two people's indexes differ because their code does; merged, they
+it anew. Two people's indexes differ because their code does; merged, they
 would describe a tree nobody has. Notes are the one part that is written, not derived,
 and that is worth having from others.
 
@@ -321,8 +324,8 @@ architecture — would silently come back empty.
 SQL `CREATE TABLE`, `CREATE VIEW` and `CREATE MATERIALIZED VIEW` produce an
 `Entity::Table` (type `table`), not a class. The variant reuses the `Class` struct
 (`Table(Class)`), so the `match_entity!` macro, cleaning, validation and JSON all
-work unchanged; only the type string, the embedding text and the two type-string
-reverse maps (`vector.rs`, `database/mod.rs`) know the kind. Columns are not
+work unchanged; only the type string, the embedding text and the type-string
+reverse map (`data_to_entity` in `vector.rs`) know the kind. Columns are not
 entities: they stay in the table's body, searchable and embedded with it.
 `CREATE INDEX` is an `Entity::Index`.
 
@@ -567,15 +570,15 @@ them. What holds for many tools — positions counted from 1 in `cite` and in th
 search results — is said there once, not in each tool's description.
 
 **Why:** 76 tools are too many for a model to hold at once, so clients announce
-them by name and load a definition on demand. A model reaches first for the tools
-it holds: with every tool behind a loading step it searches files with `grep` and
-reads them, though its prompt describes Devscriptor. Told which tools to start
-with, a client can keep those loaded, and a model can load them first. A client
-sends its announcements with every request, so a sentence repeated in 21
-descriptions costs 21 times over, on every turn. And a model told to check the
-index and the notes before it starts makes those calls on every task, while an
-answer that says when the index is missing, or that a note matches, costs a call
-only when it has something to say.
+them by name and load a definition on demand. A model reaches first for the
+tools it holds: with every tool behind a loading step it searches files with
+`grep` and reads them, though its prompt describes Devscriptor. Told which tools
+to start with, a client can keep those loaded, and a model can load them first.
+A client sends its announcements with every request, so a sentence repeated in
+many descriptions is paid for as many times, on every turn. And a model told to
+check the index and the notes before it starts makes those calls on every task,
+while an answer that says when the index is missing, or that a note matches,
+costs a call only when it has something to say.
 
 ### Six tools ask to be loaded upfront
 
@@ -618,11 +621,12 @@ invariants, such as a regular-expression literal that does not compile.
   `DELETE` then an `INSERT`. Context Graph notes and links are plain `INSERT`s.
 - Entities and relationships are read through the canonical mappers
   (`data_to_entity`, `row_to_entity`, `row_to_relationship`), and entity queries
-  select only `type, data`: the entity is rebuilt from its `data` JSON.
-- Timestamps (`OffsetDateTime`) are stored by passing `&value` to `params![]`,
-  whose `ToSql` writes an RFC 3339 form; `value.to_string()` is not RFC 3339 and is
-  never stored. `parse_db_timestamp` reads them, and reads a value that is not
-  RFC 3339 as the Unix epoch with a warning rather than failing the whole read.
+  select only `type, body, data`: the entity is rebuilt from its `data` JSON, which
+  leaves out the text the `body` column has.
+- The index's timestamps are UTC text, written with `OffsetDateTime::to_string` for
+  people to read; nothing parses them. A time a decision depends on is stored as a
+  number (`scan_manifest`'s `mtime_secs` and `read_at_ms`). The Context Graph's are
+  SQLite's own `CURRENT_TIMESTAMP`, read as `OffsetDateTime`.
 - A file-reading tool validates its path with
   `validate_file_path(path, Some(project_root), …)` and uses the canonical path it
   returns.
@@ -697,17 +701,18 @@ keeps only the last.
 
 ## Duplicate dependencies
 
-`cargo tree -d` lists some crates in two versions. The older version of each is
-required by a dependency, so it goes only when that dependency moves on:
+`cargo tree -d` lists some crates in two or three versions. The older versions are
+required by dependencies, so each goes only when that dependency moves on:
 
 | Older version | Required by |
 | --- | --- |
-| getrandom 0.3, rand 0.9, itertools 0.14, bit-set 0.8 (fancy-regex 0.17) | tokenizers 0.23 |
+| getrandom 0.3, rand 0.9, itertools 0.14, bit-set 0.8 and bit-vec 0.8 (fancy-regex 0.17) | tokenizers 0.23 |
 | base64 0.13, nom 7 | spm_precompiled (via tokenizers) |
-| bitflags 1 | lsp-types 0.97 |
+| bitflags 1 | lsp-types 0.97, and fluent-uri 0.1 below it |
 | getrandom 0.2 | ring 0.17 |
 | hashbrown 0.16 | string-interner 0.20 (via tract) |
-| syn 2 | proc-macro crates: darling 0.20, derive_builder 0.20, derive-new 0.7, monostate 0.1, prost-derive 0.14, tracing-attributes 0.1, zerocopy-derive 0.8 |
+| parking_lot 0.12, with lock_api 0.4 and parking_lot_core 0.9 | r2d2 0.8, tokio 1, moka 0.12; Devscriptor uses this version too |
+| syn 2 | proc-macro crates: darling 0.20, derive_builder 0.20, derive-new 0.7, monostate 0.1, prost-derive 0.14, zerocopy-derive 0.8, zeroize_derive 1 |
 
 Pairs of one version (memchr, serde, num-traits, …) are a build dependency and a
 normal one with different features, not duplicates.

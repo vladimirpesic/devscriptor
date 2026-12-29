@@ -379,7 +379,8 @@ them side by side, such as a copy of the release.
 The mirror carries every server but two: sourcekit-lsp comes with the Swift
 toolchain, and kotlin-lsp's builds stop starting some weeks after their release
 (`builds_expire` in the registry), so it is installed from JetBrains at its
-latest build.
+latest build. Two of the others are not built for every platform: clangd has no
+Linux ARM64 build, and phpactor does not run on Windows.
 
 Every archive carries its server's license files, which `license_files` in
 `crates/lsp/src/manager/registry.json` names: a file the server ships (an npm
@@ -396,7 +397,7 @@ The platforms are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`,
 | Script | What it does |
 | --- | --- |
 | `install-dependencies.{sh,ps1}` | Installs the toolchains the downloads use (Node.js, Go, .NET, Ruby, Coursier, PHP and more): as root on Linux, as the user with Homebrew on macOS, with winget on Windows |
-| `download-lsp-servers.{sh,ps1}` | Fetches the 19 packaged servers (all but sourcekit-lsp and kotlin-lsp) into `lsp-servers/`, at the versions the registry pins, release downloads checked against their published or pinned SHA-256; one that cannot be fetched is reported and the others go on |
+| `download-lsp-servers.{sh,ps1}` | Fetches the 19 packaged servers (all but sourcekit-lsp and kotlin-lsp), those of them there are for the platform, into `lsp-servers/`, at the versions the registry pins, release downloads checked against their published or pinned SHA-256; one that cannot be fetched is reported and the others go on |
 | `package-lsp-servers.{sh,ps1}` | Packs each server in `lsp-servers/` into `lsp-packages/<id>-<version>-<platform>.tar.gz` (`.zip` on Windows) with its license files under `LICENSES/`, and writes `sha256sums-<platform>.txt` and `manifest-<platform>.json` |
 
 ### Publishing the mirror

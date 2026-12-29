@@ -69,7 +69,7 @@ const CUDA_WITHOUT_INSTALLATION: &[&str] = &[
 /// or a `.clangd`, which clangd finds on its own, and which a database passed
 /// to it would override — or when they hold no C, C++ or CUDA file; else one
 /// written for them under `cache_dir`, where the databases of workspaces
-/// since deleted are then removed ([`forget_stale_databases`]).
+/// since deleted are then removed (`forget_stale_databases`).
 #[must_use]
 pub fn database_dir(folders: &[PathBuf], cache_dir: &Path) -> Option<PathBuf> {
     let configured = folders.iter().any(|folder| {

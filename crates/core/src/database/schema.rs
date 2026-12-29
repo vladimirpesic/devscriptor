@@ -321,7 +321,7 @@ pub fn rebuild_text_index(conn: &Connection) -> Result<()> {
 const ADDED_COLUMNS: &[(&str, &str, &str)] =
     &[("scan_manifest", "read_at_ms", "INTEGER NOT NULL DEFAULT 0")];
 
-/// Add each of [`ADDED_COLUMNS`] its table lacks, keeping its rows: run after
+/// Add each of `ADDED_COLUMNS` its table lacks, keeping its rows: run after
 /// [`create_tables`].
 ///
 /// # Errors
@@ -374,7 +374,7 @@ pub fn holds_other_version(conn: &Connection) -> Result<bool> {
 
 /// Empty the index of a database written with another schema version
 /// ([`holds_other_version`]), in one transaction, before [`create_tables`]
-/// makes its tables again: drop the [`INDEX_TABLES`]. A scan builds the index
+/// makes its tables again: drop the `INDEX_TABLES`. A scan builds the index
 /// again; the Context Graph's notes are kept. Returns whether the index was
 /// dropped.
 ///

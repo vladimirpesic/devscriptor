@@ -103,7 +103,7 @@ pub(super) fn hierarchy_item_schema(
     }))
 }
 
-/// Build the 38 LSP tool schema definitions for [`list_tools`].
+/// Build the 38 LSP tool schema definitions for `list_tools`.
 pub fn tool_list() -> Vec<Tool> {
     vec![
         // Navigation

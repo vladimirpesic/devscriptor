@@ -324,19 +324,20 @@ scan` or `scan_codebase`. They require no language server.
 
 The tools that answer from the index — `semantic_search`, `search_entities`,
 `search_functions`, `search_classes`, `fuzzy_search`, `query_with_context`,
-`get_entity_details`, `get_relationships`, `get_file_context`, `describe_file`,
-and the analyses of the whole index, `find_dead_code`, `analyze_complexity`,
-`analyze_code` and `get_statistics` — first wait for the server's watcher to
-re-index the changes it has seen, at most its debounce and 5 s. Then they check
-the files their answer names against the disk. A file whose size or modification
-time differs from what the last scan recorded, or that was deleted, is
-re-indexed, and so is one the index read within 3 s of its last write whose
-content differs; if any was, the query runs again. So does a query that read a
-file while another answer or the watcher re-indexed it. An analysis of the whole
-index depends on files its findings do not name, such as a caller of a function
-it reports dead, so it first scans each scanned root in its scope that no watcher
-on native events keeps current, incrementally. Three fields, each present only
-when it has something to say, tell what happened:
+`get_entity_details`, `get_relationships`, `get_change_impact`,
+`get_file_context`, `describe_file`, and the analyses of the whole index,
+`find_dead_code`, `analyze_complexity`, `analyze_code` and `get_statistics` —
+first wait for the server's watcher to re-index the changes it has seen, at most
+its debounce and 5 s. Then they check the files their answer names against the
+disk. A file whose size or modification time differs from what the last scan
+recorded, or that was deleted, is re-indexed, and so is one the index read
+within 3 s of its last write whose content differs; if any was, the query runs
+again. So does a query that read a file while another answer or the watcher
+re-indexed it. An analysis of the whole index depends on files its findings do
+not name, such as a caller of a function it reports dead, so it first scans each
+scanned root in its scope that no watcher on native events keeps current,
+incrementally. Three fields, each present only when it has something to say,
+tell what happened:
 
 | Field | Meaning |
 | --- | --- |
@@ -615,12 +616,12 @@ diff or textconv programs, so a repository's config runs nothing.
   to the entity holding the lines on both sides.
 - **`dependents`** — what depends on them, up to `depth` relationships away (3
   by default, at most 6): callers, and the entities that use, reference, extend,
-  implement or override them, then what depends on those. Each gives its
-  `depth` and the changed entities it `reaches`. One with `"ambiguous": true`
-  only may depend on them: every way from it to the change has a reference that
-  several definitions fit equally well (see `get_relationships` above). Modules, namespaces and
-  documentation sections are not followed: a module's imports would make every
-  file that imports it a dependent.
+  implement or override them, then what depends on those. Each gives its `depth`
+  and the changed entities it `reaches`. One with `"ambiguous": true` only may
+  depend on them: every way from it to the change has a reference that several
+  definitions fit equally well (see `get_relationships` above). Modules,
+  namespaces and documentation sections are not followed: a module's imports
+  would make every file that imports it a dependent.
 - **`tests`** — the test code among the changed entities (`depth` 0) and their
   dependents: by its file (a test directory, `test_*.py`, `*_test.go`,
   `*.spec.ts`, `*Test.java`), its name (`test_total`, `testTotal`, Go's

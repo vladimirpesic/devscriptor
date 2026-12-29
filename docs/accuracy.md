@@ -65,7 +65,7 @@ the `require` calls of its TypeScript tests.
 ### Projects that Devscriptor is tested on
 
 Its rules were worked out on these, so they show what it can do, not what is typical. A
-nightly job measures them again and fails when one gets worse.
+nightly job measures them again, all but http (Dart), and fails when one gets worse.
 
 | Language | Project | Calls | Certain right | Ambiguous right | Found | Types right | Types found |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

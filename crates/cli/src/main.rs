@@ -252,10 +252,10 @@ enum Commands {
         language: Option<String>,
     },
 
-    /// Show parser cache statistics
+    /// Describe the caches: what each holds and how long it lasts
     CacheStats,
 
-    /// Show performance metrics
+    /// Show the CPU cores, this process's memory and a short CPU self-check
     PerfStats,
 
     /// Configuration profile management
@@ -280,11 +280,12 @@ enum Commands {
         command: ContextCommands,
     },
 
-    /// Generate semantic embedding vectors for all entities in the database.
+    /// Generate semantic embedding vectors for the entities that lack them.
     ///
     /// Run this after `devscriptor scan` to enable semantic (vector) search.
-    /// The quantized embedding model is loaded, all un-vectorized entities are
-    /// processed, and the model is immediately unloaded to free its RAM (~1.3 GB).
+    /// The quantized embedding model is loaded, the entities without a vector that
+    /// the project's embedding selection picks are processed, and the model is
+    /// unloaded to free its RAM (~1.3 GB).
     ///
     /// This command is idempotent: re-running it only processes entities that
     /// still lack vectors.
@@ -295,8 +296,8 @@ enum Commands {
     ///              readable via `devscriptor embed --status`.
     ///   --status   Print the latest background job progress and exit.
     Embed {
-        /// Entities per inference batch. 0 = auto (sized to free RAM and cores,
-        /// worst-case-safe for long entities); set explicitly to override.
+        /// Entities per inference run. 0 = automatic: one, which is the fastest
+        /// and needs the least memory.
         #[arg(long, default_value = "0")]
         batch_size: usize,
         /// Re-embed entities that already have vectors

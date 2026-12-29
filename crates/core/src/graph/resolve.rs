@@ -391,7 +391,7 @@ pub struct Resolution<'a> {
 
 /// Derive the edges of `source_ids` again from their stored references,
 /// resolved against the entities and imports in the database with the
-/// ranking of [`resolve_reference`].
+/// ranking of `resolve_reference`.
 ///
 /// The forward edges of each source, but for the nesting of members in their
 /// types (`has_method`, `method_of`, which come from the file), and the

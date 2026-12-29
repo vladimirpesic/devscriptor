@@ -210,7 +210,7 @@ impl Translator {
     /// `stale` unless that push was empty. Diagnostics less severe than
     /// `severity` are left out, and so are rust-analyzer's own type checks
     /// while it cannot read the standard library's sources, the answer's
-    /// `notice` saying so ([`super::rust_sources`]).
+    /// `notice` saying so (`rust_sources`).
     ///
     /// # Errors
     ///

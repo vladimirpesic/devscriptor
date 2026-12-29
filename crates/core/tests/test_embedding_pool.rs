@@ -6,7 +6,7 @@
 //! pipeline `buffer_unordered` width.
 //!
 //! All tests are `#[cfg_attr(not(feature = "slow-tests"), ignore)]` because they
-//! require the real quantized ONNX model (~150 MB) to be present in the model
+//! require the real quantized ONNX model (~160 MB) to be present in the model
 //! cache and ≥ 4 GB of free RAM.
 //!
 //! Run with:

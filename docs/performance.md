@@ -92,10 +92,11 @@ every flush, so the width is the tuner's (or the override's).
 
 Before running the model, `flush_embedding_batch` hashes each text (XXH3) and looks
 it up in `embedding_cache`; a hit is written to `entity_vectors` without inference,
-and new vectors go into both tables. `devscriptor embed` and on-demand embedding do
-the same (`embed --force` re-embeds regardless). Each text gets a run of its own,
-so a cached vector is exactly what a new run would compute. A re-scan of unchanged
-code serves every vector from the cache.
+and new vectors go into both tables. `devscriptor embed`, `generate_embeddings` and
+on-demand embedding do the same (`vector::embed_texts`); with `force`, the first two
+embed every text again. Each text gets a run of its own, so a cached vector is
+exactly what a new run would compute. A re-scan of unchanged code serves every
+vector from the cache.
 
 A Markdown section's text names its file relative to the scanned root, so a project
 moved or checked out elsewhere finds its sections' vectors in the cache too.
@@ -238,7 +239,7 @@ CREATE VIRTUAL TABLE entities_fts USING fts5(
 keeps BM25's order:
 
 ```sql
-SELECT e.type, e.data FROM entities e
+SELECT e.type, e.body, e.data FROM entities e
 JOIN (SELECT rowid, rank FROM entities_fts WHERE entities_fts MATCH ?1 ORDER BY rank LIMIT ?2)
   AS fts ON e.rowid = fts.rowid
 [WHERE e.type = ?3]
@@ -255,18 +256,21 @@ and prefix-matches word stems. Three triggers keep the table in step with
 ## Vector search
 
 `search_similar_filtered` asks `vec0` for the `k` nearest vectors and joins them
-with `entities`, adding `AND e.type = ?` when a type is given:
+with `entities`:
 
 ```sql
-SELECT e.type, e.data, v.distance FROM entity_vectors v JOIN entities e ON v.entity_id = e.id
-WHERE v.embedding MATCH ?1 AND k = ?2 AND e.type = ?3
+SELECT e.type, e.body, e.data, v.distance FROM entity_vectors v JOIN entities e ON v.entity_id = e.id
+WHERE v.embedding MATCH ?1 AND k = ?2
+ORDER BY v.distance
 ```
 
-`vec0` answers the `MATCH … k` part over every vector first, and the join then
-drops the neighbours of other types, so the filter narrows the results without
-making the search faster, and a type that is rare among the `k` nearest returns
-fewer than `k` rows. Hybrid search therefore asks each channel for
-`max(3 × limit, 20)` candidates. sqlite-vec 0.1.9 compares the query with every
+`vec0` answers the `MATCH … k` part over every vector before the join, so it cannot
+be asked for the nearest of one entity type. A search for one asks for the 4,096
+nearest instead, the most sqlite-vec gives, and keeps the first ones of the type;
+when those are too few, it ranks every vector of the type with
+`vec_distance_cosine`, the metric the table uses. So the filter leaves nothing out,
+and makes no search faster. Hybrid search asks each channel for `max(3 × limit, 20)`
+candidates before it fuses them. sqlite-vec 0.1.9 compares the query with every
 vector, so a query's time grows linearly with the vectors stored.
 
 ## Incremental scans

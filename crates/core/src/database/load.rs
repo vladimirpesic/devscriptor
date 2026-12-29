@@ -19,7 +19,7 @@ use crate::entities::Relationship;
 use crate::error::{Error, Result};
 
 /// A run that fills an index holding nothing, or most of it anew: from
-/// [`Load::start`] until [`Load::finish`] the full-text index does not follow
+/// `Load::start` until [`Load::finish`] the full-text index does not follow
 /// the entities, and an index that was empty has only the indexes that its
 /// tables' keys are.
 ///

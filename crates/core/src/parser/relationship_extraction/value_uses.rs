@@ -139,7 +139,7 @@ impl NodeIn<'_, '_> {
     }
 }
 
-/// The names a file's code uses as values, and what [`value_use`] reads them
+/// The names a file's code uses as values, and what `value_use` reads them
 /// with: the names each function binds, read once per function.
 pub(super) struct ValueUses<'n, 'a> {
     content: &'n str,

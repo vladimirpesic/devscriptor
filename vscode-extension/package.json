@@ -131,7 +131,7 @@
         "devscriptor.enableSemanticSearch": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Search by meaning: **Devscriptor: Search** finds code by what it does, with Devscriptor's embedding model (downloaded on first use, ~150 MB). Off, it finds code by name, without the model."
+          "markdownDescription": "Search by meaning: **Devscriptor: Search** finds code by what it does, with Devscriptor's embedding model (downloaded on first use, ~160 MB). Off, it finds code by name, without the model."
         },
         "devscriptor.mcpServer.enabled": {
           "type": "boolean",

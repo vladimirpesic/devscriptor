@@ -92,7 +92,7 @@ impl Prerequisite {
     /// `$env_var/bin` first, as jdtls's launcher takes `JAVA_HOME`'s Java over
     /// `PATH`'s, and one whose variable names an installation without it is
     /// left to find its own. A `min_version` is compared with the version the
-    /// command reports ([`version_of`]), major, minor and patch in turn; one
+    /// command reports (`version_of`), major, minor and patch in turn; one
     /// that reports none counts as met, so that a tool is not refused on a
     /// guess.
     #[must_use]

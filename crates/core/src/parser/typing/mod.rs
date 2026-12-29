@@ -4,7 +4,7 @@
 //! `cart.lines()[0].total()` calls a `total`; which one follows from what
 //! `cart` is. The file says `cart` is a parameter of type `Cart`, and no more:
 //! what `lines` gives is in `Cart`'s file. So the call's receiver is recorded
-//! as a [`Chain`] — from `Cart`, what its `lines()` gives, an element of it —
+//! as a `Chain` — from `Cart`, what its `lines()` gives, an element of it —
 //! and each file records what its names give ([`TypeFact`]): that `Cart`'s
 //! `lines()` gives a `Vec<Line>`, that `Line` extends `Item`.
 
@@ -276,7 +276,7 @@ pub struct TypeFact {
     pub owner: Option<String>,
     /// What it is.
     pub kind: FactKind,
-    /// The value it gives, as a stored [`Chain`]; a type's parameters.
+    /// The value it gives, as a stored `Chain`; a type's parameters.
     pub gives: String,
 }
 

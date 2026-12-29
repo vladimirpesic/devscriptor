@@ -30,7 +30,7 @@ pub const CONFIDENCE_PUBLIC: f64 = 0.5;
 /// dead: the name may reach it in a way no reference records (another
 /// language calling it, a template, a program a script runs, a string, a name
 /// the code puts together). Not where the name is told to be another's (see
-/// [`names_of_others`]).
+/// `names_of_others`).
 pub const CONFIDENCE_NAMED_ELSEWHERE: f64 = 0.3;
 
 /// Confidence that an unreferenced method of a type extending one the index

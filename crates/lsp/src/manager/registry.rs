@@ -204,7 +204,7 @@ impl ServerInfo {
     }
 
     /// Whether the server installs its publisher's latest build, which
-    /// [`downloader::latest_version`](super::downloader::latest_version)
+    /// `downloader::latest_version`
     /// finds.
     #[must_use]
     pub fn tracks_latest(&self) -> bool {
@@ -456,7 +456,7 @@ mod tests {
 
     /// Every registry server must declare how to launch it.
     ///
-    /// Without `args`, the 14 servers that wait for `--stdio`, `start`,
+    /// Without `args`, the servers that wait for `--stdio`, `start`,
     /// `language-server` or similar would start but never speak LSP.
     #[test]
     fn every_server_declares_a_launch_spec() {

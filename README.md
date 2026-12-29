@@ -98,10 +98,12 @@ configuration, the database, disk space and memory.
 
 ```text
 crates/
-├── core/    # devscriptor-core: parsing, the database, the pipeline, search, embeddings, analysis
-├── lsp/     # devscriptor-lsp: language server detection, installation and the LSP bridge
-├── mcp/     # devscriptor-mcp: the MCP server, its tools and the shared per-workspace server
-└── cli/     # devscriptor-cli: the `devscriptor` binary
+├── core/         # devscriptor-core: parsing, the database, the pipeline, search, embeddings, analysis
+├── lsp/          # devscriptor-lsp: language server detection, installation and the LSP bridge
+├── mcp/          # devscriptor-mcp: the MCP server, its tools and the shared per-workspace server
+├── cli/          # devscriptor-cli: the `devscriptor` binary
+├── sqlite-sync/  # devscriptor-sqlite-sync: the SQLite extension that merges shared notes
+└── vb-grammar/   # devscriptor-vb-grammar: the tree-sitter grammar for VB.NET
 scripts/            # language server and embedding model mirror scripts, per platform
 vscode-extension/   # the VS Code extension
 ```

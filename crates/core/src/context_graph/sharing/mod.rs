@@ -2,7 +2,7 @@
 //! other machines, through a folder that all of them reach: on a network drive,
 //! in one that a synchronizer keeps in step, or in the repository.
 //!
-//! Every index that takes part has a [copy](copy) of the shared rows, in which
+//! Every index that takes part has a [copy] of the shared rows, in which
 //! sqlite-sync records who changed which column of which row; the changes go to
 //! the others as [files](folder). They merge the same in whatever order they
 //! are read: a column changed twice keeps the change made last by those who knew

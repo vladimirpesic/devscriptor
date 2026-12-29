@@ -226,7 +226,7 @@ impl ContextNote {
     }
 
     /// Deserialize a [`ContextNote`] from a `rusqlite` row using named columns:
-    /// the one reader [`ContextOperations`] and [`ContextSearch`] share.
+    /// the one reader `ContextOperations` and `ContextSearch` share.
     pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let note_type_str: String = row.get("note_type")?;
         let tags_str: Option<String> = row.get("tags")?;

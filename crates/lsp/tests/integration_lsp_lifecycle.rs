@@ -25,7 +25,7 @@ use tempfile::TempDir;
 /// and a test using it would wait out a 30 s timeout that names neither the
 /// shim nor the missing component.
 ///
-/// Prefer the Devscriptor-managed install (what `lsp install` populates and what
+/// Prefer the Devscriptor-managed install (what `lsp setup` populates and what
 /// the resolver prefers at runtime), then fall back to `PATH`; in both cases the
 /// candidate must report a version before it is trusted.
 fn resolve_working_server(cmd: &str) -> Option<String> {

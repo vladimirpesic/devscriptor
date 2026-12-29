@@ -41,7 +41,7 @@ Devscriptor is a high-performance local code analysis platform built in Rust, pr
 ```plaintext
 ┌─────────────────────────────────────────────────────────────────┐
 │ devscriptor scan ./project                                       │
-│   Phase 1: Discover → Parse → Store → FTS5 (fast, <30s)         │
+│   Phase 1: Discover → Parse → Store → FTS5 (no model runs)      │
 └──────────────────────────────┬──────────────────────────────────┘
                                │
 ┌──────────────────────────────▼──────────────────────────────────┐
@@ -87,6 +87,7 @@ crates/core/src/
 ├── search.rs                   # CodebaseSearcher + Retriever (BM25 + vector, RRF fusion)
 ├── pipeline.rs                 # CodebasePipeline (streaming orchestrator)
 ├── watcher.rs                  # CodeWatcher — debounced incremental re-scans
+├── user_dirs.rs                # The configuration, data and cache folders
 ├── analysis/                   # Static analysis engine
 │   ├── api.rs                  # Analysis API surface
 │   ├── dead_code.rs
@@ -114,6 +115,7 @@ crates/core/src/
 │   ├── mod.rs                  # Database façade (public API)
 │   ├── connection.rs           # r2d2 connection pool + pool cache; registers sqlite-vec
 │   ├── schema.rs               # Table creation + FTS5 triggers + indexes
+│   ├── load.rs                 # A run into an empty index: the indexes and FTS5 made after the rows
 │   ├── operations.rs           # CRUD with prepare_cached; FTS5 entity search
 │   ├── fts_query.rs            # Free text → FTS5 MATCH query (quoted, ORed, stemmed terms)
 │   ├── embeddings.rs           # entity_to_text(), split_identifier_tokens()
@@ -133,7 +135,7 @@ crates/core/src/
 │   ├── mod.rs                  # TreeSitterParser; content-stable entity ids
 │   ├── cache.rs                # ParserCache (Language cache, per-task Parser)
 │   ├── constants.rs
-│   ├── language_config.rs      # 27 language extension maps
+│   ├── language_config.rs      # Each parser's file extensions and node kinds
 │   ├── language_loader.rs      # tree-sitter language FFI loading
 │   ├── entity_extraction/      # AST → Entity structs: names, functions, types, constants, the comments above them, …
 │   ├── relationship_extraction/ # Calls, uses of values and types, the type hierarchy, imports, nesting; what the names of a file give (bindings, expressions) and which of its definitions one is of (scopes, namespaces)
@@ -150,6 +152,7 @@ crates/core/src/
 │   ├── conditionals.rs         # C's and VB.NET's `#if` around parts of a statement, read as met where that leaves less unread
 │   ├── rust_macros.rs          # Rust macros that take expressions, read as calls
 │   ├── csharp_directives.rs    # C# `#if` around parts of a declaration, left out of the parse
+│   ├── fsharp_comments.rs      # F#'s comments after code on a line, left out of the parse
 │   ├── kotlin_constructors.rs  # Kotlin constructors with several modifiers below their class's name
 │   ├── typescript_members.rs   # TypeScript members no `;` ends before a generic call signature, ended for the parse
 │   ├── cleaning.rs             # Entity normalisation
@@ -253,10 +256,10 @@ equals a fresh scan of the tree (`tests/test_incremental_equivalence.rs`).
   or changed are resolved again (see [Re-resolution](#re-resolution)): a call in an
   unchanged file to a function an edited file now defines is linked, and one to a
   function that gained a second definition links both, as a fresh scan does.
-- **Vectors.** An entity keeps its vector unless its body changed; the vector of
-  a changed body is deleted in the insert transaction, and the entity is embedded
-  again on demand (`semantic_search`) or by `generate_embeddings` / `devscriptor
-  embed`, the content-hash cache serving texts seen before.
+- **Vectors.** An entity keeps its vector unless its body or the comments above it
+  changed; the vector of a changed one is deleted in the insert transaction, and the
+  entity is embedded again on demand (`semantic_search`) or by `generate_embeddings`
+  / `devscriptor embed`, the content-hash cache serving texts seen before.
 - **Changes announced.** Once a run knows which files it found created, changed
   or deleted, and before it writes them, it hands them to the listeners of
   `Database::on_file_changes`: the MCP server passes them on to the language
@@ -504,8 +507,8 @@ facts of the names it goes through. A name is what the caller's file, its import
 its language's rules let it see; of several files that define it, the one the import
 names comes first, then the same package's. Facts, imports and the project's
 folders and packages (`graph::places`, which tell an import of the project's own code
-from a library's) are read as a chain asks for them, for a whole chunk at once and at
-most 16 times over. The result is one of:
+from a library's) are read as a chain asks for them, for a whole chunk at once.
+The result is one of:
 
 - **a type of the project**: the reference is of its member of that name, or of the
   nearest supertype that has one, or of an extension of either. When none has, it
@@ -678,11 +681,10 @@ changed, without walking the tree, by the [re-index rules](#re-indexing):
   skipped, and one whose content hash matches only has its row refreshed. A path
   that no longer exists, file or directory, is removed with what the manifest
   holds under it.
-- Calls and type uses are resolved against everything stored under `root`. The
-  pipeline reads those entities once and keeps them for its next run (the symbol
-  cache), updated with each run's changes; a full scan drops them, and so does a
-  run that fails or is cancelled. Another writer may have removed an entity the
-  cache still holds, so a cross-file edge is inserted only where both ends exist.
+- Calls and type uses are resolved against everything stored under `root`, as a
+  scan's are: the references of the files the run indexed, and those of unchanged
+  files that name a definition it added, removed or changed
+  ([Re-resolution](#re-resolution)).
 
 ### The watcher
 
@@ -874,8 +876,8 @@ Available after: semantic (cosine-distance) search via `find-similar` and `searc
 code-search surfaces (CLI `search` and `find-similar`, the REPL, and the MCP code-search tools
 such as `semantic_search` / `search_entities`). Name searches (`search_entities`, the CLI's
 default `search`) match entity names with `LIKE`; the semantic surfaces go through
-`Retriever::retrieve`, which fuses the two channels below. The Context Graph has its own separate note search
-(`context_graph::ContextSearch`) and does not go through `CodebaseSearcher`.
+`Retriever::retrieve`, which fuses the two channels below. The Context Graph has a note search
+of its own (`context_graph::ContextSearch`) and does not go through `CodebaseSearcher`.
 
 ### Channel A — FTS5 keyword search
 
@@ -896,18 +898,20 @@ Available immediately after `devscriptor scan`. No model required.
 vector::search_similar_filtered(query_embedding, candidates, entity_type):
   sqlite-vec KNN on entity_vectors FLOAT[768]   // distance_metric=cosine
   similarity = 1 − distance                     // correct cosine mapping
-  AND e.type = ? (when type specified)          // applied to the k nearest, not before
+  AND e.type = ? (when type specified)          // to the 4,096 nearest; every vector of the
+                                                // type is ranked when those hold too few
 ```
 
-Available once `entity_vectors` contains rows. Vectors reach that table three ways:
+Available once `entity_vectors` contains rows. Vectors reach that table four ways:
 
 | Path | Populates | When |
 | --- | --- | --- |
-| `devscriptor embed` (CLI) | every entity the embedding selection picks | one pass, up front |
+| `scan --embed`, `watch --embed` and a watcher that embeds | every entity the embedding selection picks | as each file is indexed |
+| `devscriptor embed` (CLI) | the same set | one pass, up front |
 | `generate_embeddings` (MCP tool) | the same set | one pass, up front — the MCP counterpart of the CLI command |
 | On-demand top-K | only the BM25 candidates a query touches, of that set | during `semantic_search`, cache-first |
 
-The policy is [`EmbeddingSelection`] (`embeddings.selection` in the project's
+The policy is `EmbeddingSelection` (`embeddings.selection` in the project's
 `devscriptor.yaml`, or `DEVSCRIPTOR_EMBEDDING_SELECTION`; default `standard`):
 substantive named units get a vector; constants, config and index entries do not.
 The passes that pick entities in SQL take it as `selection::sql_condition`, the same

@@ -392,10 +392,10 @@ pub enum CallScope<'a> {
     /// (Rust's `crate::`, `super::`, `self::`): any definition of the name.
     Any,
     /// Unqualified, in a language where a type's function is never called so
-    /// ([`needs_receiver`]): what is of no type, or the type itself (`Cart()`).
+    /// (`needs_receiver`): what is of no type, or the type itself (`Cart()`).
     Free,
     /// Unqualified in a member of this type, in a language where that may be
-    /// a call of another of its members ([`calls_own_members`]): those first,
+    /// a call of another of its members (`calls_own_members`): those first,
     /// then what is of no type.
     Own(&'a str),
     /// A Rust macro's call: only a macro.
@@ -414,8 +414,7 @@ pub enum CallScope<'a> {
         given: bool,
     },
     /// A value calling a method the language's standard types have
-    /// (`items.len()`, `dir.path()`; see
-    /// [`is_standard_method`](super::standard_methods::is_standard_method)):
+    /// (`items.len()`, `dir.path()`; see [`is_standard_method`]):
     /// only a member of a type it is named after, as anything else is the
     /// standard type's, which the index does not hold. Resolved by name, such
     /// calls would be most of those guessed, nearly all wrong.

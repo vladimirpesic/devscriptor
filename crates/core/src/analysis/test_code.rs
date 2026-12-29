@@ -80,7 +80,7 @@ pub fn is_test_code(path_in_project: &Path, name: &str, language: &str) -> bool 
     is_test_path(path_in_project) || names_a_test_in(name, language)
 }
 
-/// Whether `decorator` marks a test for its runner ([`TEST_DECORATORS`]).
+/// Whether `decorator` marks a test for its runner (`TEST_DECORATORS`).
 #[must_use]
 pub fn is_test_decorator(decorator: &str) -> bool {
     let last = decorator

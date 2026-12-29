@@ -277,7 +277,7 @@ impl LspResolver {
     /// Resolve from Devscriptor-managed installs (Tier 2).
     ///
     /// Checks the on-demand install directory (`~/.cache/devscriptor/lsp-servers/`,
-    /// populated by `lsp install`) first, then servers shipped alongside the
+    /// populated by `lsp setup`) first, then servers shipped alongside the
     /// executable (`bundle/lsp-servers/`).
     ///
     /// A server that comes with its toolchain (sourcekit-lsp) runs from the

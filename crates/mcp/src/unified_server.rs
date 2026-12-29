@@ -28,7 +28,7 @@ use devscriptor_lsp::lsp_architecture::LspArchitectureManager;
 #[cfg(feature = "lsp")]
 use devscriptor_lsp::manager::LspManager;
 
-/// Static set of core tool names for O(1) dispatch in [`call_tool`].
+/// Static set of core tool names for O(1) dispatch in `call_tool`.
 static CORE_TOOLS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
     HashSet::from([
         "scan_codebase",
@@ -68,7 +68,7 @@ static CORE_TOOLS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyL
 });
 
 #[cfg(feature = "lsp")]
-/// Static set of LSP tool names for O(1) dispatch in [`call_tool`].
+/// Static set of LSP tool names for O(1) dispatch in `call_tool`.
 static LSP_TOOLS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
     HashSet::from([
         "get_hover",
@@ -503,7 +503,7 @@ fn instructions() -> String {
 /// How to begin: find code with the index before searching files by hand,
 /// follow it, and what answers say about the index and the Context Graph.
 /// Every tool named here is one this build serves; the answer fields named
-/// are [`ANSWER_FIELDS`].
+/// are `ANSWER_FIELDS`.
 fn where_to_start() -> String {
     #[allow(unused_mut)]
     let mut lines = vec![

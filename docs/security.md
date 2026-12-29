@@ -167,19 +167,26 @@ blanks, never an option.
 
 ## Memory safety
 
-Devscriptor is written in Rust. Shipped code has twelve `unsafe` blocks: seven
-in `devscriptor-core`, one in `devscriptor-lsp`, three in `devscriptor-mcp` and
-one in `devscriptor-cli`.
+Devscriptor is written in Rust. Shipped code has sixteen `unsafe` blocks: seven
+in `devscriptor-core`, one in `devscriptor-lsp`, three in `devscriptor-mcp`, one in
+`devscriptor-cli`, three in `devscriptor-sqlite-sync` and one in
+`devscriptor-vb-grammar`.
 
 | Where | Count | Why |
 | --- | ---: | --- |
-| `core/src/database/connection.rs` | 3 | C FFI: the `sqlite3_auto_extension` callback that registers the statically linked `sqlite-vec` |
-| `core/src/utils/performance.rs` | 3 | `libc::sysconf` and platform memory queries |
+| `core/src/database/connection.rs` | 2 | C FFI: `sqlite3_auto_extension` registers the statically linked `sqlite-vec`, through a callback that calls its entry point |
+| `core/src/utils/performance.rs` | 3 | `libc::sysconf` and, on macOS, `task_info`: the process's memory |
+| `core/src/utils/memory_guard.rs` | 1 | glibc only: `malloc_trim`, which gives freed memory back to the system |
 | `core/src/embeddings/tract_backend.rs` | 1 | Reads the model's output tensor as an `f32` slice (`from_raw_parts` over the tensor tract allocated) |
 | `lsp/src/lsp/lifecycle.rs` | 1 | `pre_exec` on Linux, setting `PR_SET_PDEATHSIG` so a language server dies with Devscriptor |
 | `mcp/src/core_module/search.rs` | 1 | Zero-copy ASCII lowercasing in the fuzzy-score hot path |
 | `mcp/src/daemon.rs` | 2 | Windows only: `GetFileInformationByHandle` (a lock file's identity) and `GetNamedPipeServerProcessId` (the pipe's server) |
 | `cli/src/commands/mcp.rs` | 1 | Unix only: `pre_exec` calling `setsid`, so the server `devscriptor mcp` starts runs in a session of its own |
+| `sqlite-sync/src/lib.rs` | 3 | C FFI: loads the statically linked sqlite-sync into a connection, reads and frees the message of a failure, and fills the buffer it asks random bytes for |
+| `vb-grammar/src/lib.rs` | 1 | C FFI: the VB.NET grammar's language pointer |
+
+Two functions are `unsafe extern "C"` because C calls them: the `sqlite-vec` callback
+and `devscriptor_getentropy`, sqlite-sync's source of random bytes.
 
 Unit tests add five more, for `std::env::set_var` / `remove_var` (unsafe since
 Rust 2024) in `core/src/embeddings/provider.rs` and `lsp/src/config/mod.rs`, and

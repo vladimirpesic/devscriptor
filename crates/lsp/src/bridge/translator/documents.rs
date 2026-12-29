@@ -187,7 +187,7 @@ impl Translator {
     }
 
     /// Open `files` in the server that answers for `file`, as a request about
-    /// each would — those of its language, at most [`Self::MAX_OPENED_BESIDE`]
+    /// each would — those of its language, at most `MAX_OPENED_BESIDE`
     /// — so that a server that looks for references only in the projects of
     /// open files finds theirs: typescript-language-server, with no
     /// `jsconfig.json`, gives each open file a project of its own and of what

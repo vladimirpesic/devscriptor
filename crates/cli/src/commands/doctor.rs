@@ -121,7 +121,7 @@ async fn check_embedding_model() -> Check {
             name: "Embedding model",
             status: Status::Warning,
             message: format!(
-                "Not downloaded ({}) — will be fetched (Hugging Face, mirror fallback) on first scan/embed",
+                "Not downloaded ({}) — will be fetched (Hugging Face, mirror fallback) on first embed or semantic search",
                 cache_dir.display()
             ),
         }

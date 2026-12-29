@@ -393,7 +393,7 @@ impl CrossFileAnalyzer {
     }
 
     /// The dependencies of files on the ones their imports name
-    /// ([`ImportTargets`]): one for each pair of files, whatever the number of
+    /// (`ImportTargets`): one for each pair of files, whatever the number of
     /// imports between them.
     ///
     /// `imports` holds the imports of each file, and `indexed` every file one
@@ -477,7 +477,7 @@ impl CrossFileAnalyzer {
 
     /// The dependencies of files on the ones that define what they refer to:
     /// one for each pair of files, from the references that say where the
-    /// definition is ([`definitions_shown`]).
+    /// definition is (`definitions_shown`).
     ///
     /// `imports` holds the imports of each file.
     #[must_use]

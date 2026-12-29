@@ -45,7 +45,8 @@ it names ([Answers check their files](#answers-check-their-files)).
    - a call in an unchanged file to a name whose definitions changed (a
      function the edit added, removed or defined a second time) is resolved
      again,
-   - an entity keeps its embedding vector unless its body changed,
+   - an entity keeps its embedding vector unless its body or the comments above
+     it changed,
    - a deleted file, or every file of a deleted directory, is removed, and
    - a **new** file is added.
 4. A file the re-index read within 3 s of its last write is re-indexed once more
@@ -80,7 +81,7 @@ prevents feedback loops:
 Because the database files are ignored, the watcher never retriggers on its own
 writes. A file the scan rules exclude is never indexed, even when it changes. The
 scan rules are the project's `devscriptor.yaml` scope (see
-[Configuration](configuration.md)), with the flags above outranking it:
+[Configuration](configuration.md)), with the command's flags outranking it:
 `devscriptor watch` reads the file when it starts, while the MCP server's watcher
 takes an edit of it at the next tool call.
 
@@ -234,17 +235,17 @@ A watcher can lag: within its debounce, while a re-index runs, while it polls,
 after it failed, or with `--no-watch`. So every answer read from the index — the
 query tools (`semantic_search`, `search_entities`, `search_functions`,
 `search_classes`, `fuzzy_search`, `query_with_context`, `get_entity_details`,
-`get_relationships`, `get_file_context`, `describe_file`), the analyses of the
-whole index (`find_dead_code`, `analyze_complexity`, `analyze_code`,
-`get_statistics`), the `name` resolution of the LSP position tools and the calls
-and uses the index adds to an LSP answer — first waits for the watcher to
-re-index the changes it has seen, at most its debounce and 5 s. An answer read
-before it had says so (`reindex_pending: true`). The LSP tools wait the same way,
-so that a language server hears of the changes first. An analysis of the whole
-index depends on files it does not name, so where no watcher on native events
-covers a scanned root in its scope (`--no-watch`, a polling watch, another
-project in the database), it scans that root incrementally first, in its own
-project's configuration.
+`get_relationships`, `get_file_context`, `describe_file`, `get_change_impact`),
+the analyses of the whole index (`find_dead_code`, `analyze_complexity`,
+`analyze_code`, `get_statistics`), the `name` resolution of the LSP position
+tools and the calls and uses the index adds to an LSP answer — first waits for
+the watcher to re-index the changes it has seen, at most its debounce and 5 s.
+An answer read before it had says so (`reindex_pending: true`). The LSP tools
+wait the same way, so that a language server hears of the changes first. An
+analysis of the whole index depends on files it does not name, so where no
+watcher on native events covers a scanned root in its scope (`--no-watch`, a
+polling watch, another project in the database), it scans that root
+incrementally first, in its own project's configuration.
 
 The answer's files are then checked against the disk. A file whose size or
 modification time differs from what the last scan recorded is re-indexed, within
@@ -283,8 +284,7 @@ graph current, and `start_watching` says why in `embed_skipped`.
   re-indexed, so an answer can wait for exactly the changes seen before it began
   (`WatchState::settle`), not for a fixed time.
 - In `devscriptor mcp`, a watcher without embeddings and the answers' own checks
-  re-index through one pipeline, so the entities it resolves calls against
-  between runs follow every change either makes.
+  re-index through one pipeline, so that their runs never overlap.
 
 ## Related Documentation
 

@@ -132,7 +132,7 @@ impl LspManager {
     /// this machine's: its native extensions cannot load here (a package built
     /// with Ruby 3.2 does not load under Ruby 3.3). [`Self::install`] replaces
     /// it. One built under another name of this machine's platform is linked to
-    /// load here ([`ruby::built_for_another_ruby`]).
+    /// load here (`ruby::built_for_another_ruby`).
     #[must_use]
     pub fn built_for_another_ruby(&self, server_id: &str) -> Option<String> {
         let info = self.registry.get_server(server_id)?;

@@ -74,10 +74,10 @@ own `devscriptor.yaml`.
 
 ## Two-Phase Workflow
 
-Devscriptor separates **indexing** (always fast) from **embedding** (slow, needs RAM):
+Devscriptor separates **indexing** (fast) from **embedding** (slow, needs RAM):
 
 ```bash
-devscriptor scan <path>      # Phase 1: parse → knowledge graph → FTS5 ready (<30s)
+devscriptor scan <path>      # Phase 1: parse → knowledge graph → FTS5 ready (no model)
 devscriptor embed             # Phase 2: load ONNX → embed → unload (~1.3 GB, run once)
 ```
 
@@ -122,7 +122,7 @@ devscriptor scan [OPTIONS] <PATH>
 | `--embed` | off | Generate embedding vectors inline after scanning. Requires ~4 GB free RAM; skipped automatically if RAM is insufficient |
 | `--skip-embeddings` | off | Force-skip embeddings even when `--embed` is passed (useful in CI) |
 | `--bulk-load` | off | Rebuild the full-text index once the files are stored, instead of following each change: faster when much of an index is scanned again. A first scan always does |
-| `--metrics` | off | Print an extended quality-metrics summary after scanning: full entity/language distribution, embedding cache-hit rate, peak RSS |
+| `--metrics` | off | Print an extended quality-metrics summary after scanning: full entity/language distribution, the share of vectors that came from the embedding cache, and peak resident memory (Linux only) |
 | `-d, --database` | `devscriptor.db` | Path to the SQLite database |
 
 **Project configuration:** `scan` applies the `devscriptor.yaml` in `PATH` (or the file
@@ -140,10 +140,10 @@ inline (requires ≥ 4 GB available RAM). The model used is always
 Scanning a project the database already holds is a re-index, with or without
 `--incremental` (which only skips the unchanged files): each re-parsed file
 replaces its own entities and edges, edges from other files into it are kept, an
-entity keeps its embedding vector unless its body changed, and files deleted from
-the project are removed. Other projects in the same database are not touched. A
-definition added to one file is linked from callers in other files only when they
-are re-parsed too; a scan without `--incremental` re-parses everything.
+entity keeps its embedding vector unless its body or the comments above it changed,
+and files deleted from the project are removed. A call in an unchanged file to a name
+whose definitions changed is resolved again, so it links to a function another file
+now defines. Other projects in the same database are not touched.
 
 **Summary:**
 
@@ -215,7 +215,8 @@ file watches is reached, it polls instead and its `Mode` line says so.
 
 ### `embed`
 
-Generate semantic embedding vectors for all entities that lack them.
+Generate semantic embedding vectors for the entities that lack them, of the kinds that get one
+(*What gets embedded* below).
 
 ```bash
 devscriptor embed [OPTIONS]
@@ -226,7 +227,7 @@ devscriptor embed [OPTIONS]
 | Option | Default | Description |
 | --- | --- | --- |
 | `--batch-size <N>` | 0 (auto) | Entities per inference run. `0` means one, which is fastest (see [Performance](performance.md#the-tuner-runs-texts-per-run-threads)); a larger value pads each run to its longest text |
-| `--force` | off | Re-embed entities that already have vectors |
+| `--force` | off | Re-embed entities that already have vectors, without the embedding cache |
 | `--daemon` | off | Fork a background embedding process and return immediately. Progress is tracked in the `embedding_jobs` table |
 | `--status` | off | Print the latest background embedding job's progress and exit |
 | `-d, --database` | `devscriptor.db` | Database to embed |
@@ -467,8 +468,9 @@ Checks:
 
 ### `cache-stats`
 
-Show parser cache statistics (cache hit/miss counts and effectiveness of the
-content-hash parse cache). Takes no arguments.
+Describe the caches: what each holds and how long it lasts. The embedding cache is in the
+database; the others, the grammars and the embedding model, live as long as the command that
+loads them. Takes no arguments.
 
 ```bash
 devscriptor cache-stats
@@ -478,7 +480,8 @@ devscriptor cache-stats
 
 ### `perf-stats`
 
-Show performance metrics collected during the session. Takes no arguments.
+Show the number of CPU cores, the memory this process uses, and how long a short CPU self-check
+takes. Takes no arguments.
 
 ```bash
 devscriptor perf-stats
@@ -510,7 +513,7 @@ devscriptor call-graph --entity <NAME> [--format text|json|dot|mermaid] [--max-d
 ```
 
 It follows every relationship of the entity (calls, uses, members, imports), up to
-`--max-depth` steps away. Every format names the entity at each end of a relationship;
+`--max-depth` steps away (20 at most). Every format names the entity at each end of a relationship;
 the JSON gives their ids too (`source`, `target`) with `source_name`, `source_type`,
 `target_name` and `target_type`.
 
@@ -832,7 +835,7 @@ devscriptor find-similar "error handling pattern"
 
 ```bash
 devscriptor scan . --incremental   # only re-parses changed files
-devscriptor embed                   # only embeds newly added entities
+devscriptor embed                   # only embeds new and changed entities
 ```
 
 ### CI pipeline (fast, no model)

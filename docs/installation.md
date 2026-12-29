@@ -41,8 +41,9 @@ when less than 4 GB is free; `devscriptor embed` runs anyway, more slowly.
 Each release has an archive per platform, on its
 [GitHub release page](https://github.com/vladimirpesic/devscriptor/releases/latest):
 `devscriptor-<version>-<target>.tar.gz` (`.zip` on Windows), holding a directory
-`devscriptor-<version>-<target>/` with the one executable, and a `.sha256` beside
-it.
+`devscriptor-<version>-<target>/` with the one executable, its `LICENSE` and the
+licenses of what it contains (`THIRD-PARTY-LICENSES.txt`), and a `.sha256` beside the
+archive.
 
 | Platform | Target |
 | --- | --- |
@@ -247,6 +248,7 @@ rm -rf ~/.cache/devscriptor                 # macOS: also ~/Library/Caches/devsc
 # Optionally remove the MCP server's shared database (your indexes and Context Graph
 # notes) and your templates; per-project devscriptor.db files stay where they are
 rm -rf ~/.local/share/devscriptor ~/.config/devscriptor
+# macOS: rm -rf ~/Library/Application\ Support/devscriptor
 ```
 
 [Privacy](privacy.md#where-data-is-stored) lists every location on each platform.

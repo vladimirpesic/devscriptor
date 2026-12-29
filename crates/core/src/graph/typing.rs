@@ -1,4 +1,4 @@
-//! What a call's receiver is: the steps its file recorded ([`Chain`]) followed
+//! What a call's receiver is: the steps its file recorded (`Chain`) followed
 //! through what every file says its names give ([`TypeFact`]).
 //!
 //! `cart.lines()[0].total()`, with `cart: &Cart`, starts at `Cart`; `Cart`'s
@@ -50,11 +50,11 @@ const ROOT: &str = "\\";
 /// The name of what a JavaScript module gives without one: `export default`.
 const DEFAULT: &str = "default";
 
-/// How [`Types::holds`] ranks a file that a module neither is nor passes on,
+/// How `Types::holds` ranks a file that a module neither is nor passes on,
 /// as far as its name and path tell.
 pub(crate) const ELSEWHERE: u8 = 7;
 
-/// How [`Types::holds`] ranks a file whose definitions a module may pass on.
+/// How `Types::holds` ranks a file whose definitions a module may pass on.
 pub(super) const PASSED_ON: u8 = 5;
 
 /// How many supertypes of a type are looked through for a member.

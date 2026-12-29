@@ -693,7 +693,7 @@ impl LspClient {
     }
 
     /// Wait until the server has finished its background work, checks aside
-    /// ([`ProgressState`]).
+    /// (`ProgressState`).
     ///
     /// Returns as soon as no `$/progress` token is active and the server has been
     /// quiet for `READY_SETTLE`. A server that never reports progress is treated
@@ -749,7 +749,7 @@ impl LspClient {
 
     /// Wait for the check a save started, the one after `checks_before` (from
     /// [`Self::saving`]), to end, at most `cap`. Returns whether it ended, or
-    /// none began within [`CHECK_START_GRACE`] of the save; a check of a later
+    /// none began within `CHECK_START_GRACE` of the save; a check of a later
     /// save counts as the save's.
     pub async fn await_check(&self, checks_before: u64, cap: StdDuration) -> bool {
         let _in_use = self.in_use();

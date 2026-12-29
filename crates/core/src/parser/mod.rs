@@ -1084,7 +1084,7 @@ fn compute_checksum(content: &str) -> String {
 const ENTITY_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0xe2d7_b3a4_c1f0_4e6a_9b8c_7d5e_3f1a_2b4c);
 
-/// Derive a deterministic [`EntityId`] from a canonical identity key (UUIDv5).
+/// Derive a deterministic `EntityId` from a canonical identity key (UUIDv5).
 fn stable_entity_id(canonical_key: &str) -> crate::entities::EntityId {
     uuid::Uuid::new_v5(&ENTITY_ID_NAMESPACE, canonical_key.as_bytes())
 }

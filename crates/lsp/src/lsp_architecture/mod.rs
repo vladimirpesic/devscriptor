@@ -2,9 +2,10 @@
 //!
 //! Provides an optimal 4-tier resolution strategy for discovering LSP servers:
 //!
-//! 1. **User Configuration** (lsp.toml overrides)
+//! 1. **User Configuration** ([`UserLspConfig`], which a program that uses this
+//!    crate fills; the shipped commands leave it empty)
 //! 2. **Devscriptor-managed installs** — on-demand installs in
-//!    `~/.cache/devscriptor/lsp-servers/` (via `lsp install`), then servers
+//!    `~/.cache/devscriptor/lsp-servers/` (via `lsp setup`), then servers
 //!    bundled alongside the executable (`bundle/lsp-servers/`)
 //! 3. **System-Wide Detection** (PATH, SDK paths)
 //! 4. **VS Code Extensions** (~/.vscode/extensions/)
