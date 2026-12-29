@@ -60,11 +60,11 @@ Users configure servers through a different mechanism: the file `DEVSCRIPTOR_LSP
 
 ### 2. VS Code Extension Mapper (`vscode.rs`)
 
-Maps server ids to VS Code extension directories and the server binary inside them, for 18 of the 21 servers. pyright, sql-language-server and sourcekit-lsp have no mapping.
+Maps server ids to VS Code extension directories and the server binary inside them. pyright, sql-language-server, sourcekit-lsp and volar have no mapping.
 
 ### 3. System Detector (`system.rs`)
 
-Detects system-wide installations with `which` on the server's binary name, then known SDK paths (rustup, the Dart SDK, …).
+Detects system-wide installations of every server but volar with `which` on the server's command, then known SDK paths (rustup, the Dart SDK, …).
 
 ### 4. Architecture Manager (`manager.rs`)
 
