@@ -646,18 +646,21 @@ async fn ending_it_leaves_every_note() {
 async fn a_database_written_before_notes_were_shared_gets_the_columns() {
     let place = TempDir::new().unwrap();
     let ann = Machine::new(&place, "ann");
-    ann.sql(
+    // The whole disk was scanned, and the project with it.
+    let disk = ann.project.ancestors().last().unwrap();
+    ann.sql(&format!(
         "INSERT INTO context_notes (note_type, title, content) VALUES ('adr', 'Old', 'x');
          INSERT INTO context_entity_links (context_note_id, entity_type, entity_name)
              VALUES (1, 'function', 'total');
-         INSERT INTO metadata (key, value, updated_at) VALUES ('indexed_roots', '[\"/\"]', '');
+         INSERT INTO metadata (key, value, updated_at) VALUES ('indexed_roots', '[{:?}]', '');
          DROP TABLE context_shares;
          ALTER TABLE context_notes DROP COLUMN project;
          ALTER TABLE context_notes DROP COLUMN uid;
          ALTER TABLE context_entity_links DROP COLUMN uid;
          ALTER TABLE context_concept_links DROP COLUMN uid;
          PRAGMA wal_checkpoint(TRUNCATE);",
-    );
+        disk.to_string_lossy()
+    ));
     let database = place.path().join("ann/old.db");
     std::fs::copy(&ann.database, &database).unwrap();
     let ann = Machine::new(&place, "another");
