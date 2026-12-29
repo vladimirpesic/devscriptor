@@ -397,7 +397,12 @@ pub(super) fn objc_enum_macro_arguments<'a>(
     if node.kind() != "macro_type_specifier" {
         return None;
     }
-    let text = node_text(node, content);
+    enum_macro_arguments(node_text(node, content))
+}
+
+/// The backing type and the name that `text` declares an enum with, when it is
+/// one of Apple's macros for that.
+fn enum_macro_arguments(text: &str) -> Option<(&str, &str)> {
     let (name, arguments) = text.split_once('(')?;
     if !matches!(
         name.trim(),
@@ -411,7 +416,7 @@ pub(super) fn objc_enum_macro_arguments<'a>(
     ) {
         return None;
     }
-    let (backing, name) = arguments.trim_end_matches(')').split_once(',')?;
+    let (backing, name) = arguments.trim_end().trim_end_matches(')').split_once(',')?;
     Some((backing.trim(), name.trim()))
 }
 
@@ -639,7 +644,11 @@ pub(super) fn extract_enum(
         language: language.to_string(),
         variants: Some(serde_json::json!(variants)),
         parent_class: None,
-        backed_type: None,
+        // `NS_ENUM(NSInteger, Status)`, which the parser is given as an enum.
+        backed_type: node_text(node, content)
+            .split_once('{')
+            .and_then(|(declared, _)| enum_macro_arguments(declared))
+            .map(|(backing, _)| backing.to_string()),
         implements: {
             let (_, implemented) = declared_supertypes(node, content);
             (!implemented.is_empty()).then(|| implemented.join(", "))

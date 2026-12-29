@@ -488,7 +488,10 @@ mod tests {
         let up = shop.join("..").join("till");
         assert_eq!(validate_file_path(&up, None, &options).unwrap(), till);
         let err = validate_file_path(&up, Some(&shop), &options).unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("traversal"), "{err}");
+        assert!(
+            err.to_string().to_lowercase().contains("traversal"),
+            "{err}"
+        );
         // Out of a folder that is not there it leads nowhere.
         let nowhere = shop.join("gone").join("..").join("..").join("till");
         for base in [None, Some(shop.as_path())] {

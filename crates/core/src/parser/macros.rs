@@ -5,7 +5,8 @@
 //! of the language's grammar, so a parser that does not expand it reads the
 //! declaration around it wrong: its class's end is lost, and with it which
 //! class each method is a member of. [`blanked`] puts spaces in their place,
-//! which leaves every other byte where it was.
+//! which leaves every other byte where it was, and `enum` in the place of the
+//! macros Apple's frameworks declare theirs with (`NS_ENUM(NSInteger, Status)`).
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -41,17 +42,23 @@ pub(super) struct Blanked<'a> {
 enum Block {
     /// A file, a namespace or a type, which hold declarations.
     Declarations,
-    /// A function's body, an initializer, an enum's names.
+    /// An enum's names.
+    Names,
+    /// A function's body, an initializer.
     Code,
 }
 
 /// `content` with the macros in its declarations replaced with as many spaces;
 /// `None` when it has none.
 pub(super) fn blanked(content: &str) -> Option<Blanked<'_>> {
-    let tokens = tokens(content);
+    let (tokens, conditionals) = tokens(content);
+    let mut conditionals = conditionals.into_iter().peekable();
+    // The blocks that each conditional the token is in starts in.
+    let mut started: Vec<Vec<Block>> = Vec::new();
     let types = declared_types(&tokens);
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut called = Vec::new();
+    let mut enums: Vec<usize> = Vec::new();
     let mut previous: Option<usize> = None;
     let mut blocks: Vec<Block> = Vec::new();
     // The tokens of the statement read, without its macros.
@@ -59,13 +66,80 @@ pub(super) fn blanked(content: &str) -> Option<Blanked<'_>> {
     let mut at = 0;
     while at < tokens.len() {
         let token = &tokens[at];
+        // One branch of a conditional is read, so each starts in the same.
+        while let Some((_, part)) = conditionals.next_if(|(before, _)| *before <= at) {
+            match part {
+                Part::If => started.push(blocks.clone()),
+                Part::Else => {
+                    if let Some(started) = started.last() {
+                        blocks.clone_from(started);
+                    }
+                }
+                Part::End => {
+                    started.pop();
+                }
+            }
+        }
         let block = blocks.last().copied().unwrap_or(Block::Declarations);
         let end = if is_macro(token.text) {
             macro_end(&tokens, at)
         } else {
             at + 1
         };
+        if text(&tokens, end) == "{"
+            && let Some(name) = declares_enum(&tokens, at, end)
+        {
+            if let Some(typedef) = previous
+                && tokens[typedef].text == "typedef"
+            {
+                out.push(tokens[typedef].start..token.start);
+            }
+            enums.push(token.start);
+            let close = tokens[end - 1].start;
+            match name {
+                Some(name) => {
+                    out.push(token.start..name.start);
+                    out.push(close..close + 1);
+                }
+                None => out.push(token.start..close + 1),
+            }
+            header.push("enum");
+            previous = Some(end - 1);
+            at = end;
+            continue;
+        }
+        if block == Block::Names
+            && end > at + 1
+            && matches!(
+                previous.map_or("", |previous| tokens[previous].text),
+                "{" | ","
+            )
+            && matches!(text(&tokens, end), "," | "}")
+        {
+            // `OPTION(OPTION_URL, STRING, 1),` in an enum is one of its names,
+            // and `STATUS(open),` more than can be told.
+            let name = &tokens[at + 2];
+            let is_named = is_macro(name.text) && matches!(text(&tokens, at + 3), "," | ")");
+            let close = &tokens[end - 1];
+            if is_named {
+                out.push(token.start..name.start);
+                out.push(name.start + name.text.len()..close.start + 1);
+                previous = Some(at + 2);
+                at = end;
+            } else {
+                let comma = usize::from(text(&tokens, end) == ",");
+                let last = &tokens[end - 1 + comma];
+                out.push(token.start..last.start + 1);
+                at = end + comma;
+            }
+            continue;
+        }
+        // Objective-C's methods and directives end no statement above them.
+        if token.starts_line && matches!(token.text, "-" | "+" | "@") {
+            header.clear();
+        }
         if stands_apart(&tokens, previous, at, end, &types, block)
+            || (is_macro(token.text) && is_remark(&tokens, previous, end, block, &header))
             || (block == Block::Declarations && is_statement(&tokens, previous, at, end))
         {
             let last = &tokens[end - 1];
@@ -102,6 +176,9 @@ pub(super) fn blanked(content: &str) -> Option<Blanked<'_>> {
             }
         }
     }
+    for at in enums {
+        bytes[at..at + 4].copy_from_slice(b"enum");
+    }
     // Tokens are cut at character boundaries, so whole characters went.
     Some(Blanked {
         content: String::from_utf8(bytes).ok()?,
@@ -115,17 +192,38 @@ fn block_of(header: &[&str]) -> Block {
     let declares = header
         .iter()
         .any(|token| matches!(*token, "class" | "struct" | "union" | "namespace" | "\"C\""));
-    // `struct Cart open(int id) {` is a function, and an `enum class` holds
-    // names.
-    if declares
-        && !header
-            .iter()
-            .any(|token| matches!(*token, "(" | "=" | "enum"))
-    {
+    // `struct Cart open(int id) {` is a function.
+    let is_code = header.iter().any(|token| matches!(*token, "(" | "="));
+    if header.contains(&"enum") && !is_code {
+        Block::Names
+    } else if declares && !is_code {
         Block::Declarations
     } else {
         Block::Code
     }
+}
+
+/// Whether the macro at `at..end` declares an enum, as Apple's do, and its name
+/// if it has one: `Status` of `NS_ENUM(NSInteger, Status)`.
+fn declares_enum<'t, 'a>(
+    tokens: &'t [Token<'a>],
+    at: usize,
+    end: usize,
+) -> Option<Option<&'t Token<'a>>> {
+    let is_one = matches!(
+        tokens[at].text,
+        "NS_ENUM"
+            | "NS_OPTIONS"
+            | "NS_CLOSED_ENUM"
+            | "NS_ERROR_ENUM"
+            | "CF_ENUM"
+            | "CF_OPTIONS"
+            | "CF_CLOSED_ENUM"
+    );
+    if !is_one || end < at + 4 {
+        return None;
+    }
+    Some((text(tokens, end - 3) == ",").then(|| &tokens[end - 2]))
 }
 
 /// Whether the macro at `at..end` is all of a statement: `DISALLOW_COPY(Cart);`
@@ -229,6 +327,13 @@ fn stands_apart(
             && (before == "class"
                 || matches!(text(tokens, end + 1), "{" | ":" | "final" | "<" | "::"));
     }
+    if is_convention(tokens, previous, at, end, block) {
+        return true;
+    }
+    // `BOOL CALLBACK Proc(int id);`
+    if !has_arguments && is_convention(tokens, Some(at), end, macro_end(tokens, end), block) {
+        return false;
+    }
     // `void close() FMT_NOEXCEPT;`
     if let Some(previous) = previous
         && (before == ")" || matches!(before, "const" | "noexcept" | "override"))
@@ -265,6 +370,78 @@ fn stands_apart(
     }
     !matches!(before, "." | "->" | "::") && declares(tokens, end, types)
 }
+
+/// Whether the macro that ends before `end` says more of the name before it:
+/// of one of an enum's (`RED DEPRECATED("a") = 1`), or of an Objective-C method
+/// or property, whose `header` is read (`- (void)run DEPRECATED("a");`).
+fn is_remark(
+    tokens: &[Token],
+    previous: Option<usize>,
+    end: usize,
+    block: Block,
+    header: &[&str],
+) -> bool {
+    let Some(previous) = previous.map(|previous| &tokens[previous]) else {
+        return false;
+    };
+    let after = text(tokens, end);
+    if block == Block::Names {
+        return previous.is_word()
+            && !matches!(previous.text, "enum")
+            && matches!(after, "=" | "," | "}");
+    }
+    let is_objective_c =
+        matches!(header, ["-" | "+", "(", ..] | ["@", "property", ..]) && !header.contains(&"=");
+    is_objective_c && (previous.is_word() || previous.text == ")") && after == ";"
+}
+
+/// Whether the macro at `at..end` says how a function is called, or more of it:
+/// between the type it returns and its name (`void APIENTRY draw(int id);`,
+/// `int DEPRECATED("a") draw(int id);`), or before the name of a pointer to one
+/// (`void (APIENTRY *draw)(int id);`).
+fn is_convention(
+    tokens: &[Token],
+    previous: Option<usize>,
+    at: usize,
+    end: usize,
+    block: Block,
+) -> bool {
+    let Some(previous) = previous.map(|previous| &tokens[previous]) else {
+        return false;
+    };
+    let name = text(tokens, at);
+    if !is_macro(name) || (end == at + 1 && !CONVENTIONS.iter().any(|end| name.ends_with(end))) {
+        return false;
+    }
+    if previous.text == "(" {
+        let name = end + usize::from(text(tokens, end) == "*");
+        return tokens.get(name).is_some_and(Token::is_word)
+            && text(tokens, name + 1) == ")"
+            && text(tokens, name + 2) == "(";
+    }
+    block == Block::Declarations
+        && (previous.is_word() || matches!(previous.text, "*" | "&"))
+        && !matches!(
+            previous.text,
+            "static" | "inline" | "extern" | "virtual" | "friend" | "const" | "typedef" | "else"
+        )
+        && tokens.get(end).is_some_and(Token::is_word)
+        && matches!(text(tokens, end + 1), "(" | "::")
+}
+
+/// How the names of the macros that say how a function is called end.
+const CONVENTIONS: [&str; 10] = [
+    "APIENTRY",
+    "APIENTRYP",
+    "CALLBACK",
+    "WINAPI",
+    "STDCALL",
+    "CDECL",
+    "FASTCALL",
+    "VECTORCALL",
+    "JNICALL",
+    "STDMETHODCALLTYPE",
+];
 
 /// Whether what starts at `at` is a whole declaration: a specifier, a
 /// destructor, a type and the name it is of (`std::string name`), or the
@@ -333,7 +510,8 @@ fn declares(tokens: &[Token], at: usize, types: &HashSet<&str>) -> bool {
 }
 
 /// Whether the parenthesis closed at `close`, or before the specifier there,
-/// is of a function's parameters, not of an `if`'s condition.
+/// is of a function's parameters, or of a pointer to one's (`void (^done)(int)`),
+/// not of an `if`'s condition.
 fn closes_parameters(tokens: &[Token], close: usize) -> bool {
     let Some(close) = (0..=close).rev().find(|&at| tokens[at].text == ")") else {
         return false;
@@ -345,10 +523,15 @@ fn closes_parameters(tokens: &[Token], close: usize) -> bool {
             "(" => {
                 depth -= 1;
                 if depth == 0 {
-                    return at.checked_sub(1).is_some_and(|name| {
-                        tokens[name].is_word()
-                            && !matches!(tokens[name].text, "if" | "while" | "for" | "switch")
-                    });
+                    let is_pointer = at >= 4
+                        && text(tokens, at - 1) == ")"
+                        && tokens[at - 2].is_word()
+                        && matches!(text(tokens, at - 3), "*" | "^");
+                    return is_pointer
+                        || at.checked_sub(1).is_some_and(|name| {
+                            tokens[name].is_word()
+                                && !matches!(tokens[name].text, "if" | "while" | "for" | "switch")
+                        });
                 }
             }
             "{" | "}" => return false,
@@ -395,11 +578,24 @@ fn is_annotation(name: &str) -> bool {
     })
 }
 
+/// A directive of a conditional.
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    /// `#if`, `#ifdef`, `#ifndef`.
+    If,
+    /// `#else`, `#elif`.
+    Else,
+    /// `#endif`.
+    End,
+}
+
 /// The tokens of `content`: words, numbers, literals and single punctuation
-/// marks but `::` and `->`. Comments and preprocessor lines have none.
-fn tokens(content: &str) -> Vec<Token<'_>> {
+/// marks but `::` and `->`. Comments and preprocessor lines have none; those of
+/// conditionals are told apart, each with the place of the token after it.
+fn tokens(content: &str) -> (Vec<Token<'_>>, Vec<(usize, Part)>) {
     let bytes = content.as_bytes();
     let mut found = Vec::new();
+    let mut conditionals = Vec::new();
     let mut at = 0;
     let mut starts_line = true;
     let (mut line, mut counted) = (1, 0);
@@ -416,6 +612,14 @@ fn tokens(content: &str) -> Vec<Token<'_>> {
                 continue;
             }
             b'#' if starts_line => {
+                let directive = rest[1..].trim_start_matches([' ', '\t']);
+                let part = match directive {
+                    _ if directive.starts_with("if") => Some(Part::If),
+                    _ if directive.starts_with("el") => Some(Part::Else),
+                    _ if directive.starts_with("endif") => Some(Part::End),
+                    _ => None,
+                };
+                conditionals.extend(part.map(|part| (found.len(), part)));
                 at += directive_len(rest);
                 continue;
             }
@@ -446,7 +650,7 @@ fn tokens(content: &str) -> Vec<Token<'_>> {
         starts_line = false;
         at += len;
     }
-    found
+    (found, conditionals)
 }
 
 /// How long the preprocessor line `text` starts with is, with the lines it
@@ -514,7 +718,43 @@ mod tests {
                 "static int start(void) {}",
             ),
             ("int read(char __user *buf);", "int read(char *buf);"),
-            ("BOOL CALLBACK Proc(int a) {}", "CALLBACK Proc(int a) {}"),
+            ("BOOL CALLBACK Proc(int a) {}", "BOOL Proc(int a) {}"),
+            (
+                "extern void GLAPIENTRY glEnd(GLenum);\nWINGDIAPI const char *APIENTRY name(void);",
+                "extern void glEnd(GLenum); const char * name(void);",
+            ),
+            (
+                "API code OLD(7.5, \"b\") add(int a);\nstatic LIST(int) all(void);",
+                "code add(int a); static LIST(int) all(void);",
+            ),
+            (
+                "typedef void (APIENTRYP DRAW)(int);\ntypedef BOOL (WINAPI *OPEN)(int);",
+                "typedef void ( DRAW)(int); typedef BOOL ( *OPEN)(int);",
+            ),
+            (
+                "enum Color {\n  RED OLD(8.0, \"b\") = 1,\n  GREEN HIDDEN,\n  BLUE OLD(1, \"\")\n};",
+                "enum Color { RED = 1, GREEN , BLUE };",
+            ),
+            (
+                "enum Option {\n  OPTION(OPTION_URL, STRING, 1),\n  STATUS(open),\n  OPTION(OPTION_LAST)\n};",
+                "enum Option { OPTION_URL , OPTION_LAST };",
+            ),
+            (
+                "int f() {\n#ifdef A\n  if (a) {\n#else\n  if (b) {\n#endif\n  }\n}\nAPI int b;",
+                "int f() { #ifdef A if (a) { #else if (b) { #endif } } int b;",
+            ),
+            (
+                "@optional\n- (void)run:(int)a OLD(\"b\", ios(8.0));\n@property (copy) id b OLD(\"c\");\n",
+                "@optional - (void)run:(int)a ; @property (copy) id b ;",
+            ),
+            (
+                "typedef void (^Done)(int id) API_AVAILABLE(ios(10), macosx(10.12));",
+                "typedef void (^Done)(int id) ;",
+            ),
+            (
+                "typedef NS_ENUM(NSInteger, Status) {\n  Open = -1,\n};\nNS_OPTIONS(NSUInteger) { A };",
+                "enum Status { Open = -1, }; enum { A };",
+            ),
             (
                 "struct req {\n  REQ_FIELDS\n  int a;\n  PRIVATE_FIELDS\n};\nstruct b {\n  REQ_FIELDS\n};",
                 "struct req { int a; }; struct b { };",
@@ -535,6 +775,7 @@ mod tests {
     fn a_macro_that_is_a_type_a_value_or_a_call_stays() {
         for source in [
             "DWORD count = 0;",
+            "typedef NS_ENUM(NSInteger, Status);",
             "enum class Color {\n  RED\n};",
             "HANDLE open(DWORD mode);",
             "HANDLE Store::open(int mode) { return 0; }",
@@ -542,6 +783,8 @@ mod tests {
             "struct POINT origin;",
             "enum { FIRST\n};",
             "enum E { FIRST,\n SECOND\n};",
+            "enum E { FIRST = SIZE(1), SECOND = FIRST | THIRD };",
+            "- (int)run { return SIZE(1); }",
             "int size = MAX_SIZE;",
             "if (done) RETURN_OK;",
             "TEST(Cart, Total)\n{ run(); }",

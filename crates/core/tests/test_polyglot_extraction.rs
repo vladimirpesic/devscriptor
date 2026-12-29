@@ -3223,3 +3223,85 @@ fn every_way_to_make_a_value_calls_its_type() {
         assert_eq!(made, 1, "{language}: {:?}", parsed.refs);
     }
 }
+
+/// What a grammar does not take is read all the same: conditionals around a
+/// part of a statement and macros in declarations in C and Objective-C, and a
+/// Kotlin constructor with two modifiers on the line below its class. Every
+/// definition is found, on its line.
+#[test]
+fn definitions_around_what_a_grammar_does_not_take() {
+    let named = |source: &str, language: &str, file: &str| -> Vec<(String, String, u32)> {
+        let parsed = parse_content_sync(source, language, Path::new(file)).expect("parse");
+        let mut found: Vec<(String, String, u32)> = parsed
+            .entities
+            .iter()
+            .filter(|entity| matches!(entity.entity_type(), "class" | "function" | "enum"))
+            .map(|entity| {
+                (
+                    entity.entity_type().to_string(),
+                    entity.name().to_string(),
+                    entity.location().start_line,
+                )
+            })
+            .collect();
+        found.sort_by_key(|(_, _, line)| *line);
+        found
+    };
+    let entity = |kind: &str, name: &str, line: u32| (kind.to_string(), name.to_string(), line);
+
+    let c = "\
+extern void APIENTRY draw(int);
+enum option { OPTION(OPTION_URL, STRING, 1), OPTION_LAST OLD(8.0, \"\") = 2 };
+int run(int a) {
+#ifdef FAST
+  if (a > 1) {
+#else
+  if (a > 2) {
+#endif
+    draw(a);
+  }
+  return a;
+}
+int OLD(7.5, \"use run\") stop(void) { return 0; }
+int last(void) { return 1; }
+";
+    assert_eq!(
+        named(c, "c", "run.c"),
+        [
+            entity("enum", "option", 2),
+            entity("function", "run", 3),
+            entity("function", "stop", 13),
+            entity("function", "last", 14),
+        ]
+    );
+
+    let objc = "\
+typedef NS_ENUM(NSInteger, Status) { StatusOpen = -1 };
+@implementation Cart
+- (void)start { [self stop]; }
+- (void)stop {}
+@end
+";
+    assert_eq!(
+        named(objc, "objc", "Cart.m"),
+        [
+            entity("enum", "Status", 1),
+            entity("class", "Cart", 2),
+            entity("function", "start", 3),
+            entity("function", "stop", 4),
+        ]
+    );
+
+    let kotlin = "\
+internal open class Bytes
+internal actual constructor(
+  internal val data: ByteArray,
+) : Base() {
+  fun size() = data.size
+}
+";
+    assert_eq!(
+        named(kotlin, "kotlin", "Bytes.kt"),
+        [entity("class", "Bytes", 1), entity("function", "size", 5),]
+    );
+}

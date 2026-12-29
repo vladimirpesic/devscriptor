@@ -32,11 +32,13 @@
 pub mod arity;
 pub mod cache;
 pub mod cleaning;
+mod conditionals;
 pub mod cross_file;
 pub mod entity_extraction;
 mod fsharp_comments;
 /// Cross-language import and dependency extraction.
 pub mod import_extraction;
+mod kotlin_constructors;
 pub mod language_config;
 pub mod language_loader;
 mod macros;
@@ -74,6 +76,7 @@ pub use constants::{
 
 use crate::entities::{Entity, FileInfo, Relationship, SymbolRef};
 use crate::error::{Error, Result};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -509,9 +512,8 @@ impl TreeSitterParser {
 
         // C's macros are no part of its grammar: the source is read without
         // them, unless that leaves more of it unread (`macros`).
-        let without_macros = matches!(language, "c" | "cpp" | "cuda" | "objc" | "objective_c")
-            .then(|| macros::blanked(content))
-            .flatten();
+        let is_c = matches!(language, "c" | "cpp" | "cuda" | "objc" | "objective_c");
+        let without_macros = is_c.then(|| macros::blanked(content)).flatten();
         let mut parse = |content: &str| {
             parser
                 .parse(content, None)
@@ -520,7 +522,9 @@ impl TreeSitterParser {
         let rust_macros = (language == "rust")
             .then(|| rust_macros::Blanked::of(content))
             .flatten();
-        let (tree, macros_called) = match without_macros {
+        // The source as the parser read it.
+        let mut read = Cow::Borrowed(content);
+        let (mut tree, macros_called) = match without_macros {
             None if rust_macros.is_some() => {
                 let mut blanked = rust_macros;
                 let mut read = None;
@@ -560,16 +564,7 @@ impl TreeSitterParser {
                     "vb_net" => vb_source::blanked(content),
                     _ => None,
                 };
-                let mut tree = parse(without.as_deref().unwrap_or(content))?;
-                if matches!(language, "typescript" | "tsx")
-                    && tree.root_node().has_error()
-                    && let Some(ended) = typescript_members::ended(content)
-                {
-                    let read = parse(&ended)?;
-                    if unread_bytes(read.root_node()) < unread_bytes(tree.root_node()) {
-                        tree = read;
-                    }
-                }
+                let tree = parse(without.as_deref().unwrap_or(content))?;
                 (tree, Vec::new())
             }
             Some(without) => {
@@ -578,10 +573,45 @@ impl TreeSitterParser {
                 let whole = (unread > 0).then(|| parse(content)).transpose()?;
                 match whole.filter(|whole| unread_bytes(whole.root_node()) < unread) {
                     Some(whole) => (whole, Vec::new()),
-                    None => (tree, without.called),
+                    None => {
+                        read = Cow::Owned(without.content);
+                        (tree, without.called)
+                    }
                 }
             }
         };
+        // What a language's grammar does not take is left out, or written as it
+        // does, where that leaves less of the source unread.
+        if tree.root_node().has_error() {
+            let repaired = match language {
+                "typescript" | "tsx" => typescript_members::ended(content),
+                "kotlin" => kotlin_constructors::without_modifiers(content),
+                _ => None,
+            };
+            if let Some(repaired) = repaired {
+                let again = parse(&repaired)?;
+                if unread_bytes(again.root_node()) < unread_bytes(tree.root_node()) {
+                    tree = again;
+                }
+            }
+        }
+        // One conditional in another goes first.
+        const MAX_DEPTH: usize = 4;
+        for _ in 0..MAX_DEPTH {
+            if !is_c || !tree.root_node().has_error() {
+                break;
+            }
+            let unread = unread_ranges(tree.root_node());
+            let Some((without, lost)) = conditionals::without(&read, language, &unread) else {
+                break;
+            };
+            let met = parse(&without)?;
+            if unread_bytes(met.root_node()) + lost >= unread_bytes(tree.root_node()) {
+                break;
+            }
+            tree = met;
+            read = Cow::Owned(without);
+        }
 
         if tree.root_node().has_error() {
             debug!(
@@ -1007,6 +1037,28 @@ fn unread_bytes(root: tree_sitter::Node) -> usize {
         for child in node.children(&mut cursor) {
             if is_error && child.child_count() == 0 {
                 unread += child.byte_range().len();
+            }
+            nodes.push(child);
+        }
+    }
+    unread
+}
+
+/// Where the bytes that [`unread_bytes`] counts are.
+fn unread_ranges(root: tree_sitter::Node) -> Vec<std::ops::Range<usize>> {
+    let mut unread = Vec::new();
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if node.is_missing() || (node.is_error() && node.child_count() == 0) {
+            unread.push(node.byte_range());
+        }
+        if !node.has_error() {
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if node.is_error() && child.child_count() == 0 {
+                unread.push(child.byte_range());
             }
             nodes.push(child);
         }

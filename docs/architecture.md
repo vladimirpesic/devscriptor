@@ -145,9 +145,11 @@ crates/core/src/
 │   ├── standard_methods.rs     # Standard types' methods, for calls through values
 │   ├── prose.rs                # Markdown → documentation sections
 │   ├── python_comments.rs      # Long Python comment runs, left out of the parse
-│   ├── macros.rs               # C and C++ macros a declaration cannot be read through, left out of the parse
+│   ├── macros.rs               # C's, C++'s and Objective-C's macros a declaration cannot be read through, left out of the parse
+│   ├── conditionals.rs         # C's `#if` around parts of a statement, read as met where that leaves less unread
 │   ├── rust_macros.rs          # Rust macros that take expressions, read as calls
 │   ├── csharp_directives.rs    # C# `#if` around parts of a declaration, left out of the parse
+│   ├── kotlin_constructors.rs  # Kotlin constructors with several modifiers below their class's name
 │   ├── typescript_members.rs   # TypeScript members no `;` ends before a generic call signature, ended for the parse
 │   ├── cleaning.rs             # Entity normalisation
 │   └── validation.rs           # Entity quality checks
@@ -429,9 +431,9 @@ near.
   from, under the name it has there (`import { Slip as Paper }`), else what the
   language lets a file see without an import: Go's package, Java's, Scala's with those
   around it, every file in C#. The path of a name in Java, Kotlin and Scala
-  (`parsing.Tests`) may be a package as well as a type. A name in another type is seen from that type, from one that extends it, or through its
-  path. A type that the import or the path says is a library's is none of the
-  project's, whatever is called the same.
+  (`parsing.Tests`) may be a package as well as a type. A name in another type is seen
+  from that type, from one that extends it, or through its path. A type that the import
+  or the path says is a library's is none of the project's, whatever is called the same.
 - **An import** itself uses what its module defines under the name, or passes on from
   another module (`export { Cart } from "./cart"`, `__init__.py`), or the module it names.
 - **PHP** says all of it in the file (`relationship_extraction::namespaces`): every name
