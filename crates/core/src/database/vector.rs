@@ -1,7 +1,7 @@
 //! sqlite-vec integration for vector similarity search
 
 use crate::database::connection::ConnectionPool;
-use crate::embeddings::EMBEDDING_DIMENSION;
+use crate::embeddings::{EMBEDDING_DIMENSION, EmbeddingService};
 use crate::entities::{Entity, EntityId};
 use crate::error::{Error, Result};
 use rusqlite::Connection;
@@ -10,8 +10,8 @@ use rusqlite::types::ToSql;
 /// Look up pre-computed vectors from the embedding cache for a batch of
 /// text hashes.  Returns a map `text_hash → f32 vector` for every cache hit.
 ///
-/// Callers should compute `text_hash = format!("{:016x}", xxh3_64(text.as_bytes()))`
-/// and use this to skip ONNX inference for unchanged entity text.
+/// Callers hash with [`embedding_text_hash`], and use this to skip ONNX
+/// inference for unchanged entity text.
 pub async fn lookup_embedding_cache(
     pool: &ConnectionPool,
     text_hashes: &[String],
@@ -280,6 +280,82 @@ pub async fn upsert_embeddings_batch(
     })
     .await
     .map_err(|e| Error::task_join("upsert embeddings batch", e))?
+}
+
+/// The key the embedding cache keeps the vector of `text` under.
+#[must_use]
+pub fn embedding_text_hash(text: &str) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()))
+}
+
+/// How many vectors a call of [`embed_texts`] stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoredVectors {
+    /// Entities that have their vector now.
+    pub stored: usize,
+    /// Those of them whose vector came from the embedding cache.
+    pub from_cache: usize,
+}
+
+/// Store a vector for each entity of `texts`, which pairs it with the text to
+/// embed.
+///
+/// A text embedded before, by any path (a scan, the watcher, the MCP server or
+/// `devscriptor embed`), has its vector in the embedding cache, and the model
+/// runs only for the others, unless `force` has it embed every text again. What
+/// the model makes is added to the cache.
+///
+/// # Errors
+/// Returns an error if the cache cannot be read, the model fails or the vectors
+/// cannot be stored. A cache that cannot be written is only logged: the
+/// vectors are stored by then.
+pub async fn embed_texts(
+    pool: &ConnectionPool,
+    service: &EmbeddingService,
+    texts: Vec<(EntityId, String)>,
+    force: bool,
+) -> Result<StoredVectors> {
+    let hashes: Vec<String> = texts
+        .iter()
+        .map(|(_, text)| embedding_text_hash(text))
+        .collect();
+    let cached = if force {
+        std::collections::HashMap::new()
+    } else {
+        lookup_embedding_cache(pool, &hashes).await?
+    };
+
+    let mut vectors: Vec<(EntityId, Vec<f32>)> = Vec::with_capacity(texts.len());
+    let mut missing: Vec<(EntityId, String)> = Vec::new();
+    let mut missing_texts: Vec<String> = Vec::new();
+    for ((id, text), hash) in texts.into_iter().zip(hashes) {
+        if let Some(vector) = cached.get(&hash) {
+            vectors.push((id, vector.clone()));
+        } else {
+            missing.push((id, hash));
+            missing_texts.push(text);
+        }
+    }
+    let from_cache = vectors.len();
+
+    let mut computed: Vec<(String, Vec<f32>)> = Vec::with_capacity(missing.len());
+    if !missing.is_empty() {
+        let service = service.clone();
+        let embeddings =
+            tokio::task::spawn_blocking(move || service.generate_embeddings_batch(&missing_texts))
+                .await
+                .map_err(|e| Error::task_join("embed texts", e))??;
+        for ((id, hash), vector) in missing.into_iter().zip(embeddings) {
+            computed.push((hash, vector.clone()));
+            vectors.push((id, vector));
+        }
+    }
+
+    let stored = upsert_embeddings_batch(pool, &vectors).await?;
+    if let Err(e) = store_embedding_cache(pool, &computed).await {
+        tracing::warn!("Failed to update embedding cache: {e}");
+    }
+    Ok(StoredVectors { stored, from_cache })
 }
 
 /// Search for similar entities using vector similarity.

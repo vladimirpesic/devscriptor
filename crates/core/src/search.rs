@@ -214,8 +214,8 @@ impl Retriever {
     /// Retrieve the top `limit` results for `query` using hybrid BM25 + dense search.
     ///
     /// - BM25 channel: FTS5 `entities_fts MATCH ?` ranked by relevance.
-    /// - Dense channel: cosine ANN from `entity_vectors` (only when
-    ///   `embedding_service` is `Some`). If `on_demand_embedding` is `true`,
+    /// - Dense channel: the nearest of `entity_vectors` by cosine (only when
+    ///   `embedding_service` is `Some`). If `on_demand_embedding` is `Some`,
     ///   BM25 candidates without vectors are embedded first.
     /// - Fusion: Reciprocal Rank Fusion with k = 60.
     ///
@@ -276,14 +276,8 @@ impl Retriever {
     /// Embed BM25 candidates that `selection` embeds and that do not yet have
     /// a vector in `entity_vectors`.
     ///
-    /// Steps:
-    /// 1. Identify which candidates lack a vector row.
-    /// 2. Compute `entity_to_text` + XXH3 hash for each missing one.
-    /// 3. Batch-check `embedding_cache`; skip ONNX for cache hits.
-    /// 4. Embed cache misses in one batched ONNX call.
-    /// 5. Persist new vectors to both `entity_vectors` and `embedding_cache`.
-    ///
-    /// Errors are silently suppressed so the BM25 channel is never blocked.
+    /// A text the embedding cache holds is not embedded again, see
+    /// [`embed_texts`](crate::database::vector::embed_texts).
     async fn embed_missing_candidates(
         &self,
         candidates: &[Entity],
@@ -291,16 +285,12 @@ impl Retriever {
         selection: crate::embeddings::EmbeddingSelection,
     ) -> Result<()> {
         use crate::database::embeddings::entity_to_text;
-        use crate::database::vector::{
-            entity_ids_with_vectors, lookup_embedding_cache, store_embedding_cache,
-            upsert_embeddings_batch,
-        };
+        use crate::database::vector::{embed_texts, entity_ids_with_vectors};
 
         if candidates.is_empty() {
             return Ok(());
         }
 
-        // 1. Which candidates already have vectors?
         let candidate_ids: Vec<EntityId> = candidates.iter().map(|e| e.id()).collect();
         let with_vectors = entity_ids_with_vectors(&self.pool, &candidate_ids).await?;
 
@@ -315,65 +305,12 @@ impl Retriever {
             return Ok(());
         }
 
-        // 2. Compute text + hash for each missing candidate.
         let roots = crate::database::operations::indexed_roots(&self.pool).await?;
-        let texts_and_ids: Vec<(EntityId, String, String)> = missing
+        let texts = missing
             .iter()
-            .map(|e| {
-                let text = entity_to_text(e, &roots);
-                let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()));
-                (e.id(), text, hash)
-            })
+            .map(|e| (e.id(), entity_to_text(e, &roots)))
             .collect();
-
-        // 3. Check embedding_cache for hash hits.
-        let hashes: Vec<String> = texts_and_ids.iter().map(|(_, _, h)| h.clone()).collect();
-        let cached = lookup_embedding_cache(&self.pool, &hashes).await?;
-
-        let mut new_vectors: Vec<(EntityId, Vec<f32>)> = Vec::new();
-        let mut cache_misses: Vec<(EntityId, String)> = Vec::new(); // (id, text)
-
-        for (id, text, hash) in &texts_and_ids {
-            if let Some(vec) = cached.get(hash) {
-                new_vectors.push((*id, vec.clone()));
-            } else {
-                cache_misses.push((*id, text.clone()));
-            }
-        }
-
-        // 4. Batch-embed cache misses.
-        if !cache_misses.is_empty() {
-            let miss_texts: Vec<String> = cache_misses.iter().map(|(_, t)| t.clone()).collect();
-            let miss_ids: Vec<EntityId> = cache_misses.iter().map(|(id, _)| *id).collect();
-            let svc = svc.clone();
-            let embeddings =
-                tokio::task::spawn_blocking(move || svc.generate_embeddings_batch(&miss_texts))
-                    .await
-                    .map_err(|e| Error::task_join("on-demand embed", e))??;
-
-            // Collect for cache storage.
-            let cache_pairs: Vec<(String, Vec<f32>)> = cache_misses
-                .iter()
-                .zip(embeddings.iter())
-                .map(|((_, text), vec)| {
-                    let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()));
-                    (hash, vec.clone())
-                })
-                .collect();
-
-            // 5a. Persist to embedding_cache.
-            store_embedding_cache(&self.pool, &cache_pairs).await?;
-
-            for (id, vec) in miss_ids.into_iter().zip(embeddings) {
-                new_vectors.push((id, vec));
-            }
-        }
-
-        // 5b. Persist new vectors to entity_vectors.
-        if !new_vectors.is_empty() {
-            upsert_embeddings_batch(&self.pool, &new_vectors).await?;
-        }
-
+        embed_texts(&self.pool, svc, texts, false).await?;
         Ok(())
     }
 

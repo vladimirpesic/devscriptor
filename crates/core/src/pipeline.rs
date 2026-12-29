@@ -113,9 +113,8 @@ impl Default for PipelineConfig {
             enable_cross_file: true,
             cross_file_mode: CrossFileMode::Auto,
             file_batch_size: 50,
-            // ONNX inference chunk size. Peak activation memory scales with
-            // this × seq_len², so it is memory-bounded at 16 (see
-            // EmbeddingConfig::batch_size). Raise only with ≥ 8 GB free RAM.
+            // How many texts a worker embeds and stores at a time; how many of
+            // them the model runs at once is EmbeddingConfig::batch_size.
             embedding_batch_size: 16,
             max_file_size: crate::utils::validation::DEFAULT_MAX_FILE_SIZE,
             use_gitignore: true,
@@ -202,9 +201,10 @@ pub struct PipelineResult {
     /// Of `relationship_count`, the rows whose two endpoints lie in different
     /// files.
     pub cross_file_relationship_count: usize,
-    /// Embeddings generated
+    /// Vectors stored, whether the model made them or the embedding cache had
+    /// them.
     pub embedding_count: usize,
-    /// Embeddings served from cache (no ONNX inference required)
+    /// Of `embedding_count`, the vectors the embedding cache had.
     pub embedding_cache_hits: usize,
     /// Entity counts by type
     pub entity_type_counts: HashMap<String, usize>,
@@ -867,7 +867,7 @@ impl CodebasePipeline {
     /// alone; one whose content does only has those refreshed in the
     /// manifest. Any other file is parsed and stored with the semantics of a
     /// re-index (its own edges replaced, vanished entities dropped, vectors
-    /// kept unless the body changed). A path that no longer exists, file or
+    /// kept unless the body or the comments above it changed). A path that no longer exists, file or
     /// directory, is removed from the index and the manifest.
     ///
     /// The edges are then derived again from the stored references (see
@@ -1542,7 +1542,6 @@ impl CodebasePipeline {
         ids: &mut Vec<crate::entities::EntityId>,
     ) -> Result<(usize, usize)> {
         use crate::database::vector;
-        use xxhash_rust::xxh3::xxh3_64;
 
         if texts.is_empty() {
             return Ok((0, 0));
@@ -1555,7 +1554,7 @@ impl CodebasePipeline {
         // --- Step 1: cache lookup ---
         let text_hashes: Vec<String> = all_texts
             .iter()
-            .map(|t| format!("{:016x}", xxh3_64(t.as_bytes())))
+            .map(|text| vector::embedding_text_hash(text))
             .collect();
 
         let cached = vector::lookup_embedding_cache(&db_pool, &text_hashes).await?;

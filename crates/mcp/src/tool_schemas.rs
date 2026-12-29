@@ -492,7 +492,7 @@ pub static GENERATE_EMBEDDINGS_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
             },
             "batch_size": {
                 "type": "number",
-                "description": "ONNX batch size for embedding generation (default: 16, clamped to 1-256)"
+                "description": "How many entities each worker embeds and stores at a time (default: 16, clamped to 1-256)"
             }
         }
     })

@@ -535,16 +535,16 @@ impl CoreModule {
     /// whole index so subsequent semantic queries are immediate.
     ///
     /// Arguments: `force` (bool, re-embed existing vectors; default false) and
-    /// `batch_size` (number, ONNX batch size; default 16).
+    /// `batch_size` (number, how many entities a worker takes at a time; default
+    /// 16).
     pub(super) async fn generate_embeddings(
         &self,
         arguments: Option<Value>,
     ) -> Result<ToolResult, ToolError> {
         use devscriptor_core::entities::EntityId;
 
-        /// Upper bound on the per-call ONNX batch. A caller-supplied batch size
-        /// is otherwise unbounded, and one huge batch is a single allocation
-        /// large enough to OOM the process.
+        /// The most entities a worker may take at a time: their texts are
+        /// loaded together, and their vectors written in one transaction.
         const MAX_BATCH_SIZE: u64 = 256;
         /// The fewest batches per concurrent worker a call is cut into, so
         /// that no worker sits idle while the last batches run.
@@ -610,27 +610,9 @@ impl CoreModule {
                 let db = db.clone();
                 let svc = svc.clone();
                 async move {
-                    let texts_and_ids = db
-                        .get_entity_texts_for_ids(&id_chunk)
+                    db.embed_entities(&svc, &id_chunk, force)
                         .await
-                        .map_err(ToolError::from)?;
-                    if texts_and_ids.is_empty() {
-                        return Ok(0);
-                    }
-                    let texts: Vec<String> = texts_and_ids.iter().map(|(_, t)| t.clone()).collect();
-                    let ids: Vec<EntityId> = texts_and_ids.iter().map(|(id, _)| *id).collect();
-                    let vectors =
-                        tokio::task::spawn_blocking(move || svc.generate_embeddings_batch(&texts))
-                            .await
-                            .map_err(|e| {
-                                ToolError::from(devscriptor_core::Error::Embedding(format!(
-                                    "embedding task panicked: {e}"
-                                )))
-                            })?
-                            .map_err(ToolError::from)?;
-                    let items: Vec<(EntityId, Vec<f32>)> = ids.into_iter().zip(vectors).collect();
-                    db.upsert_embeddings_batch(&items)
-                        .await
+                        .map(|vectors| vectors.stored)
                         .map_err(ToolError::from)
                 }
             }))

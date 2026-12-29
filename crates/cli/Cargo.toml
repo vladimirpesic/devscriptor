@@ -40,7 +40,6 @@ tempfile = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
 sysinfo = { workspace = true }
-xxhash-rust = { workspace = true }
 futures = { workspace = true }
 
 [features]

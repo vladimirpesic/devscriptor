@@ -882,7 +882,7 @@ impl Database {
 
     /// Store `(text_hash, vector)` pairs in the embedding cache.
     ///
-    /// The hash must be `format!("{:016x}", xxh3_64(text.as_bytes()))`.
+    /// The hash is [`vector::embedding_text_hash`]'s.
     pub async fn store_embedding_cache(&self, items: &[(String, Vec<f32>)]) -> Result<()> {
         vector::store_embedding_cache(&self.pool, items).await
     }
@@ -894,6 +894,23 @@ impl Database {
         text_hashes: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<f32>>> {
         vector::lookup_embedding_cache(&self.pool, text_hashes).await
+    }
+
+    /// Store a vector for each entity of `ids`, from the embedding cache where
+    /// it holds the entity's text and from the model otherwise. `force` runs
+    /// the model for all of them. See [`vector::embed_texts`].
+    ///
+    /// # Errors
+    /// Returns an error if the entities or the cache cannot be read, the model
+    /// fails or the vectors cannot be stored.
+    pub async fn embed_entities(
+        &self,
+        service: &crate::embeddings::EmbeddingService,
+        ids: &[EntityId],
+        force: bool,
+    ) -> Result<vector::StoredVectors> {
+        let texts = self.get_entity_texts_for_ids(ids).await?;
+        vector::embed_texts(&self.pool, service, texts, force).await
     }
 
     /// Whether any entity has an embedding vector yet.
@@ -981,8 +998,8 @@ impl Database {
 
             // Only the entities the embedding policy selects. The rest stay
             // reachable: the retriever fuses a BM25 channel over
-            // `name`/`name_tokens`/`body` with the dense one, so an entity
-            // without a vector is still returned by the keyword half.
+            // `name`/`name_tokens`/`body`/`docstring` with the dense one, so an
+            // entity without a vector is still returned by the keyword half.
             let selected = crate::embeddings::selection::sql_condition(selection);
             // By size, largest first. Callers embed the ids in batches, and a
             // batch is padded to its longest text, so neighbours of similar

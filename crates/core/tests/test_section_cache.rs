@@ -3,7 +3,7 @@
 //! vectors in the embedding cache instead of embedding them again.
 
 use devscriptor_core::{
-    database::{Database, DatabaseConfig},
+    database::{Database, DatabaseConfig, vector::embedding_text_hash},
     embeddings::{EmbeddingService, MockEmbeddingProvider},
     parser::ParserConfig,
     pipeline::{CodebasePipeline, PipelineConfig},
@@ -92,7 +92,7 @@ async fn a_copy_elsewhere_finds_its_sections_in_the_cache() {
         .await
         .expect("texts")
         .iter()
-        .map(|(_, text)| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes())))
+        .map(|(_, text)| embedding_text_hash(text))
         .collect();
     assert_eq!(hashes.len(), second.embedding_count);
     assert_eq!(

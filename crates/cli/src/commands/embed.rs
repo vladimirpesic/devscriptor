@@ -1,5 +1,5 @@
-//! `devscriptor embed` — generate semantic embedding vectors for all
-//! entities in an existing database.
+//! `devscriptor embed` — generate semantic embedding vectors for the
+//! entities of an existing database that the embedding selection picks.
 //!
 //! Always uses the INT8-quantized `jinaai/jina-embeddings-v2-base-code`
 //! (768-dim, ~160 MB on disk, ~1.3 GB resident with its weights in f32). Runs
@@ -294,73 +294,18 @@ pub async fn run_embed(args: EmbedArgs, job_id: Option<String>) -> Result<()> {
             let cached_counter = Arc::clone(&cached_counter);
             let effective_job_id = effective_job_id.clone();
             async move {
-                let texts_and_ids = db
-                    .get_entity_texts_for_ids(&id_chunk)
+                let vectors = db
+                    .embed_entities(&svc, &id_chunk, force)
                     .await
-                    .context("Failed to load entity texts")?;
-
-                if texts_and_ids.is_empty() {
+                    .context("Failed to embed entities")?;
+                if vectors.stored == 0 {
                     return Ok(());
                 }
+                cached_counter.fetch_add(vectors.from_cache, std::sync::atomic::Ordering::Relaxed);
 
-                // A text embedded before, by any path (`scan --embed`, the
-                // watcher, the MCP server or an earlier run), has its vector in
-                // the embedding cache: reuse it instead of running the model.
-                // `--force` re-embeds everything.
-                let hashes: Vec<String> = texts_and_ids
-                    .iter()
-                    .map(|(_, text)| {
-                        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(text.as_bytes()))
-                    })
-                    .collect();
-                let mut cached = if force {
-                    std::collections::HashMap::new()
-                } else {
-                    db.lookup_embedding_cache(&hashes)
-                        .await
-                        .context("Failed to read the embedding cache")?
-                };
-
-                let mut items: Vec<(devscriptor_core::entities::EntityId, Vec<f32>)> =
-                    Vec::with_capacity(texts_and_ids.len());
-                let mut misses: Vec<(devscriptor_core::entities::EntityId, String, String)> =
-                    Vec::new();
-                for ((id, text), hash) in texts_and_ids.into_iter().zip(hashes) {
-                    match cached.remove(&hash) {
-                        Some(vector) => items.push((id, vector)),
-                        None => misses.push((id, text, hash)),
-                    }
-                }
-                let hits = items.len();
-
-                let mut cache_pairs: Vec<(String, Vec<f32>)> = Vec::with_capacity(misses.len());
-                if !misses.is_empty() {
-                    let texts: Vec<String> = misses.iter().map(|(_, t, _)| t.clone()).collect();
-                    let embeddings =
-                        tokio::task::spawn_blocking(move || svc.generate_embeddings_batch(&texts))
-                            .await
-                            .context("ONNX inference task panicked")?
-                            .context("Embedding generation failed")?;
-                    for ((id, _, hash), vector) in misses.into_iter().zip(embeddings) {
-                        cache_pairs.push((hash, vector.clone()));
-                        items.push((id, vector));
-                    }
-                }
-
-                let stored = db
-                    .upsert_embeddings_batch(&items)
-                    .await
-                    .context("Failed to write vectors")?;
-
-                if !cache_pairs.is_empty()
-                    && let Err(e) = db.store_embedding_cache(&cache_pairs).await
-                {
-                    tracing::warn!("Failed to update embedding cache: {e}");
-                }
-                cached_counter.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
-
-                let done =
-                    stored_counter.fetch_add(stored, std::sync::atomic::Ordering::Relaxed) + stored;
+                let done = stored_counter
+                    .fetch_add(vectors.stored, std::sync::atomic::Ordering::Relaxed)
+                    + vectors.stored;
 
                 // Progress + job-table update. Chunks complete out of order, so base
                 // the percentage on the running total rather than a chunk index.
