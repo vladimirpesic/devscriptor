@@ -44,6 +44,10 @@ fn main() {
         .warnings(false);
     match system.as_str() {
         "windows" => {
+            // The program does not export the extension's entry point, as a
+            // library would; its header does not say so, and MSVC refuses to
+            // compile two declarations that differ in it.
+            build.define("dllexport", "");
             if environment == "msvc" {
                 build
                     .include("msvc")
