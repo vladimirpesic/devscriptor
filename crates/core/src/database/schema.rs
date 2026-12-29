@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// The schema version this build writes, recorded under
 /// [`SCHEMA_VERSION_KEY`] in `metadata`.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The `metadata` key holding the schema version.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
@@ -67,6 +67,8 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             end_column INTEGER NOT NULL,
             language TEXT NOT NULL,
             data JSON,
+            -- What the comments above it say.
+            docstring TEXT AS (json_extract(data, '$.docstring')) VIRTUAL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             FOREIGN KEY (file_path) REFERENCES files(path) ON DELETE CASCADE
@@ -81,6 +83,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
             name,
             name_tokens,
             body,
+            docstring,
             content='entities',
             content_rowid='rowid',
             tokenize='unicode61 separators ''_.$/\-@#'''
@@ -96,26 +99,26 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
         AFTER INSERT ON entities
         WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
-            INSERT INTO entities_fts(rowid, name, name_tokens, body)
-            VALUES (new.rowid, new.name, new.name_tokens, new.body);
+            INSERT INTO entities_fts(rowid, name, name_tokens, body, docstring)
+            VALUES (new.rowid, new.name, new.name_tokens, new.body, new.docstring);
         END;
 
         CREATE TRIGGER IF NOT EXISTS entities_fts_delete
         AFTER DELETE ON entities
         WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
-            INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
-            VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
+            INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body, docstring)
+            VALUES('delete', old.rowid, old.name, old.name_tokens, old.body, old.docstring);
         END;
 
         CREATE TRIGGER IF NOT EXISTS entities_fts_update
         AFTER UPDATE ON entities
         WHEN NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'text_index_behind')
         BEGIN
-            INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body)
-            VALUES('delete', old.rowid, old.name, old.name_tokens, old.body);
-            INSERT INTO entities_fts(rowid, name, name_tokens, body)
-            VALUES (new.rowid, new.name, new.name_tokens, new.body);
+            INSERT INTO entities_fts(entities_fts, rowid, name, name_tokens, body, docstring)
+            VALUES('delete', old.rowid, old.name, old.name_tokens, old.body, old.docstring);
+            INSERT INTO entities_fts(rowid, name, name_tokens, body, docstring)
+            VALUES (new.rowid, new.name, new.name_tokens, new.body, new.docstring);
         END;
 
         -- Relationships table: one edge per source, kind and target, so a

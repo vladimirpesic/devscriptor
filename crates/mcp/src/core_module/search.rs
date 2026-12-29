@@ -138,15 +138,16 @@ fn ascii_jaccard(a: &str, b: &str) -> f64 {
 fn class_info(entity: Entity) -> Option<ClassInfo> {
     let kind = entity.entity_type().to_string();
     let location = entity.location();
-    let (name, file_path, language, methods, docstring) = match entity {
-        Entity::Class(c) => (c.name, c.file_path, c.language, c.methods, c.docstring),
-        Entity::Struct(s) => (s.name, s.file_path, s.language, s.methods, s.docstring),
-        Entity::Enum(e) => (e.name, e.file_path, e.language, e.methods, e.docstring),
-        Entity::Interface(i) => (i.name, i.file_path, i.language, i.methods, i.docstring),
-        Entity::Trait(t) => (t.name, t.file_path, t.language, t.methods, t.docstring),
-        Entity::TypeAlias(t) => (t.name, t.file_path, t.language, None, t.docstring),
-        Entity::Union(u) => (u.name, u.file_path, u.language, None, u.docstring),
-        Entity::Contract(c) => (c.name, c.file_path, c.language, None, c.docstring),
+    let docstring = entity.doc_summary();
+    let (name, file_path, language, methods) = match entity {
+        Entity::Class(c) => (c.name, c.file_path, c.language, c.methods),
+        Entity::Struct(s) => (s.name, s.file_path, s.language, s.methods),
+        Entity::Enum(e) => (e.name, e.file_path, e.language, e.methods),
+        Entity::Interface(i) => (i.name, i.file_path, i.language, i.methods),
+        Entity::Trait(t) => (t.name, t.file_path, t.language, t.methods),
+        Entity::TypeAlias(t) => (t.name, t.file_path, t.language, None),
+        Entity::Union(u) => (u.name, u.file_path, u.language, None),
+        Entity::Contract(c) => (c.name, c.file_path, c.language, None),
         _ => return None,
     };
     let methods = methods.unwrap_or_default();
@@ -159,7 +160,7 @@ fn class_info(entity: Entity) -> Option<ClassInfo> {
         language,
         method_count: methods.len(),
         methods: methods.into_iter().take(10).collect(),
-        docstring: docstring.map(|d| d.chars().take(200).collect()),
+        docstring,
     })
 }
 
@@ -225,6 +226,7 @@ impl CoreModule {
                 let functions: Vec<FunctionInfo> = entities
                     .into_iter()
                     .filter_map(|e| {
+                        let docstring = e.doc_summary();
                         if let devscriptor_core::entities::Entity::Function(f) = e {
                             Some(FunctionInfo {
                                 name: f.name,
@@ -232,7 +234,7 @@ impl CoreModule {
                                 start_line: f.location.start_line,
                                 end_line: f.location.end_line,
                                 language: f.language,
-                                docstring: f.docstring.map(|d| d.chars().take(200).collect()),
+                                docstring,
                             })
                         } else {
                             None
@@ -431,6 +433,7 @@ impl CoreModule {
                         entity_type: r.entity_type,
                         language: Some(r.language),
                         similarity_score: r.similarity,
+                        docstring: r.docstring,
                         body_preview: r
                             .body_preview
                             .map(|preview| number_lines(&preview, r.start_line)),
@@ -486,6 +489,7 @@ impl CoreModule {
                                     entity_type: e.entity_type().to_string(),
                                     language: Some(e.language().to_string()),
                                     similarity_score: 0.5, // neutral placeholder score for keyword matches
+                                    docstring: e.doc_summary(),
                                     body_preview: None,
                                     fallback: true,
                                 })

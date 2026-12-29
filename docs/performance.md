@@ -220,12 +220,12 @@ compiled once into one `OverrideBuilder`, and each file is matched once
 
 ## Full-text search
 
-`entities_fts` is an FTS5 table over the entities' `name`, `name_tokens` and
-`body`:
+`entities_fts` is an FTS5 table over the entities' `name`, `name_tokens`, `body` and
+`docstring` (the [comments above them](architecture.md#comments-above-definitions)):
 
 ```sql
 CREATE VIRTUAL TABLE entities_fts USING fts5(
-    name, name_tokens, body,
+    name, name_tokens, body, docstring,
     content='entities',
     content_rowid='rowid',
     tokenize='unicode61 separators ''_.$/\-@#'''

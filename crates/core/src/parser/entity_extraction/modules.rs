@@ -90,6 +90,7 @@ pub(super) fn module_entity(
         } else {
             Some(imports)
         },
+        docstring: None,
         created_at: now,
         updated_at: now,
     })
@@ -119,6 +120,7 @@ pub(super) fn extract_namespace(
         body,
         location,
         language: language.to_string(),
+        docstring: None,
         created_at: now,
         updated_at: now,
     };

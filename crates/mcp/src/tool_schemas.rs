@@ -105,7 +105,7 @@ pub static CORE_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         Tool::new(
             "semantic_search",
-            "Search the code for a question in words, by meaning and keywords",
+            "Search the code and the comments above it for a question in words, by meaning and keywords",
             to_arc_map(&SEMANTIC_SEARCH_SCHEMA),
         ),
         Tool::new(
@@ -115,7 +115,7 @@ pub static CORE_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         Tool::new(
             "get_entity_details",
-            "Where an entity is and what the index holds of it: a function's signature, owner, enclosing function, modifiers and decorators; a type's methods, fields with their types, and supertypes; and where the other entities of its name are",
+            "Where an entity is, what the comments above it say, and what the index holds of it: a function's signature, owner, enclosing function, modifiers and decorators; a type's methods, fields with their types, and supertypes; and where the other entities of its name are",
             to_arc_map(&GET_ENTITY_DETAILS_SCHEMA),
         ),
         Tool::new(

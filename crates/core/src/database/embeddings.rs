@@ -121,19 +121,14 @@ pub async fn generate_and_store_embeddings(
 /// repositories.
 pub const MAX_EMBED_TEXT_CHARS: usize = 2048;
 
-/// Truncate `text` to at most [`MAX_EMBED_TEXT_CHARS`] characters on a UTF-8
-/// boundary (never panics on multi-byte input).
-fn truncate_for_embedding(text: String) -> String {
-    if text.len() <= MAX_EMBED_TEXT_CHARS {
-        // `len()` is bytes; if byte length already fits, char length does too.
-        return text;
-    }
-    // Find the largest char boundary ≤ MAX_EMBED_TEXT_CHARS bytes.
-    let mut end = MAX_EMBED_TEXT_CHARS;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+/// Maximum number of those characters that are the entity's documentation: a
+/// long one leaves room for the code.
+const MAX_EMBED_DOCUMENTATION_CHARS: usize = MAX_EMBED_TEXT_CHARS / 2;
+
+/// The start of `text`, at most `max` bytes, on a UTF-8 boundary: as many
+/// characters or fewer.
+fn start_of(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
 }
 
 /// `path` relative to the deepest of `roots` that contains it, its parts
@@ -161,169 +156,45 @@ fn path_from_root(path: &str, roots: &[PathBuf]) -> String {
 /// ONNX inference has a bounded, predictable memory footprint regardless of how
 /// large individual code bodies are.
 pub fn entity_to_text(entity: &Entity, roots: &[PathBuf]) -> String {
-    let text = match entity {
-        Entity::Function(f) => {
-            let mut text = format!("function {}\n", f.name);
-            if let Some(params) = &f.parameters {
-                text.push_str(&format!("parameters: {}\n", params));
-            }
-            if let Some(return_type) = &f.return_type {
-                text.push_str(&format!("returns: {}\n", return_type));
-            }
-            if let Some(doc) = &f.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&f.body);
-            text
-        }
-        Entity::Class(c) => {
-            let mut text = format!("class {}\n", c.name);
-            if let Some(extends) = &c.extends {
-                text.push_str(&format!("extends: {}\n", extends));
-            }
-            if let Some(doc) = &c.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&c.body);
-            text
-        }
-        // SQL table/view. The body carries the `CREATE TABLE …` text (including
-        // columns), so column names stay searchable through the table.
-        Entity::Table(t) => {
-            let mut text = format!("table {}\n", t.name);
-            if let Some(doc) = &t.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&t.body);
-            text
-        }
-        Entity::Struct(s) => {
-            let mut text = format!("struct {}\n", s.name);
-            if let Some(doc) = &s.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&s.body);
-            text
-        }
-        Entity::Enum(e) => {
-            let mut text = format!("enum {}\n", e.name);
-            if let Some(doc) = &e.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&e.body);
-            text
-        }
-        Entity::Interface(i) => {
-            let mut text = format!("interface {}\n", i.name);
-            if let Some(doc) = &i.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&i.body);
-            text
-        }
-        Entity::Trait(t) => {
-            let mut text = format!("trait {}\n", t.name);
-            if let Some(doc) = &t.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&t.body);
-            text
-        }
-        Entity::Module(m) => {
-            let mut text = format!("module {}\n", m.name);
-            text.push_str(&m.body);
-            text
-        }
-        Entity::Namespace(n) => {
-            let mut text = format!("namespace {}\n", n.name);
-            text.push_str(&n.body);
-            text
-        }
-        Entity::Constant(c) => {
-            let mut text = format!("constant {}\n", c.name);
-            if let Some(doc) = &c.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&c.body);
-            text
-        }
-        Entity::TypeAlias(t) => {
-            let mut text = format!("type alias {} = {}\n", t.name, t.aliased_type);
-            if let Some(doc) = &t.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&t.body);
-            text
-        }
-        Entity::Union(u) => {
-            let mut text = format!("union {}\n", u.name);
-            if let Some(doc) = &u.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&u.body);
-            text
-        }
-        Entity::Macro(m) => {
-            let mut text = format!("macro {}\n", m.name);
-            if let Some(doc) = &m.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&m.body);
-            text
-        }
-        Entity::Component(c) => {
-            let mut text = format!("component {}\n", c.name);
-            if let Some(doc) = &c.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&c.body);
-            text
-        }
-        Entity::Contract(c) => {
-            let mut text = format!("contract {}\n", c.name);
-            if let Some(doc) = &c.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&c.body);
-            text
-        }
-        Entity::Extension(e) => {
-            let mut text = format!("extension {}\n", e.name);
-            if let Some(extended) = &e.extended_type {
-                text.push_str(&format!("extends: {}\n", extended));
-            }
-            if let Some(doc) = &e.docstring {
-                text.push_str(&format!("documentation: {}\n", doc));
-            }
-            text.push_str(&e.body);
-            text
-        }
-        Entity::Decorator(d) => {
-            let mut text = format!("decorator {}\n", d.name);
-            text.push_str(&d.body);
-            text
-        }
+    let mut text = match entity {
         // The heading is the question a reader would ask; the body is the
         // answer. Both go in, with the file so a section is anchored to the
         // document it came from. The file is named from its root, so the text,
         // and the vector cached for it, stay the same wherever the project is
         // checked out.
-        Entity::Section(d) => {
-            let mut text = format!(
-                "section {} in {}\n",
-                d.name,
-                path_from_root(&d.file_path, roots)
-            );
-            text.push_str(&d.body);
-            text
+        Entity::Section(section) => format!(
+            "section {} in {}\n",
+            section.name,
+            path_from_root(&section.file_path, roots)
+        ),
+        Entity::TypeAlias(alias) => {
+            format!("type alias {} = {}\n", alias.name, alias.aliased_type)
         }
-        Entity::Index(i) => {
-            let mut text = format!("index {}\n", i.name);
-            text.push_str(&i.body);
-            text
-        }
+        // SQL's tables and views too: their body, the `CREATE TABLE …`, has the
+        // columns, so that these are found through the table.
+        _ => format!("{} {}\n", entity.entity_type(), entity.name()),
     };
-    truncate_for_embedding(text)
+    let (parameters, returns, extends) = match entity {
+        Entity::Function(f) => (f.parameters.as_ref(), f.return_type.as_ref(), None),
+        Entity::Class(c) => (None, None, c.extends.as_ref()),
+        Entity::Extension(e) => (None, None, e.extended_type.as_ref()),
+        _ => (None, None, None),
+    };
+    let documentation = entity
+        .docstring()
+        .map(|docstring| start_of(docstring, MAX_EMBED_DOCUMENTATION_CHARS));
+    for (what, said) in [
+        ("parameters", parameters.map(String::as_str)),
+        ("returns", returns.map(String::as_str)),
+        ("extends", extends.map(String::as_str)),
+        ("documentation", documentation),
+    ] {
+        if let Some(said) = said {
+            text.push_str(&format!("{what}: {said}\n"));
+        }
+    }
+    text.push_str(entity.body());
+    start_of(&text, MAX_EMBED_TEXT_CHARS).to_string()
 }
 
 /// Split a code identifier into space-separated lower-case tokens for FTS5
@@ -390,6 +261,31 @@ mod tests {
         ] {
             assert_eq!(split_identifier_tokens(name), tokens, "{name}");
         }
+    }
+
+    fn function(docstring: Option<String>) -> Entity {
+        let source = "int total(int rate) { return 0; }";
+        let path = std::path::Path::new("cart.c");
+        let parsed = crate::parser::parse_content_sync(source, "c", path).unwrap();
+        let mut function = parsed.entities.into_iter().next().unwrap();
+        function.set_docstring(docstring);
+        function
+    }
+
+    #[test]
+    fn documentation_is_embedded_and_leaves_room_for_the_code() {
+        let code = "function total\nparameters: (int rate)\nreturns: int\n";
+        let body = "int total(int rate) { return 0; }";
+        assert_eq!(
+            entity_to_text(&function(None), &[]),
+            format!("{code}{body}")
+        );
+        assert_eq!(
+            entity_to_text(&function(Some("The sum.".into())), &[]),
+            format!("{code}documentation: The sum.\n{body}")
+        );
+        let long = entity_to_text(&function(Some("ü".repeat(5_000))), &[]);
+        assert!(long.ends_with(body) && long.len() < MAX_EMBED_TEXT_CHARS);
     }
 
     fn section(file_path: &str) -> Entity {

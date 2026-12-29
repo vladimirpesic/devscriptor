@@ -47,10 +47,10 @@ fn entity_details(
         "start_line": location.start_line,
         "end_line": location.end_line,
         "language": entity.language(),
+        "docstring": entity.docstring(),
     });
     let structure = match entity {
         Entity::Function(f) => json!({
-            "docstring": f.docstring,
             "parameters": f.parameters,
             "return_type": f.return_type,
             "parent_class": f.parent_class,
@@ -61,7 +61,6 @@ fn entity_details(
             "decorators": f.decorators,
         }),
         Entity::Class(c) | Entity::Table(c) | Entity::Index(c) => json!({
-            "docstring": c.docstring,
             "methods": c.methods.clone().unwrap_or_default(),
             "fields": c.fields,
             "extends": c.extends,
@@ -70,22 +69,18 @@ fn entity_details(
             "decorators": c.decorators,
         }),
         Entity::Struct(s) => json!({
-            "docstring": s.docstring,
             "methods": s.methods.clone().unwrap_or_default(),
             "fields": s.fields,
         }),
         Entity::Interface(i) => json!({
-            "docstring": i.docstring,
             "methods": i.methods.clone().unwrap_or_default(),
             "properties": i.properties,
             "extends": i.extends,
         }),
         Entity::Trait(t) => json!({
-            "docstring": t.docstring,
             "methods": t.methods.clone().unwrap_or_default(),
         }),
         Entity::Enum(e) => json!({
-            "docstring": e.docstring,
             "variants": e.variants,
             "methods": e.methods.clone().unwrap_or_default(),
             "implements": e.implements,

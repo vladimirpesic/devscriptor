@@ -135,7 +135,7 @@ crates/core/src/
 │   ├── constants.rs
 │   ├── language_config.rs      # 27 language extension maps
 │   ├── language_loader.rs      # tree-sitter language FFI loading
-│   ├── entity_extraction/      # AST → Entity structs: names, functions, types, constants, …
+│   ├── entity_extraction/      # AST → Entity structs: names, functions, types, constants, the comments above them, …
 │   ├── relationship_extraction/ # Calls, uses of values and types, the type hierarchy, imports, nesting; what the names of a file give (bindings, expressions) and which of its definitions one is of (scopes, namespaces)
 │   ├── typing/                 # A receiver as a chain of steps, type facts, written types read
 │   ├── arity.rs                # How many arguments a function takes and a call gives
@@ -286,6 +286,35 @@ For each ParsedFile:
 
 With cross-file analysis off (`CrossFileMode::None`, or `enable_cross_file = false`),
 there is no Phase 3, and each file stores every edge its own pass resolves within it.
+
+### Comments above Definitions
+
+What a definition is for is often said in words only in the comment above it: PHPDoc,
+Javadoc, JSDoc, Rust's `///`, or plain `//` and `#` lines. `entity_extraction::doc_comments`
+reads it into the entity's `docstring`, by the same rules in every language:
+
+- The comment ends on the line before the definition, or stands before it on its line.
+  Only attributes, annotations, decorators and template parameters may be between.
+- A documentation comment (`/** … */`, `///`) is the whole of it. Other comments are
+  taken together as far as they go up without a blank line.
+- The marks, the stars down the side and drawn rules go; the layout of the text stays.
+  In C#, F# and VB.NET the XML tags go too, and the names in them stay. A docstring is
+  at most 10,000 characters.
+- Left out are what is there for a tool (`// eslint-disable-next-line`, `# rubocop:…`,
+  `{@inheritDoc}`), the notice of its license a file starts with, a comment that follows
+  code on its line, and Rust's `//!`, which is about what it stands in.
+- When one declaration makes two definitions, as `typedef struct cart {…} Cart;` does,
+  the comment is of both.
+
+A Python docstring and a GraphQL description are inside the definition, so they are part
+of its `body`, as is the comment above a method that a C++ class declares. In C, C++ and
+Objective-C the comment above a function's declaration in a header is not read: only the
+definition is an entity.
+
+The docstring is searched by both channels of the
+[retrieval engine](#hybrid-retrieval-engine): it is a column of `entities_fts`, and
+`entity_to_text` embeds it between the signature and the body, up to 1,024 characters of
+it so that room is left for the code.
 
 ### Phase 3 — Relationships from References (streamed, bounded memory)
 
@@ -766,7 +795,8 @@ idx_type_facts_name     ON type_facts(name)          -- what is said of a name
 
 `relationships` has no rowid: its key is the table, one edge for each source, kind and
 target. An entity's text is in `entities.body` alone; its `data` JSON has an empty `body`,
-which reading an entity fills in.
+which reading an entity fills in. Its docstring is in `data` alone; `entities.docstring` is
+a virtual column that reads it there.
 
 ### FTS5 Configuration
 
@@ -775,6 +805,7 @@ CREATE VIRTUAL TABLE entities_fts USING fts5(
     name,
     name_tokens,   -- pre-split camelCase/snake_case tokens
     body,
+    docstring,     -- the comments above the entity
     content='entities',
     content_rowid='rowid',
     tokenize='unicode61 separators ''_.$/\-@#'''
@@ -881,7 +912,7 @@ The policy is [`EmbeddingSelection`] (`embeddings.selection` in the project's
 substantive named units get a vector; constants, config and index entries do not.
 The passes that pick entities in SQL take it as `selection::sql_condition`, the same
 policy `should_embed` applies entity by entity. Skipped entities remain findable — the retriever fuses a BM25
-channel over `name` / `name_tokens` / `body` with the dense one, so an entity
+channel over `name` / `name_tokens` / `body` / `docstring` with the dense one, so an entity
 without a vector still comes back through the keyword half. See
 [Performance](performance.md#embedding).
 

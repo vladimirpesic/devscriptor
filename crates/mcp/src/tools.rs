@@ -125,6 +125,7 @@ pub struct FunctionInfo {
     pub start_line: u32,
     pub end_line: u32,
     pub language: String,
+    /// What the comments above it say, its first paragraph.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docstring: Option<String>,
 }
@@ -142,6 +143,7 @@ pub struct ClassInfo {
     pub language: String,
     pub method_count: usize,
     pub methods: Vec<String>,
+    /// What the comments above it say, its first paragraph.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docstring: Option<String>,
 }
@@ -229,6 +231,9 @@ pub struct SemanticSearchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     pub similarity_score: f64,
+    /// What the comments above it say, its first paragraph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docstring: Option<String>,
     /// The entity's first lines, each as `<line><TAB><text>`: its line in the
     /// file, so a line inside the preview is cited without counting.
     #[serde(skip_serializing_if = "Option::is_none")]

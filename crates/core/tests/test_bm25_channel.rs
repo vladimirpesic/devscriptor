@@ -19,7 +19,8 @@ async fn indexed_project() -> (TempDir, Arc<Database>) {
     let dir = TempDir::new().expect("tempdir");
     std::fs::write(
         dir.path().join("thresholds.py"),
-        "MAX_SAFE_CELSIUS_CENTI = 8500\n\n\ndef is_unsafe(centi):\n    \
+        "MAX_SAFE_CELSIUS_CENTI = 8500\n\n\n# Whether the reactor overheats.\n\
+         def is_unsafe(centi):\n    \
          return centi > MAX_SAFE_CELSIUS_CENTI\n",
     )
     .expect("write");
@@ -66,6 +67,27 @@ async fn the_keyword_channel_returns_results_on_its_own() {
     assert!(
         names.contains(&"MAX_SAFE_CELSIUS_CENTI"),
         "the constant matches in FTS but never reached the caller: {names:?}"
+    );
+}
+
+/// What only the comment above a definition says finds it, in any of the words'
+/// common endings.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_keyword_channel_reads_the_comments_above_a_definition() {
+    let (_dir, db) = indexed_project().await;
+    let searcher = CodebaseSearcher::new(db.conn_pool().clone());
+
+    let results = searcher
+        .semantic_search("when is the reactor overheating?", "", 10)
+        .await
+        .expect("search");
+
+    // The file's module holds the comment, too.
+    let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["is_unsafe", "thresholds"]);
+    assert_eq!(
+        results[0].docstring.as_deref(),
+        Some("Whether the reactor overheats.")
     );
 }
 

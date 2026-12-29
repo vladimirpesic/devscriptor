@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod c_declarators;
 mod constants;
+mod doc_comments;
 mod functions;
 mod modules;
 mod names;
@@ -28,6 +29,7 @@ mod tests;
 mod types;
 
 use constants::*;
+use doc_comments::DocComments;
 use functions::*;
 pub(crate) use modules::file_module;
 use modules::*;
@@ -49,6 +51,7 @@ pub fn extract_entities(
     let mut entities = Vec::new();
     let config = get_language_config(language);
     let now = OffsetDateTime::now_utc();
+    let mut comments = DocComments::of(root, content, language);
 
     traverse_and_extract(
         root,
@@ -56,6 +59,7 @@ pub fn extract_entities(
         language,
         file_path,
         &mut entities,
+        &mut comments,
         config,
         now,
         0,
@@ -163,6 +167,7 @@ fn traverse_and_extract(
     language: &str,
     file_path: &str,
     entities: &mut Vec<Entity>,
+    comments: &mut DocComments,
     config: &LanguageNodeConfig,
     now: OffsetDateTime,
     depth: usize,
@@ -176,9 +181,10 @@ fn traverse_and_extract(
     // is a `module` too, and taken as one without a name it would be a module
     // named after the file, beside every module the file declares.
     if node.is_named()
-        && let Ok(Some(entity)) =
+        && let Ok(Some(mut entity)) =
             try_extract_entity(node, content, language, file_path, config, now)
     {
+        entity.set_docstring(comments.above(node, &entity));
         entities.push(entity);
     }
 
@@ -191,6 +197,7 @@ fn traverse_and_extract(
             language,
             file_path,
             entities,
+            comments,
             config,
             now,
             depth + 1,

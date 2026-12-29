@@ -289,6 +289,36 @@ async fn search_functions_file_path_filters_by_file() {
     );
 }
 
+/// A match names its first paragraph, and nothing where there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_answers_carry_what_the_comments_above_a_definition_say() {
+    let (module, temp) = setup();
+    let proj = temp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("cart.rs"),
+        "/// A basket\n/// of lines.\n///\n/// Empty at first.\nstruct Cart;\n\n\
+         /// Pays for it.\nfn pay_all() {}\n\nfn pay_one() {}\n",
+    )
+    .unwrap();
+    scan(&module, json!({"path": proj.to_string_lossy()})).await;
+    let search = |tool: &'static str, query: &'static str| {
+        let module = &module;
+        async move {
+            let answer = module.handle_tool(tool, Some(json!({"query": query})));
+            inner(&success(answer.await))
+        }
+    };
+
+    let classes = search("search_classes", "Cart").await;
+    assert_eq!(classes["classes"][0]["docstring"], "A basket of lines.");
+    let functions = search("search_functions", "pay").await;
+    let functions = functions["functions"].as_array().unwrap();
+    let said = |name: &str| functions.iter().find(|f| f["name"] == name).unwrap();
+    assert_eq!(said("pay_all")["docstring"], "Pays for it.");
+    assert!(said("pay_one").get("docstring").is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_entity_details_file_path_disambiguates() {
     let (module, temp) = setup();
@@ -341,7 +371,8 @@ async fn get_entity_details_reports_the_structure_of_every_kind() {
     std::fs::create_dir_all(&proj).unwrap();
     std::fs::write(
         proj.join("cart.rs"),
-        "pub struct Cart { items: Vec<u32> }\nimpl Cart {\n    pub fn add(&mut self) {}\n}\n",
+        "/// A basket.\npub struct Cart { items: Vec<u32> }\nimpl Cart {\n    pub fn add(&mut self) {}\n}\n\
+         /// The most lines.\nconst LIMIT: u32 = 9;\n",
     )
     .unwrap();
     std::fs::write(
@@ -374,6 +405,9 @@ async fn get_entity_details_reports_the_structure_of_every_kind() {
 
     let cart = details(json!({"entity_type": "struct", "name": "Cart"})).await;
     assert_eq!(cart["methods"], json!(["add"]), "{cart}");
+    assert_eq!(cart["docstring"], "A basket.", "{cart}");
+    let limit = details(json!({"entity_type": "constant", "name": "LIMIT"})).await;
+    assert_eq!(limit["docstring"], "The most lines.", "{limit}");
     assert_eq!(
         cart["fields"],
         json!([{"name": "items", "type": "Vec<u32>"}]),

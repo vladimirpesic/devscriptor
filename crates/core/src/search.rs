@@ -146,6 +146,9 @@ pub struct SemanticResult {
     /// ranking, not an absolute cosine similarity, and is not comparable across
     /// queries. (Field name kept as `similarity` for API/serialization stability.)
     pub similarity: f64,
+    /// What the comments above it say, its first paragraph
+    #[serde(default)]
+    pub docstring: Option<String>,
     /// Entity body preview
     pub body_preview: Option<String>,
     /// `true` when results came from a keyword fallback because the embedding
@@ -423,6 +426,7 @@ impl Retriever {
                     start_line: entity.location().start_line,
                     end_line: entity.location().end_line,
                     similarity: (score / norm).clamp(0.0, 1.0),
+                    docstring: entity.doc_summary(),
                     body_preview,
                     fallback: false,
                 })

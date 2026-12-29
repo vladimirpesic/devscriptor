@@ -456,11 +456,11 @@ global totals.
 
 | Tool | Parameters | Description |
 | --- | --- | --- |
-| `search_entities` | `query`\*, `entity_type`, `limit` | Search entity **names**; `entity_type` filters in SQL. Use `semantic_search` to match on body text |
+| `search_entities` | `query`\*, `entity_type`, `limit` | Search entity **names**; `entity_type` filters in SQL. Use `semantic_search` to match on code and comments |
 | `search_functions` | `query`\*, `file_path`, `limit`, `offset` | Search functions by name |
 | `search_classes` | `query`\*, `file_path`, `limit`, `offset` | Search type definitions by name: classes, structs, enums, interfaces, traits, type aliases, unions and contracts; each match's `kind` names which |
 | `fuzzy_search` | `query`\*, `limit` | Typo-tolerant fuzzy search over entity names (scores every candidate, not a substring match) |
-| `semantic_search` | `query`\*, `entity_type`, `limit` | Semantic search. `entity_type` is an optional filter — **omit it to search every kind**; naming one narrows to it |
+| `semantic_search` | `query`\*, `entity_type`, `limit` | Search names, code and the comments above it, by words and by meaning. `entity_type` is an optional filter — **omit it to search every kind**; naming one narrows to it |
 | `generate_embeddings` | `force`, `batch_size` | Generate and store embedding vectors for the entities missing them that the embedding selection picks (idempotent) |
 
 `semantic_search` does **not** require a separate embed pass over MCP: the server
@@ -486,6 +486,10 @@ response — check those before trusting the scores.
 Each `semantic_search` and `fuzzy_search` result carries the entity's
 `file_path`, `start_line` and `end_line` (1-indexed, as in an editor), so a
 match can be cited as `file:line` without reading the file.
+
+A `semantic_search`, `search_functions` or `search_classes` result whose definition has
+a comment above it (PHPDoc, Javadoc, `///`, `//`, `#`) carries it as `docstring`: its
+first paragraph, at most 200 characters. `get_entity_details` gives all of it.
 
 ```json
 { "query": "function to read and parse configuration files", "entity_type": "function", "limit": 10 }
@@ -552,12 +556,13 @@ risk, above twice it `high`) and how many are `functions_above_threshold`.
 
 | Tool | Parameters | Description |
 | --- | --- | --- |
-| `get_entity_details` | `entity_type`\*, `name`\*, `file_path` | Where an entity is, and its signature, members, fields and supertypes |
+| `get_entity_details` | `entity_type`\*, `name`\*, `file_path` | Where an entity is, what the comments above it say, and its signature, members, fields and supertypes |
 | `get_relationships` | `entity_name`\*, `entity_type`, `file_path`, `relationship_type` | What an entity is linked to (calls, uses, supertypes, members), with where each end is and the lines a call is made on |
 | `get_change_impact` | `base`, `path`, `depth`, `limit` | What a change touches: the entities it changes, what depends on them, and the tests to run for it |
 
-`get_entity_details` reports where an entity is and what the index holds of
-its kind: a function's `parameters`, `return_type`, `parent_class`,
+`get_entity_details` reports where an entity is, its `docstring` (what the
+[comments above it](architecture.md#comments-above-definitions) say) and what the
+index holds of its kind: a function's `parameters`, `return_type`, `parent_class`,
 `parent_function` (the function it is nested in), `implements` (the interface
 or trait it implements a member of, where its definition says so),
 `modifiers`, `access_modifiers` and `decorators`; a class's, struct's,

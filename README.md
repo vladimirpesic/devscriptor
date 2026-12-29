@@ -17,9 +17,9 @@ one MCP server — without sending your code anywhere.
 - **A knowledge graph** of functions, classes, types, modules and more, with calls,
   type uses, inheritance, implementations, members and imports resolved across
   files, kept current by incremental scans and a real-time watcher.
-- **Hybrid search**: FTS5 keyword search right after a scan, fused with semantic
-  search over `jinaai/jina-embeddings-v2-base-code` vectors computed on your
-  machine.
+- **Hybrid search** of names, code and the comments above it: FTS5 keyword search
+  right after a scan, fused with semantic search over
+  `jinaai/jina-embeddings-v2-base-code` vectors computed on your machine.
 - **Change impact**: what an uncommitted change or a range of commits touches —
   the entities it changes, what depends on them, and the tests to run for it —
   read from git and the graph.

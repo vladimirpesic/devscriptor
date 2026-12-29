@@ -8,9 +8,10 @@ use crate::entities::{
     Function, Interface, Macro, Module, Namespace, Struct, Trait, TypeAlias, Union,
 };
 use crate::parser::constants::{
-    MAX_BODY_HARD_LIMIT, MAX_BODY_LENGTH, MAX_EXTENDS_LENGTH, MAX_FIELDS_DICT_LENGTH,
-    MAX_FIELDS_STRING_LENGTH, MAX_IMPLEMENTS_LENGTH, MAX_NAME_LENGTH, MAX_PARAMETER_LIST_LENGTH,
-    MAX_PARAMETER_STRING_LENGTH, MAX_RETURN_TYPE_LENGTH, TRUNCATION_MARKER,
+    MAX_BODY_HARD_LIMIT, MAX_BODY_LENGTH, MAX_DOCSTRING_LENGTH, MAX_EXTENDS_LENGTH,
+    MAX_FIELDS_DICT_LENGTH, MAX_FIELDS_STRING_LENGTH, MAX_IMPLEMENTS_LENGTH, MAX_NAME_LENGTH,
+    MAX_PARAMETER_LIST_LENGTH, MAX_PARAMETER_STRING_LENGTH, MAX_RETURN_TYPE_LENGTH,
+    TRUNCATION_MARKER,
 };
 
 /// Clean and normalize an entity
@@ -22,7 +23,13 @@ use crate::parser::constants::{
 /// # Returns
 ///
 /// The cleaned entity with normalized fields and truncated oversized content
-pub fn clean_entity(entity: Entity) -> Entity {
+pub fn clean_entity(mut entity: Entity) -> Entity {
+    if let Some(docstring) = entity.docstring()
+        && docstring.len() > MAX_DOCSTRING_LENGTH
+    {
+        let docstring = truncate_string(docstring, MAX_DOCSTRING_LENGTH);
+        entity.set_docstring(Some(docstring));
+    }
     match entity {
         Entity::Function(f) => Entity::Function(clean_function(f)),
         Entity::Class(c) => Entity::Class(clean_class(c)),

@@ -1,8 +1,8 @@
-//! Re-indexing drops an entity's vector exactly when its body changed.
+//! Re-indexing drops an entity's vector exactly when its text changed.
 //!
-//! A vector embeds an entity's body: unchanged code in a changed file keeps its
-//! vector, and is not embedded again, while an edited entity loses its vector,
-//! which would describe code that no longer exists.
+//! A vector embeds an entity's documentation and body: unchanged code in a
+//! changed file keeps its vector, and is not embedded again, while an edited
+//! entity loses its vector, which would describe code that no longer exists.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,8 +15,8 @@ use devscriptor_core::parser::ParserConfig;
 use devscriptor_core::pipeline::{CodebasePipeline, PipelineConfig};
 use tempfile::TempDir;
 
-const SOURCE: &str = "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\n\
-                      class C:\n    def m(self):\n        return 3\n";
+const SOURCE: &str = "def a():\n    return 1\n\n\n# Two.\ndef b():\n    return 2\n\n\n\
+                      class C:\n    # Three.\n    def m(self):\n        return 3\n";
 
 fn pipeline(db: &Path, incremental: bool) -> CodebasePipeline {
     let config = PipelineConfig {
@@ -47,11 +47,11 @@ fn database(db: &Path) -> Database {
     .expect("open the index")
 }
 
-/// Every entity of the index by id: name and body.
+/// Every entity of the index by id: name, and documentation with the body.
 fn entities(db: &Database) -> HashMap<String, (String, String)> {
     let conn = db.conn_pool().get().expect("connection");
     let mut stmt = conn
-        .prepare("SELECT id, name, body FROM entities")
+        .prepare("SELECT id, name, coalesce(docstring, '') || body FROM entities")
         .expect("prepare");
     stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))
         .expect("query entities")
@@ -97,10 +97,10 @@ async fn run(incremental: bool) {
     let provider = MockEmbeddingProvider::new();
     let vectors: Vec<(EntityId, Vec<f32>)> = before
         .iter()
-        .map(|(id, (_, body))| {
+        .map(|(id, (_, text))| {
             (
                 id.parse().expect("entity ids are UUIDs"),
-                provider.generate_embedding(body).expect("mock embedding"),
+                provider.generate_embedding(text).expect("mock embedding"),
             )
         })
         .collect();
@@ -111,12 +111,13 @@ async fn run(incremental: bool) {
     assert_eq!(ids_with_vectors(&store).len(), before.len());
     drop(store);
 
-    // Change the body of `a`, and add a comment after the last definition.
-    std::fs::write(
-        &file,
-        SOURCE.replacen("return 1", "return 10", 1) + "\n# a comment\n",
-    )
-    .expect("edit the source");
+    // Change the body of `a` and what is said of `m`, whose class it changes
+    // with, and add a comment after the last definition.
+    let edited =
+        SOURCE
+            .replacen("return 1", "return 10", 1)
+            .replacen("# Three.", "# The third.", 1);
+    std::fs::write(&file, edited + "\n# a comment\n").expect("edit the source");
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
     std::fs::OpenOptions::new()
         .write(true)
@@ -131,30 +132,32 @@ async fn run(incremental: bool) {
     let store = database(&db);
     let after = entities(&store);
     let with_vectors = ids_with_vectors(&store);
-    assert!(
-        !with_vectors.contains(&id_named(&after, "a")),
-        "`a` changed and lost its vector"
-    );
+    for changed in ["a", "m"] {
+        assert!(
+            !with_vectors.contains(&id_named(&after, changed)),
+            "`{changed}` changed and lost its vector"
+        );
+    }
     assert!(
         with_vectors.contains(&id_named(&after, "b")),
         "`b` is unchanged and keeps its vector"
     );
-    for (id, (name, body)) in &after {
-        let unchanged = before.get(id).is_some_and(|(_, old)| old == body);
+    for (id, (name, text)) in &after {
+        let unchanged = before.get(id).is_some_and(|(_, old)| old == text);
         assert_eq!(
             with_vectors.contains(id),
             unchanged,
-            "{name}: a vector must remain exactly when the body is unchanged"
+            "{name}: a vector must remain exactly when the text is unchanged"
         );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_incremental_reindex_drops_only_the_vectors_of_changed_bodies() {
+async fn an_incremental_reindex_drops_only_the_vectors_of_changed_texts() {
     run(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_reindex_drops_only_the_vectors_of_changed_bodies() {
+async fn a_full_reindex_drops_only_the_vectors_of_changed_texts() {
     run(false).await;
 }

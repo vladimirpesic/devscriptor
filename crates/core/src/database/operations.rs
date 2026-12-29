@@ -452,17 +452,20 @@ pub async fn batch_insert_parsed_files(
                     delete_edges_derived_from_file(tx, std::slice::from_ref(file_path_str))?;
                 }
 
-                // On a re-index, the body each entity had, to tell which changed.
-                let old_bodies: std::collections::HashMap<String, String> =
-                    if reindex_root.is_some() {
-                        let mut stmt =
-                            tx.prepare_cached("SELECT id, body FROM entities WHERE file_path = ?1")?;
-                        stmt.query_map([file_path_str], |row| Ok((row.get(0)?, row.get(1)?)))?
-                            .collect::<rusqlite::Result<_>>()?
-                    } else {
-                        std::collections::HashMap::new()
-                    };
-                let mut changed_bodies: Vec<String> = Vec::new();
+                // On a re-index, the text each entity had, to tell which changed.
+                type Text = (String, Option<String>);
+                let old_texts: std::collections::HashMap<String, Text> = if reindex_root.is_some() {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT id, body, docstring FROM entities WHERE file_path = ?1",
+                    )?;
+                    stmt.query_map([file_path_str], |row| {
+                        Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let mut changed: Vec<String> = Vec::new();
 
                 file_stmt.execute(rusqlite::params![
                     file_info.id.to_string(),
@@ -489,8 +492,10 @@ pub async fn batch_insert_parsed_files(
                         );
                     }
 
-                    if old_bodies.get(&id).is_some_and(|old| *old != body) {
-                        changed_bodies.push(id.clone());
+                    if old_texts.get(&id).is_some_and(|(old_body, old_docstring)| {
+                        *old_body != body || old_docstring.as_deref() != entity.docstring()
+                    }) {
+                        changed.push(id.clone());
                     }
 
                     let name_tokens =
@@ -513,13 +518,13 @@ pub async fn batch_insert_parsed_files(
                     ])?;
                 }
 
-                // A vector embeds its entity's body; once the body changes it
-                // describes code that is gone. Dropping it makes the entity
+                // A vector embeds its entity's body and documentation; once either
+                // changes it describes code that is gone. Dropping it makes the entity
                 // count as unembedded, so it is embedded again on demand or by
                 // the next embed run. Unchanged entities keep theirs: their ids
                 // are stable, so their vectors still match.
                 if let Some(stmt) = vector_delete.as_mut() {
-                    for id in &changed_bodies {
+                    for id in &changed {
                         let _ = stmt.execute([id]);
                     }
                 }

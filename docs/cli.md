@@ -323,7 +323,7 @@ devscriptor search <QUERY> [OPTIONS]
 | --- | --- | --- |
 | `-s, --search-type` | `symbol` | `symbol` (any entity whose name contains the query), `function` / `class` (that kind only), `semantic` (the hybrid search of [`find-similar`](#find-similar)) |
 | `-l, --limit` | 20 | Maximum results |
-| `-o, --output` | `text` | `text` (`markdown` prints the same), or `json`: an array of hits, each `{"name", "type", "file", "line", "end_line", "language"}`, plus `"score"` (relevance in `[0, 1]`) for `-s semantic` and `"fallback": true` when that search fell back to keywords |
+| `-o, --output` | `text` | `text` (`markdown` prints the same), or `json`: an array of hits, each `{"name", "type", "file", "line", "end_line", "language"}`, plus `"docstring"` (the first paragraph of the comments above it, at most 200 characters) where there is one, `"score"` (relevance in `[0, 1]`) for `-s semantic` and `"fallback": true` when that search fell back to keywords |
 
 **Examples:**
 

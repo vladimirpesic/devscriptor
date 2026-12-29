@@ -32,9 +32,13 @@ fn body_preview(body: &str) -> String {
     }
 }
 
-/// Print `preview`, which starts at line `first` of its file, under its
-/// result: each line indented and numbered as in the file.
-fn print_preview(preview: &str, first: u32) {
+/// Print under a result what the comments above it say (`docstring`) and
+/// `preview`, which starts at line `first` of its file: each line of it
+/// indented and numbered as in the file.
+fn print_preview(docstring: Option<&str>, preview: &str, first: u32) {
+    if let Some(docstring) = docstring {
+        println!("     {docstring}");
+    }
     if preview.is_empty() {
         println!("     <no preview>");
     }
@@ -61,7 +65,11 @@ fn print_entities(entities: &[Entity]) {
             entity.file_path(),
             loc.start_line,
         );
-        print_preview(&body_preview(entity.body()), loc.start_line);
+        print_preview(
+            entity.doc_summary().as_deref(),
+            &body_preview(entity.body()),
+            loc.start_line,
+        );
     }
 }
 
@@ -91,7 +99,11 @@ fn print_semantic_results(results: &[SemanticResult]) {
             r.file_path,
             r.start_line,
         );
-        print_preview(r.body_preview.as_deref().unwrap_or_default(), r.start_line);
+        print_preview(
+            r.docstring.as_deref(),
+            r.body_preview.as_deref().unwrap_or_default(),
+            r.start_line,
+        );
     }
 }
 
@@ -108,6 +120,9 @@ struct JsonHit {
     line: u32,
     end_line: u32,
     language: String,
+    /// The first paragraph of the comments above it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docstring: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f64>,
     /// Semantic results that came from the keyword fallback (no model).
@@ -125,6 +140,7 @@ impl From<&Entity> for JsonHit {
             line: location.start_line,
             end_line: location.end_line,
             language: entity.language().to_string(),
+            docstring: entity.doc_summary(),
             score: None,
             fallback: false,
         }
@@ -140,6 +156,7 @@ impl From<&SemanticResult> for JsonHit {
             line: result.start_line,
             end_line: result.end_line,
             language: result.language.clone(),
+            docstring: result.docstring.clone(),
             score: Some(result.similarity),
             fallback: result.fallback,
         }
@@ -292,6 +309,7 @@ mod tests {
             line: 4,
             end_line: 5,
             language: "python".into(),
+            docstring: Some("The price after a discount.".into()),
             score: Some(1.0),
             fallback: false,
         };
@@ -300,15 +318,17 @@ mod tests {
         assert_eq!(value["type"], "function");
         assert_eq!(value["file"], "/p/pricing.py");
         assert_eq!(value["line"], 4);
+        assert_eq!(value["docstring"], "The price after a discount.");
         assert_eq!(value["score"], 1.0);
         assert!(value.get("fallback").is_none());
 
-        let keyword = JsonHit { score: None, ..hit };
-        assert!(
-            serde_json::to_value(&keyword)
-                .unwrap()
-                .get("score")
-                .is_none()
-        );
+        let keyword = JsonHit {
+            docstring: None,
+            score: None,
+            ..hit
+        };
+        let value = serde_json::to_value(&keyword).unwrap();
+        assert!(value.get("score").is_none());
+        assert!(value.get("docstring").is_none());
     }
 }

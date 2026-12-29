@@ -32,7 +32,7 @@ async fn scanned_project() -> (CoreModule, TempDir) {
     std::fs::write(
         dir.path().join("thresholds.py"),
         "MAX_SAFE_CELSIUS_CENTI = 8500\n\n\nclass ReadingGuard:\n    \
-         def is_unsafe(self, centi):\n        return centi > MAX_SAFE_CELSIUS_CENTI\n",
+         # Too hot to run.\n    def is_unsafe(self, centi):\n        return centi > MAX_SAFE_CELSIUS_CENTI\n",
     )
     .expect("write");
 
@@ -99,19 +99,16 @@ async fn an_explicit_entity_type_still_filters() {
 }
 
 /// Each match carries its lines, so it can be cited as `file:line` without
-/// reading the file. Results named only the file, and agents counting lines
-/// by hand to cite a match got them wrong.
+/// reading the file, and from `semantic_search` what the comment above it says.
 #[tokio::test]
 async fn search_results_carry_the_lines_of_each_match() {
     let (module, _dir) = scanned_project().await;
 
-    for (tool, args) in [
-        (
-            "semantic_search",
-            json!({ "query": "is_unsafe", "limit": 10 }),
-        ),
-        ("fuzzy_search", json!({ "query": "is_unsafe", "limit": 10 })),
+    for (tool, docstring) in [
+        ("semantic_search", json!("Too hot to run.")),
+        ("fuzzy_search", json!(null)),
     ] {
+        let args = json!({ "query": "is_unsafe", "limit": 10 });
         let out: serde_json::Value = serde_json::from_str(&text(
             module.handle_tool(tool, Some(args)).await.expect(tool),
         ))
@@ -120,8 +117,9 @@ async fn search_results_carry_the_lines_of_each_match() {
             .as_array()
             .and_then(|results| results.iter().find(|r| r["name"] == "is_unsafe"))
             .unwrap_or_else(|| panic!("{tool} did not find is_unsafe: {out}"));
-        assert_eq!(hit["start_line"], 5, "{tool}: {hit}");
-        assert_eq!(hit["end_line"], 6, "{tool}: {hit}");
+        assert_eq!(hit["start_line"], 6, "{tool}: {hit}");
+        assert_eq!(hit["end_line"], 7, "{tool}: {hit}");
+        assert_eq!(hit["docstring"], docstring, "{tool}: {hit}");
     }
 }
 

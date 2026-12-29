@@ -9,6 +9,9 @@ pub const MAX_NAME_LENGTH: usize = 255;
 /// Maximum body length for cleaning — bodies larger than this are truncated.
 pub const MAX_BODY_LENGTH: usize = 100_000; // 100KB
 
+/// Maximum length of what the comments above an entity say.
+pub const MAX_DOCSTRING_LENGTH: usize = 10_000; // 10KB
+
 /// Hard body length limit for validation — entities exceeding this are rejected.
 pub const MAX_BODY_HARD_LIMIT: usize = 1_000_000; // 1MB
 

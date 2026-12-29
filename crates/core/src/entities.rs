@@ -384,6 +384,8 @@ pub struct Module {
     pub exports: Option<serde_json::Value>,
     /// Imported modules
     pub imports: Option<Vec<String>>,
+    /// Documentation string
+    pub docstring: Option<String>,
     /// Creation timestamp
     pub created_at: OffsetDateTime,
     /// Last update timestamp
@@ -423,6 +425,8 @@ pub struct Namespace {
     pub location: SourceLocation,
     /// Programming language
     pub language: String,
+    /// Documentation string
+    pub docstring: Option<String>,
     /// Creation timestamp
     pub created_at: OffsetDateTime,
     /// Last update timestamp
@@ -1258,6 +1262,36 @@ macro_rules! match_entity {
     };
 }
 
+/// The longest [`Entity::doc_summary`], in characters.
+const MAX_SUMMARY_CHARS: usize = 200;
+
+/// [`match_entity`] for what a comment can document: all but the use of a
+/// decorator and a section of a document, for which it gives `$other`.
+macro_rules! match_documented {
+    ($value:expr, $var:ident => $body:expr, $other:expr) => {
+        match $value {
+            Entity::Function($var) => $body,
+            Entity::Class($var) => $body,
+            Entity::Table($var) => $body,
+            Entity::Struct($var) => $body,
+            Entity::Enum($var) => $body,
+            Entity::Interface($var) => $body,
+            Entity::Trait($var) => $body,
+            Entity::Module($var) => $body,
+            Entity::Namespace($var) => $body,
+            Entity::Constant($var) => $body,
+            Entity::TypeAlias($var) => $body,
+            Entity::Union($var) => $body,
+            Entity::Macro($var) => $body,
+            Entity::Component($var) => $body,
+            Entity::Contract($var) => $body,
+            Entity::Extension($var) => $body,
+            Entity::Index($var) => $body,
+            Entity::Decorator(_) | Entity::Section(_) => $other,
+        }
+    };
+}
+
 impl Entity {
     /// Get entity ID
     #[must_use]
@@ -1294,6 +1328,31 @@ impl Entity {
     #[must_use]
     pub fn body(&self) -> &str {
         match_entity!(self, e => &e.body)
+    }
+
+    /// What the comments above the entity say, if anything
+    #[must_use]
+    pub fn docstring(&self) -> Option<&str> {
+        match_documented!(self, e => e.docstring.as_deref(), None)
+    }
+
+    /// The first paragraph of [`Self::docstring`] on one line, at most
+    /// [`MAX_SUMMARY_CHARS`] of it: what an answer that names many entities
+    /// says of each.
+    #[must_use]
+    pub fn doc_summary(&self) -> Option<String> {
+        let paragraph = self.docstring()?.split("\n\n").next()?;
+        let words: Vec<&str> = paragraph.split_whitespace().collect();
+        let line = words.join(" ");
+        Some(match line.char_indices().nth(MAX_SUMMARY_CHARS) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line,
+        })
+    }
+
+    /// Set what the comments above the entity say
+    pub fn set_docstring(&mut self, docstring: Option<String>) {
+        match_documented!(self, e => e.docstring = docstring, ());
     }
 
     /// Get entity type string for database storage
