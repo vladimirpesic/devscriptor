@@ -84,6 +84,7 @@ configuration, the database, disk space and memory.
 | [Language servers](docs/lsp.md) | Detection, installation, lifecycle and configuration of the 21 language servers |
 | [Language server prerequisites](docs/lsp-servers.md) | What each language server needs to run |
 | [Context Graph](docs/context-graph.md) | Long-term notes for agents: tools, CLI, search, pruning |
+| [Accuracy](docs/accuracy.md) | How much of the graph is right, measured on real projects, and when to ask a language server |
 | [Watcher](docs/watcher.md) | How the index follows file changes |
 | [Architecture](docs/architecture.md) | The crates, the pipeline, the relationship graph, search, the database and the server processes |
 | [Performance](docs/performance.md) | Memory and throughput: two-phase indexing, the embedding tuner, the database layer |

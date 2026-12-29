@@ -586,7 +586,8 @@ asking for a kind (`called_by` included) gives the edges of that kind. An edge
 with `"ambiguous": true` is one of several equally good resolutions of a name,
 such as a call of a method on a value whose type no file tells: the call is
 linked to each of them (up to three, in a fixed order) rather than to one picked
-arbitrarily, so treat it as a possible target, not a certain one. The field is
+arbitrarily, so treat it as a possible target, not a certain one
+([Accuracy](accuracy.md) says how often it is the right one). The field is
 absent when the edge's target is the only definition that fits, or when one of
 the source's references to it is certain; the lines of the others are then in
 `ambiguous_lines`, not in `lines`.

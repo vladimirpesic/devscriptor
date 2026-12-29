@@ -121,7 +121,8 @@ toolchains the runner has ([Accuracy](#accuracy)).
 
 ## Accuracy
 
-Two checks say how much of what the index holds is right, and how much it misses.
+Two checks say how much of what the index holds is right, and how much it misses. What
+they measure is in [Accuracy](accuracy.md).
 
 **Labeled programs.** `crates/core/tests/accuracy/<language>/` holds the same shop
 written by hand for each of the 27 parsers, with what every line declares, calls,
