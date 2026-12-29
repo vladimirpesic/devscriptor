@@ -23,6 +23,7 @@ pub mod scan;
 pub mod search;
 #[cfg(feature = "mcp")]
 pub mod serve;
+pub mod shared_notes;
 pub mod template;
 pub mod user_templates;
 pub mod validate;

@@ -117,6 +117,13 @@ others, and agents read them. Whoever can write to the folder can give every age
 the team a text to read, as whoever can commit to the repository can with a comment:
 share notes only with people you trust with the code.
 
+A repository can bring notes, too, in `.devscriptor/notes`. They are not used, and no answer
+to an agent quotes them, until you approve them with `devscriptor context share`, which shows
+their titles first and, with `--dry-run`, their text. The approval is kept in
+`<config>/devscriptor/shared-notes.json`, outside every repository, and no MCP tool writes
+there. It is given to the folder, not to its contents of the day: notes that arrive later with
+a pull, or with a branch you check out, are used without another question.
+
 What the folder's files can do ends at the notes. A file is read only if it begins as one
 of notes, its size and hash are right and it is no larger than 64 MiB; its contents are
 merged in the copy, a database of its own; and from there only the columns of notes and

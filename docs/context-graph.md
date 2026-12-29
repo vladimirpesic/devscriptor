@@ -34,7 +34,8 @@ module?" alongside the structural code graph.
   `devscriptor context` CLI. Nothing is written to the Context Graph
   automatically during a `scan`.
 - Notes stay on your machine unless you [share them](#sharing-notes) through a
-  folder of your choice.
+  folder of your choice, and notes that come with a repository are not used until you
+  [approve them](#notes-that-come-with-a-repository).
 
 ## Storage & Schema
 
@@ -47,7 +48,7 @@ Six tables back the Context Graph:
 | `context_entity_links` | Links from a note to concrete code entities (by type/id/name/file) |
 | `context_concept_links` | Links from a note to abstract concepts/modules/patterns |
 | `note_vectors` | The notes' embeddings for semantic search (a `vec0` table, keyed by note id, with a hash of the text each was embedded from) |
-| `context_shares` | The folders notes are shared through: the projects, and the [copy](#how-it-works-underneath) of their notes |
+| `context_shares` | The folders that notes of this database are shared through: the projects, and the [copy](#how-it-works-underneath) of their notes |
 
 ## Note Anatomy
 
@@ -154,7 +155,7 @@ devscriptor context <SUBCOMMAND>
 | `prune [--max-age-days <N>] [--dry-run]` | Archive active notes not updated in N days (default 90), and delete notes archived for more than twice that. |
 | `entity <ENTITY_TYPE>` | List notes linked to a given entity type. |
 | `concept <CONCEPT>` | List notes linked to a concept. |
-| `share <FOLDER> [--project <DIR>] [--all]` | [Share](#sharing-notes) a project's notes through a folder. `--project` defaults to the scanned project that holds the working directory, else that directory. |
+| `share [<FOLDER>] [--project <DIR>] [--all] [--yes \| --dry-run]` | [Share](#sharing-notes) a project's notes through a folder, `.devscriptor/notes` in the project by default. Asks before it uses notes that the folder holds; `--dry-run` only shows them. |
 | `unshare [<FOLDER or DIR>]` | Stop sharing through a folder, or a project's notes (default: the project in the working directory). |
 | `sync` | Exchange shared notes now, and say what that did. |
 
@@ -234,34 +235,60 @@ deleted. Two independent limits apply:
 ## Sharing Notes
 
 A team, or one person with several machines, can work with the same notes. They go
-through a folder that everyone reaches: on a network drive, in one that a file
-synchronizer keeps in step (Syncthing, Nextcloud, Dropbox, …), or in the repository
-itself, committed with the code. Devscriptor needs no server or account for it and
-makes no network call: it reads and writes files in that folder.
+through a folder that everyone reaches: in the repository, committed with the code; on a
+network drive; or in one that a file synchronizer keeps in step (Syncthing, Nextcloud,
+Dropbox, …). Devscriptor needs no server or account for it and makes no network call: it
+reads and writes files in that folder.
 
 ```bash
-# Each person, in the project
-devscriptor context share /mnt/team/shop-notes
+# In the project, once on each machine
+devscriptor context share                        # through .devscriptor/notes in the repository
+devscriptor context share /mnt/team/shop-notes   # or through a folder of your choice
 ```
 
-The folder is new or empty the first time, and the same one for everyone after
-that. From then on the notes of the project are exchanged whenever they are used:
-the `context` commands and the MCP tools read what the others wrote before they
-answer, and hand over what they change. A tool looks at the folder at most every 10
-seconds and waits for it at most 2, so a slow drive does not hold up an agent.
+The folder is new or empty the first time, and the same one for everyone after that. In
+the repository it is committed, pushed and pulled like the code: the files in it never
+conflict.
 
-> `devscriptor mcp` keeps its notes in the per-user `default.db`, not in the
-> project's `devscriptor.db`. To share the notes agents write, name that database:
-> `devscriptor --database ~/.local/share/devscriptor/default.db context share <FOLDER>`
-> (its place on [macOS and Windows](privacy.md#where-data-is-stored)). `share` says
-> so when it was given another. A running server follows without a restart.
+From then on the notes of the project are exchanged whenever they are used: the `context`
+commands and the MCP tools read what the others wrote before they answer, and hand over
+what they change. A tool looks at the folder at most every 10 seconds and waits for it at
+most 2, so a slow drive does not hold up an agent. `devscriptor context sync` does it at
+once, which is useful before a commit and after a pull.
+
+What you share is said once for the machine, in
+`<config>/devscriptor/shared-notes.json`, and every database that holds the project
+follows it, without a restart: the project's `devscriptor.db`, the per-user `default.db`
+in which the MCP server keeps the notes of agents, and any made later. `share`, `unshare`
+and `sync` cover those two at once, and need neither to exist.
+
+### Notes that come with a repository
+
+A repository you clone can bring notes in `.devscriptor/notes`. Agents read notes as
+knowledge about the project, so Devscriptor uses none of them until you say so: the
+`context` commands say on stderr that they are there, and `search_context`,
+`get_related_context` and `get_context_statistics` in a `notice`, which quotes nothing of
+them.
+
+```bash
+devscriptor context share --dry-run   # show the notes the folder holds; use and share nothing
+devscriptor context share             # show their titles, ask, then use and share them
+```
+
+`share` asks for every folder that holds notes when you begin to share through it, wherever
+it is. Where nobody can answer, it fails, unless `--yes` answers in advance. No MCP tool can
+approve them. Control characters and characters that hide or reorder text are spelled out
+(`\u{202e}`), so what you read is what an agent would.
+
+Approving a folder approves what is written to it later, too, by whoever can: with a pull,
+or with the checkout of a branch that someone else wrote.
 
 ### What is shared
 
 - **The notes of one project**, with their links, in every status. A database can
   hold several projects, and each is shared, or not, on its own. Notes that do not
-  say which project they are of are shared when the database holds no other one or
-  when they link one of its files; `share` counts the rest, and `--all` shares them.
+  say which project they are of are shared when the database holds that project only
+  or when they link one of its files; `share` counts the rest, and `--all` shares them.
 - **File paths relative to the project**, so that a link leads to the right file in
   everyone's checkout. The path of a file outside it is shared as it is.
 - **Not the code index**, nor embeddings: each machine has the index of its own
@@ -282,7 +309,9 @@ files meet, everyone ends with the same notes, in whatever order they arrive:
 - Ending it with `unshare` leaves every note where it is, here and with the others.
 
 A database restored from a backup, or copied to another machine, deletes nothing: it
-is recognized, and reads the shared notes anew.
+is recognized, and reads the shared notes anew. The same goes for a folder in the
+repository when you check out another commit: notes that it does not have stay in the
+database, and the machine writes its own to the folder again.
 
 ### Whom to share with
 

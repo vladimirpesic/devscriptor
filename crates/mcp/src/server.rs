@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use devscriptor_core::analysis::api::AnalysisApi;
 use devscriptor_core::config::ProjectConfig;
-use devscriptor_core::context_graph::{ContextConfig, ContextGraphManager};
+use devscriptor_core::context_graph::{ContextConfig, ContextGraphManager, ShareList};
 use devscriptor_core::database::{Database, DatabaseConfig};
 use devscriptor_core::embeddings::{EmbeddingConfig, EmbeddingService};
 use devscriptor_core::pipeline::{CodebasePipeline, PipelineConfig, ScanScope};
@@ -345,6 +345,14 @@ impl DevscriptorServerState {
             other_projects: Mutex::new(HashMap::new()),
             freshness_budget: crate::freshness::budget_from_env(),
         })
+    }
+
+    /// Share notes as `list` says, the user's for a server that agents use;
+    /// without one, none are.
+    #[must_use]
+    pub fn sharing_as(mut self, list: Option<ShareList>) -> Self {
+        self.context_manager = self.context_manager.sharing_as(list);
+        self
     }
 
     /// Wait at most `budget` for an answer's changed files to be re-indexed,

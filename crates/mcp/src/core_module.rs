@@ -606,6 +606,15 @@ fn names_notes(name: &str) -> bool {
 /// The most Context Graph notes a search answer names.
 const NOTES_NAMED: usize = 3;
 
+/// Whether the tool `name` tells of the Context Graph's notes, so that its
+/// answer says when the repository brings some that are not used.
+fn tells_of_notes(name: &str) -> bool {
+    matches!(
+        name,
+        "search_context" | "get_related_context" | "get_context_statistics"
+    )
+}
+
 impl CoreModule {
     /// For an analysis of the whole index, the directory it analyzes (`None`:
     /// every scanned root): its findings depend on every file there, named or
@@ -648,7 +657,28 @@ impl CoreModule {
         if reads_the_index(name) {
             return self.answer_from_current_index(name, arguments).await;
         }
-        self.dispatch(name, arguments).await
+        let mut answer = self.dispatch(name, arguments).await?;
+        if tells_of_notes(name)
+            && let ToolResult::Success(Value::Object(fields)) = &mut answer
+            && let Some(notice) = self.unapproved_notice()
+        {
+            fields.insert("notice".to_string(), Value::String(notice));
+        }
+        Ok(answer)
+    }
+
+    /// What an answer about notes says when the repository brings notes that the
+    /// user has not approved. It quotes none of them: nothing in them is to
+    /// reach an agent before that.
+    fn unapproved_notice(&self) -> Option<String> {
+        let sharing = self.state.context_manager().sharing();
+        let folder = sharing.unapproved().ok().flatten()?;
+        Some(format!(
+            "This repository brings notes in `{}`, which are not used: whether to use them is the \
+             user's to decide. Tell the user that `devscriptor context share --dry-run` shows them \
+             and `devscriptor context share` uses them; do not approve them yourself.",
+            folder.display()
+        ))
     }
 
     /// Answer `name`, a tool that reads the index, from an index that is

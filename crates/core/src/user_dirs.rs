@@ -13,7 +13,8 @@
 
 use std::path::PathBuf;
 
-/// The configuration folder: templates, trusted `devscriptor-lsp.toml` files.
+/// The configuration folder: templates, trusted `devscriptor-lsp.toml` files,
+/// the folders notes are shared through.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
     xdg("XDG_CONFIG_HOME").or_else(dirs::config_dir)

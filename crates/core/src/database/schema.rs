@@ -339,15 +339,12 @@ pub fn add_missing_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Empty the index of a database written with another schema version, in one
-/// transaction, before [`create_tables`] makes its tables again: drop the
-/// [`INDEX_TABLES`] when the database holds an index whose `metadata` does not
-/// name [`SCHEMA_VERSION`]. A scan builds the index again; the Context Graph's
-/// notes are kept. Returns whether the index was dropped.
+/// Whether the database holds an index whose `metadata` does not name
+/// [`SCHEMA_VERSION`].
 ///
 /// # Errors
-/// Returns an error if a statement fails; nothing is changed then.
-pub fn drop_index_of_other_version(conn: &Connection) -> Result<bool> {
+/// Returns an error if a statement fails.
+pub fn holds_other_version(conn: &Connection) -> Result<bool> {
     let exists = |name: &str| -> Result<bool> {
         Ok(conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -365,13 +362,23 @@ pub fn drop_index_of_other_version(conn: &Connection) -> Result<bool> {
     } else {
         None
     };
-    let current = SCHEMA_VERSION.to_string();
-    let other_version = match version {
-        Some(version) => version != current,
+    match version {
+        Some(version) => Ok(version != SCHEMA_VERSION.to_string()),
         // No version: a new database, or one written before any was recorded.
-        None => exists("entities")?,
-    };
-    if !other_version {
+        None => exists("entities"),
+    }
+}
+
+/// Empty the index of a database written with another schema version
+/// ([`holds_other_version`]), in one transaction, before [`create_tables`]
+/// makes its tables again: drop the [`INDEX_TABLES`]. A scan builds the index
+/// again; the Context Graph's notes are kept. Returns whether the index was
+/// dropped.
+///
+/// # Errors
+/// Returns an error if a statement fails; nothing is changed then.
+pub fn drop_index_of_other_version(conn: &Connection) -> Result<bool> {
+    if !holds_other_version(conn)? {
         return Ok(false);
     }
     // SQLite deletes a dropped table's rows first, and checks the foreign keys

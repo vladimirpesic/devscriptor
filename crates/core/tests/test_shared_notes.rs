@@ -9,14 +9,16 @@ use std::sync::Arc;
 
 use devscriptor_core::context_graph::{
     ConceptLinkSpec, ContextConfig, ContextGraphManager, ContextNote, EntityLinkSpec, NoteSharing,
-    NoteType, Synced, copies_of,
+    NoteType, ShareList, Synced, copies_of, notes_in, repository_folder,
 };
 use devscriptor_core::database::{Database, DatabaseConfig};
 use tempfile::TempDir;
 
-/// A machine: an index, and a checkout of the project.
+/// A machine: an index, a checkout of the project and the user's list of what
+/// is shared, beside the index.
 struct Machine {
     manager: ContextGraphManager,
+    list: ShareList,
     database: PathBuf,
     project: PathBuf,
 }
@@ -37,9 +39,12 @@ impl Machine {
             ..DatabaseConfig::default()
         })
         .unwrap();
+        let list = ShareList::at(list_beside(database));
         Self {
             manager: ContextGraphManager::new(Arc::new(opened), ContextConfig::default())
-                .in_workspace(Some(&project)),
+                .in_workspace(Some(&project))
+                .sharing_as(Some(list.clone())),
+            list,
             database: database.to_path_buf(),
             project,
         }
@@ -53,6 +58,9 @@ impl Machine {
         let database = home.join("index.db");
         self.sql("PRAGMA wal_checkpoint(TRUNCATE)");
         std::fs::copy(&self.database, &database).unwrap();
+        if list_beside(&self.database).exists() {
+            std::fs::copy(list_beside(&self.database), list_beside(&database)).unwrap();
+        }
         if with_copy {
             for copy in copies_of(&self.database) {
                 let name = copy.file_name().unwrap().to_string_lossy().into_owned();
@@ -66,11 +74,8 @@ impl Machine {
         self.manager.sharing()
     }
 
-    async fn share(&self, folder: &Path) {
-        self.sharing()
-            .share(folder, &self.project, false)
-            .await
-            .unwrap();
+    fn share(&self, folder: &Path) {
+        self.list.share(folder, &self.project).unwrap();
     }
 
     async fn sync(&self) -> Synced {
@@ -146,6 +151,10 @@ impl Machine {
     }
 }
 
+fn list_beside(database: &Path) -> PathBuf {
+    database.with_file_name("shared-notes.json")
+}
+
 /// Machines that share the notes of the project through one folder.
 struct Team {
     place: TempDir,
@@ -153,13 +162,13 @@ struct Team {
     machines: Vec<Machine>,
 }
 
-async fn team(names: &[&str]) -> Team {
+fn team(names: &[&str]) -> Team {
     let place = TempDir::new().unwrap();
     let folder = place.path().join("shared");
     let mut machines = Vec::new();
     for name in names {
         let machine = Machine::new(&place, name);
-        machine.share(&folder).await;
+        machine.share(&folder);
         machines.push(machine);
     }
     Team {
@@ -206,7 +215,7 @@ impl Team {
 
 #[tokio::test]
 async fn a_note_arrives_with_its_links() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -257,7 +266,7 @@ async fn a_note_arrives_with_its_links() {
 
 #[tokio::test]
 async fn changes_made_apart_all_hold() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -281,7 +290,7 @@ async fn changes_made_apart_all_hold() {
 
 #[tokio::test]
 async fn notes_of_other_projects_stay() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -333,23 +342,23 @@ async fn notes_that_do_not_say_their_project_are_shared_when_it_is_clear() {
          {:?}]', '')",
         ann.project.to_string_lossy()
     ));
-    let (_, left) = ann
-        .sharing()
-        .share(&folder, &ann.project, false)
-        .await
-        .unwrap();
-    assert_eq!((left, shared().as_str()), (2, "Linked"));
+    ann.share(&folder);
+    let left = ann.sharing().claim(&ann.project, false).await.unwrap();
+    assert_eq!((left, shared().as_str()), (Some(2), "Linked"));
     // Without, all are this one's; and when they are said to be.
-    let (_, left) = ann
-        .sharing()
-        .share(&folder, &ann.project, true)
-        .await
-        .unwrap();
-    assert_eq!((left, shared().as_str()), (0, "Elsewhere,Linked,Unlinked"));
+    let left = ann.sharing().claim(&ann.project, true).await.unwrap();
+    assert_eq!(
+        (left, shared().as_str()),
+        (Some(0), "Elsewhere,Linked,Unlinked")
+    );
 
     let bob = Machine::new(&place, "bob");
-    bob.sql("INSERT INTO context_notes (note_type, title, content) VALUES ('adr', 'Old', 'x')");
-    bob.share(&folder).await;
+    bob.sql(&format!(
+        "INSERT INTO context_notes (note_type, title, content) VALUES ('adr', 'Old', 'x');
+         INSERT INTO metadata (key, value, updated_at) VALUES ('indexed_roots', '[{:?}]', '')",
+        bob.project.to_string_lossy()
+    ));
+    bob.share(&folder);
     ann.sync().await;
     bob.sync().await;
     assert_eq!(bob.titles(), ["Elsewhere", "Linked", "Old", "Unlinked"]);
@@ -357,7 +366,7 @@ async fn notes_that_do_not_say_their_project_are_shared_when_it_is_clear() {
 
 #[tokio::test]
 async fn a_link_by_an_id_names_what_it_links() {
-    let team = team(&["ann"]).await;
+    let team = team(&["ann"]);
     let ann = &team.machines[0];
     ann.sql("INSERT INTO files VALUES ('f-1', '/shop/a.rs', 'rust', 0, 0, '', '', '', '')");
     ann.sql(
@@ -393,7 +402,7 @@ async fn the_same_note_on_two_machines_is_one() {
     bob.add("Bob's").await;
     let folder = place.path().join("shared");
     for machine in [&ann, &bob, &ann] {
-        machine.share(&folder).await;
+        machine.share(&folder);
         machine.sync().await;
     }
     assert_eq!(ann.titles(), ["Bob's", "Old", "Older"]);
@@ -407,7 +416,7 @@ async fn the_same_note_on_two_machines_is_one() {
 
 #[tokio::test]
 async fn a_restored_index_deletes_nothing() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -436,7 +445,7 @@ async fn a_restored_index_deletes_nothing() {
     team.settle().await;
     backup.sync().await;
     assert_eq!(bob.titles(), ["Fourth", "Second", "Third"]);
-    empty.share(&team.folder).await;
+    empty.share(&team.folder);
     empty.sync().await;
     for machine in [ann, &backup, &whole_backup, &empty] {
         assert_eq!(machine.notes(), bob.notes());
@@ -447,7 +456,7 @@ async fn a_restored_index_deletes_nothing() {
 
 #[tokio::test]
 async fn an_index_whose_copy_is_gone_deletes_nothing() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -475,7 +484,7 @@ async fn an_index_whose_copy_is_gone_deletes_nothing() {
 /// or the folder at a state before it, and the rest at one after.
 #[tokio::test]
 async fn an_interrupted_synchronization_is_made_good() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -519,7 +528,7 @@ async fn an_interrupted_synchronization_is_made_good() {
 
 #[tokio::test]
 async fn a_folder_that_is_away_changes_nothing() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -544,14 +553,14 @@ async fn a_folder_that_is_away_changes_nothing() {
     }
     ann.sync().await;
     let carl = Machine::new(&team.place, "carl");
-    carl.share(&team.folder).await;
+    carl.share(&team.folder);
     carl.sync().await;
     assert_eq!(carl.titles(), ["Here", "Meanwhile"]);
 }
 
 #[tokio::test]
 async fn the_files_stay_few_and_say_nothing_deleted() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -573,14 +582,14 @@ async fn the_files_stay_few_and_say_nothing_deleted() {
     assert!(!team.says("Passphrase"));
     assert_eq!(ann.titles().len(), 40);
     let carl = Machine::new(&team.place, "carl");
-    carl.share(&team.folder).await;
+    carl.share(&team.folder);
     carl.sync().await;
     assert_eq!(carl.notes(), ann.notes());
 }
 
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_named_and_the_rest_is_read() {
-    let team = team(&["ann", "bob", "carl"]).await;
+    let team = team(&["ann", "bob", "carl"]);
     let [ann, bob, carl] = &team.machines[..] else {
         unreachable!()
     };
@@ -602,7 +611,7 @@ async fn a_file_that_cannot_be_read_is_named_and_the_rest_is_read() {
 
 #[tokio::test]
 async fn ending_it_leaves_every_note() {
-    let team = team(&["ann", "bob"]).await;
+    let team = team(&["ann", "bob"]);
     let [ann, bob] = &team.machines[..] else {
         unreachable!()
     };
@@ -611,13 +620,13 @@ async fn ending_it_leaves_every_note() {
     team.settle().await;
     // The notes of a project are shared through one folder.
     let other = team.place.path().join("other");
-    let refused = ann.sharing().share(&other, &ann.project, false).await;
+    let refused = ann.list.share(&other, &ann.project);
     assert!(refused.is_err() && !other.exists());
 
-    let ended = ann.sharing().unshare(&ann.project).await.unwrap();
+    let ended = ann.list.unshare(&ann.project).unwrap();
     assert_eq!(ended.len(), 1);
-    assert_eq!(copies_of(&ann.database), [] as [PathBuf; 0]);
     assert!(ann.sharing().shares().await.unwrap().is_empty());
+    assert_eq!(copies_of(&ann.database), [] as [PathBuf; 0]);
     assert!(ann.sharing().sync().await.unwrap().is_empty());
     ann.delete("Two");
     ann.add("Three").await;
@@ -627,7 +636,7 @@ async fn ending_it_leaves_every_note() {
     assert_eq!(bob.titles(), ["Four", "One", "Two"]);
 
     // Begun again, both have what either has.
-    ann.share(&team.folder).await;
+    ann.share(&team.folder);
     team.settle().await;
     assert_eq!(ann.titles(), ["Four", "One", "Three", "Two"]);
     assert_eq!(ann.notes(), bob.notes());
@@ -641,6 +650,7 @@ async fn a_database_written_before_notes_were_shared_gets_the_columns() {
         "INSERT INTO context_notes (note_type, title, content) VALUES ('adr', 'Old', 'x');
          INSERT INTO context_entity_links (context_note_id, entity_type, entity_name)
              VALUES (1, 'function', 'total');
+         INSERT INTO metadata (key, value, updated_at) VALUES ('indexed_roots', '[\"/\"]', '');
          DROP TABLE context_shares;
          ALTER TABLE context_notes DROP COLUMN project;
          ALTER TABLE context_notes DROP COLUMN uid;
@@ -654,7 +664,7 @@ async fn a_database_written_before_notes_were_shared_gets_the_columns() {
     let old = Machine::at(&database, &ann.project);
     let folder = place.path().join("shared");
     for machine in [&old, &ann] {
-        machine.share(&folder).await;
+        machine.share(&folder);
         machine.sync().await;
     }
     assert_eq!(ann.notes()["Old"], "x|active|5|total|");
@@ -675,7 +685,7 @@ impl Dice {
 #[tokio::test]
 async fn whatever_happens_all_end_the_same() {
     for seed in 1..=6 {
-        let mut team = team(&["ann", "bob", "carl", "dora"]).await;
+        let mut team = team(&["ann", "bob", "carl", "dora"]);
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
         for step in 0..120 {
             let who = dice.roll(4);
@@ -722,7 +732,7 @@ async fn whatever_happens_all_end_the_same() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn synchronizations_at_once_wait_for_each_other() {
-    let team = Arc::new(team(&["ann", "bob"]).await);
+    let team = Arc::new(team(&["ann", "bob"]));
     let mut tasks = Vec::new();
     for number in 0..24 {
         let team = Arc::clone(&team);
@@ -738,4 +748,205 @@ async fn synchronizations_at_once_wait_for_each_other() {
     team.settle().await;
     assert_eq!(team.machines[0].titles().len(), 24);
     assert_eq!(team.machines[0].notes(), team.machines[1].notes());
+}
+
+/// What the user decided holds for every index of the machine that holds the
+/// project: the one of the command line, the server's, and one made later.
+#[tokio::test]
+async fn every_index_of_a_machine_follows_the_list() {
+    let team = team(&["ann", "bob"]);
+    let [ann, bob] = &team.machines[..] else {
+        unreachable!()
+    };
+    let another = |name: &str, project: &Path| {
+        let machine = Machine::at(&ann.database.with_file_name(name), project);
+        assert_eq!(list_beside(&machine.database), list_beside(&ann.database));
+        machine
+    };
+    let servers = another("default.db", &ann.project.join("src"));
+    ann.add("By hand").await;
+    servers.add("By an agent").await;
+    for machine in [ann, &servers, bob] {
+        machine.sync().await;
+    }
+    assert_eq!(bob.titles(), ["By an agent", "By hand"]);
+    assert_eq!(servers.notes(), bob.notes());
+
+    // One that holds another project only has no part in it, whatever it knows
+    // of the list; with this one scanned, too, it has.
+    let elsewhere = team.place.path().join("ann/diary");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let diary = another("diary.db", &elsewhere);
+    diary.add("Private").await;
+    assert!(diary.sharing().sync().await.unwrap().is_empty());
+    assert_eq!(
+        diary.sharing().claim(&ann.project, true).await.unwrap(),
+        None
+    );
+    diary.sql(&format!(
+        "INSERT INTO metadata (key, value, updated_at) VALUES ('indexed_roots', '[{:?}, {:?}]', '')",
+        ann.project.to_string_lossy(),
+        elsewhere.to_string_lossy()
+    ));
+    diary.sync().await;
+    assert_eq!(diary.titles(), ["By an agent", "By hand", "Private"]);
+
+    // It ends for all of them as well.
+    ann.list.unshare(&team.folder).unwrap();
+    bob.add("Later").await;
+    bob.sync().await;
+    for machine in [ann, &servers, &diary] {
+        assert!(machine.sharing().sync().await.unwrap().is_empty());
+        assert_eq!(copies_of(&machine.database), [] as [PathBuf; 0]);
+    }
+    ann.share(&team.folder);
+    assert_eq!(bob.sync().await, Synced::default());
+    assert!(!team.says("Private"));
+}
+
+#[tokio::test]
+async fn notes_that_come_with_a_repository_are_used_once_the_user_says_so() {
+    let place = TempDir::new().unwrap();
+    let (ann, bob) = (Machine::new(&place, "ann"), Machine::new(&place, "bob"));
+    assert_eq!(ann.sharing().unapproved().unwrap(), None);
+    ann.share(&repository_folder(&ann.project));
+    ann.add("First").await;
+    ann.add("Second").await;
+    ann.sync().await;
+    // Those of one's own need no approval.
+    assert_eq!(ann.sharing().unapproved().unwrap(), None);
+
+    // As `git clone` does; opened in a directory of it.
+    let brought = repository_folder(&bob.project);
+    clone(&repository_folder(&ann.project), &brought);
+    let bob = Machine::at(&bob.database, &bob.project.join("src"));
+    assert_eq!(bob.sharing().unapproved().unwrap(), Some(brought.clone()));
+    let project = bob.list.project_at(&bob.project).unwrap().unwrap();
+    assert_eq!(repository_folder(&project), brought);
+    assert!(bob.sharing().sync().await.unwrap().is_empty());
+    assert_eq!(bob.titles(), [] as [&str; 0]);
+
+    // They can be read before, which leaves nothing anywhere.
+    let found = notes_in(&brought).unwrap();
+    assert_eq!(found.problems, [] as [&str; 0]);
+    let titles: Vec<_> = found.notes.iter().map(|note| note.title.as_str()).collect();
+    assert_eq!(titles, ["First", "Second"]);
+    assert_eq!(found.notes[0].content, "About First.");
+    assert_eq!(copies_of(&bob.database), [] as [PathBuf; 0]);
+    assert_eq!(notes_in(place.path()).unwrap().notes, []);
+    assert_eq!(std::fs::read_dir(&brought).unwrap().count(), 2);
+
+    bob.list.share(&brought, &project).unwrap();
+    assert_eq!(bob.sharing().unapproved().unwrap(), None);
+    assert_eq!(bob.sync().await.added, 2);
+    assert_eq!(bob.titles(), ["First", "Second"]);
+}
+
+/// A server's index holds two clones of a repository, each with its notes.
+#[tokio::test]
+async fn two_clones_of_a_repository_in_one_index_have_their_own_notes() {
+    let place = TempDir::new().unwrap();
+    let (ann, bob) = (Machine::new(&place, "ann"), Machine::new(&place, "bob"));
+    ann.share(&repository_folder(&ann.project));
+    ann.add("Common").await;
+    ann.sync().await;
+    clone(
+        &repository_folder(&ann.project),
+        &repository_folder(&bob.project),
+    );
+    let ann_in_the_other = Machine::at(&ann.database, &bob.project);
+    ann_in_the_other.share(&repository_folder(&bob.project));
+    for _ in 0..2 {
+        let synced = ann_in_the_other.sharing().sync().await.unwrap();
+        assert_eq!(synced.len(), 2);
+        assert!(synced.iter().all(|(_, synced)| synced.is_ok()));
+    }
+    let of = |project: &Path| -> Vec<String> {
+        ann.connection()
+            .prepare("SELECT content FROM context_notes WHERE project = ?1")
+            .unwrap()
+            .query_map([project.to_string_lossy()], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(of(&ann.project), ["About Common."]);
+    assert_eq!(of(&bob.project), ["About Common."]);
+    ann.connection()
+        .execute(
+            "UPDATE context_notes SET content = 'Here.' WHERE project = ?1",
+            [ann.project.to_string_lossy()],
+        )
+        .unwrap();
+    ann.sharing().sync().await.unwrap();
+    assert_eq!(of(&ann.project), ["Here."]);
+    assert_eq!(of(&bob.project), ["About Common."]);
+}
+
+/// In a repository, a checkout of an older commit has fewer files, and one from
+/// before notes were shared none.
+#[tokio::test]
+async fn a_checkout_of_another_commit_loses_no_note() {
+    let place = TempDir::new().unwrap();
+    let ann = Machine::new(&place, "ann");
+    let folder = repository_folder(&ann.project);
+    ann.share(&folder);
+    ann.add("First").await;
+    ann.sync().await;
+    let older = place.path().join("older");
+    clone(&folder, &older);
+    ann.add("Second").await;
+    ann.sync().await;
+    let newer = place.path().join("newer");
+    clone(&folder, &newer);
+
+    let check_out = |commit: Option<&Path>| {
+        std::fs::remove_dir_all(&folder).unwrap();
+        if let Some(commit) = commit {
+            clone(commit, &folder);
+        }
+    };
+    check_out(None);
+    let synced = ann.sharing().sync().await.unwrap().pop().unwrap().1;
+    assert!(synced.is_err() && !folder.exists());
+    std::fs::create_dir_all(&folder).unwrap();
+    for commit in [&older, &newer, &older] {
+        check_out(Some(commit));
+        assert_eq!(ann.sync().await.problems, [] as [&str; 0]);
+        assert_eq!(ann.titles(), ["First", "Second"]);
+        // Whoever reads the folder as it is has both, too.
+        assert_eq!(notes_in(&folder).unwrap().notes.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_list_is_an_error_and_ends_nothing() {
+    let team = team(&["ann"]);
+    let ann = &team.machines[0];
+    ann.add("Cents").await;
+    ann.sync().await;
+    let list = list_beside(&ann.database);
+    let whole = std::fs::read(&list).unwrap();
+    std::fs::write(&list, "{").unwrap();
+    let error = ann.sharing().sync().await.unwrap_err().to_string();
+    assert!(error.contains(&*list.to_string_lossy()), "{error}");
+    assert!(ann.list.share(&team.folder, &ann.project).is_err());
+    assert_eq!(std::fs::read(&list).unwrap(), b"{");
+    assert_eq!(copies_of(&ann.database).len(), 1);
+    std::fs::write(&list, whole).unwrap();
+    assert_eq!(ann.sync().await, Synced::default());
+}
+
+/// Copy the directory `from` to `to`.
+fn clone(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if from.is_dir() {
+            clone(&from, &to);
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
 }

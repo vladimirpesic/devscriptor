@@ -496,7 +496,7 @@ devscriptor clean
 
 Removes the database file (`--database`, default `devscriptor.db`) with its `-wal`/`-shm` files
 and its copies of [shared notes](context-graph.md#sharing-notes), and with it every note. What is
-in the folders notes are shared through stays: `context share` brings those notes back.
+in the folders notes are shared through stays: those notes come back when notes are next used.
 Does not affect the embedding model cache.
 
 ---
@@ -548,16 +548,21 @@ Subcommands: `add`, `list`, `search`, `show`, `delete`, `prune`, `entity`, `conc
   and delete notes archived for more than twice that.
 - `entity <ENTITY_TYPE>` — list notes linked to a given entity type.
 - `concept <CONCEPT>` — list notes linked to a concept.
-- `share <FOLDER> [--project <DIR>] [--all]` — share a project's notes with others through a
-  folder that all of them reach. `--project` defaults to the scanned project that holds the
-  working directory, else that directory; `--all` also shares notes that do not say which
-  project they are of.
+- `share [<FOLDER>] [--project <DIR>] [--all] [--yes | --dry-run]` — share a project's notes with
+  others through a folder that all of them reach. `FOLDER` defaults to the one they are shared
+  through already, else to `.devscriptor/notes` in the project. `--project` defaults to the one
+  that holds the working directory: one that is shared, brings notes or was scanned, else that
+  directory. When the folder holds notes, `share` shows their titles and asks before it uses
+  them: `--yes` answers in advance, and `--dry-run` shows the notes whole and shares nothing.
+  `--all` also shares notes that do not say which project they are of.
 - `unshare [<FOLDER or DIR>]` — stop sharing notes through a folder, or those of a project
   (default: the one in the working directory). Every note stays where it is.
 - `sync` — exchange shared notes and say what that did; fails if a folder cannot be used.
 
-Once notes are shared, the other subcommands exchange them, too: before they read, and after
-they write. What goes wrong with that is a warning on stderr. See
+`share`, `unshare` and `sync` cover the MCP server's `default.db` as well as `devscriptor.db`
+(or `--database`), those of them that exist. Once notes are shared, the other subcommands
+exchange them, too: before they read, and after they write. What goes wrong with that is a
+warning on stderr, and so are notes that came with the repository and wait for your approval. See
 [Sharing Notes](context-graph.md#sharing-notes).
 
 ---

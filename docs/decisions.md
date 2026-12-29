@@ -300,6 +300,11 @@ change on the other, and one that was interrupted is made good by the next.
 **Why no tool:** what leaves the machine is the user's to decide, not that of an agent
 that may have read something that asks for it.
 
+**Why one list for the machine:** the user decides for a project, not for a database, and
+there are several: the project's own and the MCP server's at least. So what is shared is in a
+file of the user's, and each database compares it with what it has at every exchange. Being in
+the list is the approval as well: a folder that a clone brings is not in it.
+
 ### Relationship types are canonical
 
 Every comparison of a relationship type goes through `RelationshipType::parse(s)`

@@ -9,7 +9,7 @@ use crate::context_graph::{
     linker::NoteLinker,
     operations::{ContextOperations, NoteUpdates},
     search::ContextSearch,
-    sharing::{self, NoteSharing},
+    sharing::{self, NoteSharing, ShareList},
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -31,8 +31,6 @@ pub struct ContextGraphManager {
     linker: NoteLinker,
     /// The folders notes are shared through
     sharing: NoteSharing,
-    /// The directory the notes added are written in
-    workspace: Option<PathBuf>,
     /// The last exchange through those folders, locked while there is one
     exchanged: Arc<tokio::sync::Mutex<Option<Exchange>>>,
 }
@@ -96,7 +94,6 @@ impl ContextGraphManager {
             search,
             linker,
             sharing: NoteSharing::new(database),
-            workspace: None,
             exchanged: Arc::default(),
         }
     }
@@ -123,7 +120,6 @@ impl ContextGraphManager {
             search,
             linker,
             sharing: NoteSharing::new(database),
-            workspace: None,
             exchanged: Arc::default(),
         }
     }
@@ -132,7 +128,14 @@ impl ContextGraphManager {
     /// `workspace`: they are of the project that holds it.
     #[must_use]
     pub fn in_workspace(mut self, workspace: Option<&Path>) -> Self {
-        self.workspace = workspace.map(Path::to_path_buf);
+        self.sharing = self.sharing.in_workspace(workspace);
+        self
+    }
+
+    /// The manager, sharing notes as `list` says; without one, none.
+    #[must_use]
+    pub fn sharing_as(mut self, list: Option<ShareList>) -> Self {
+        self.sharing = self.sharing.following(list);
         self
     }
 
@@ -243,7 +246,7 @@ impl ContextGraphManager {
         let metadata = serde_json::to_string(&note.metadata)?;
         let related_entities = related_entities.unwrap_or_default();
         let related_concepts = related_concepts.unwrap_or_default();
-        let workspace = self.workspace.clone();
+        let workspace = self.sharing.workspace().map(Path::to_path_buf);
 
         let (note_id, entity_links, concept_links) =
             tokio::task::spawn_blocking(move || {

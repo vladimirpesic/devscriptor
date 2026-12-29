@@ -18,7 +18,9 @@ pub use linker::NoteLinker;
 pub use manager::ContextGraphManager;
 pub use operations::{ContextOperations, NoteStatistics, PruneStatistics};
 pub use search::ContextSearch;
-pub use sharing::{NoteSharing, Share, Synced, copies_of};
+pub use sharing::{
+    Found, FoundNote, NoteSharing, Share, ShareList, Synced, copies_of, notes_in, repository_folder,
+};
 
 use crate::error::Result;
 

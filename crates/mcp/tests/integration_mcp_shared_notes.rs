@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use devscriptor_core::context_graph::{ShareList, repository_folder};
 use devscriptor_mcp::{CoreModule, DevscriptorServerState, ToolResult, project::ProjectSettings};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -12,6 +13,7 @@ use tempfile::TempDir;
 struct Server {
     module: CoreModule,
     state: Arc<DevscriptorServerState>,
+    list: ShareList,
     project: PathBuf,
 }
 
@@ -20,16 +22,19 @@ impl Server {
         let project = place.join(name).join("shop");
         std::fs::create_dir_all(&project).unwrap();
         let project = dunce::canonicalize(project).unwrap();
+        let list = ShareList::at(place.join(name).join("shared-notes.json"));
         let state = Arc::new(
             DevscriptorServerState::for_project(
                 place.join(name).join("default.db"),
                 ProjectSettings::for_workspace(&project, None),
             )
-            .unwrap(),
+            .unwrap()
+            .sharing_as(Some(list.clone())),
         );
         Self {
             module: CoreModule::new(Arc::clone(&state)),
             state,
+            list,
             project,
         }
     }
@@ -46,9 +51,8 @@ impl Server {
         self.call("add_context_note", note).await;
     }
 
-    async fn share(&self, folder: &Path) {
-        let sharing = self.state.context_manager().sharing();
-        sharing.share(folder, &self.project, false).await.unwrap();
+    fn share(&self, folder: &Path) {
+        self.list.share(folder, &self.project).unwrap();
     }
 
     async fn finds(&self, title: &str) -> bool {
@@ -74,8 +78,8 @@ async fn a_note_an_agent_adds_is_found_by_the_agents_of_others() {
         Server::new(place.path(), "ann"),
         Server::new(place.path(), "bob"),
     );
-    ann.share(&folder).await;
-    bob.share(&folder).await;
+    ann.share(&folder);
+    bob.share(&folder);
     ann.add("Cents").await;
     assert!(bob.finds("Cents").await);
 }
@@ -88,7 +92,7 @@ async fn the_statistics_say_what_is_shared_and_what_is_wrong_with_it() {
     let statistics = ann.call("get_context_statistics", json!({})).await;
     assert_eq!(statistics.get("shared_through"), None);
 
-    ann.share(&folder).await;
+    ann.share(&folder);
     let folder = dunce::canonicalize(folder).unwrap();
     // Every write exchanges them.
     ann.add("Cents").await;
@@ -107,6 +111,59 @@ async fn the_statistics_say_what_is_shared_and_what_is_wrong_with_it() {
         "{statistics}"
     );
     assert_eq!(statistics["total_notes"], 2);
+}
+
+/// The answers about notes say that the repository brings some, and quote none
+/// of them; the user's list has them used, with no restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notes_that_come_with_a_repository_wait_for_the_user() {
+    let place = TempDir::new().unwrap();
+    let (ann, bob) = (
+        Server::new(place.path(), "ann"),
+        Server::new(place.path(), "bob"),
+    );
+    ann.share(&repository_folder(&ann.project));
+    ann.add("Cents").await;
+    // As `git clone` does.
+    let brought = repository_folder(&bob.project);
+    copy_directory(&repository_folder(&ann.project), &brought);
+
+    for (tool, arguments) in [
+        ("search_context", json!({"query": "Cents"})),
+        ("get_related_context", json!({"entity_type": "function"})),
+        ("get_context_statistics", json!({})),
+    ] {
+        let answer = bob.call(tool, arguments).await;
+        let notice = answer["notice"].as_str().unwrap_or_default();
+        assert!(notice.contains(&*brought.to_string_lossy()), "{answer}");
+        assert!(
+            !answer["results"].to_string().contains("Prices"),
+            "{answer}"
+        );
+        assert!(!notice.contains("Cents"), "{answer}");
+    }
+    let statistics = bob.call("get_context_statistics", json!({})).await;
+    assert_eq!(statistics["total_notes"], 0);
+    assert_eq!(statistics.get("shared_through"), None);
+
+    bob.share(&brought);
+    bob.add("Euros").await;
+    let answer = bob.call("search_context", json!({"query": "Cents"})).await;
+    assert_eq!(answer["results"][0]["title"], "Cents");
+    assert_eq!(answer.get("notice"), None);
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if from.is_dir() {
+            copy_directory(&from, &to);
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

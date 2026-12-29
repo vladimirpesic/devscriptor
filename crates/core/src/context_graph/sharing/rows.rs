@@ -13,6 +13,7 @@ use rusqlite::{Connection, params_from_iter};
 use time::OffsetDateTime;
 use xxhash_rust::xxh3::Xxh3;
 
+use super::list::FoundNote;
 use crate::database::operations::begin_write_transaction;
 use crate::error::Result;
 
@@ -88,7 +89,13 @@ pub(super) const TABLES: [Table; 3] = [
     },
 ];
 
-/// The place of a note's `updated_at` among its columns.
+/// The places of a note's `note_type`, `title`, `content`, `author`,
+/// `created_at` and `updated_at` among its columns.
+const TYPE: usize = 0;
+const TITLE: usize = 1;
+const CONTENT: usize = 2;
+const AUTHOR: usize = 4;
+const CREATED: usize = 7;
 const UPDATED: usize = 8;
 
 /// A row's columns.
@@ -110,6 +117,22 @@ impl Rows {
     /// The ids of the notes.
     pub(super) fn notes(&self) -> impl Iterator<Item = &String> {
         self.0[0].keys()
+    }
+
+    /// The notes, the oldest first.
+    pub(super) fn found_notes(&self) -> Vec<FoundNote> {
+        let mut notes: Vec<&Row> = self.0[0].values().collect();
+        notes.sort_by_key(|note| time(note, CREATED));
+        let text = |note: &Row, at: usize| note[at].clone().unwrap_or_default();
+        notes
+            .into_iter()
+            .map(|note| FoundNote {
+                note_type: text(note, TYPE),
+                title: text(note, TITLE),
+                content: text(note, CONTENT),
+                author: note[AUTHOR].clone(),
+            })
+            .collect()
     }
 
     /// Drop the rows an index would not take: a note or a link of which a part
@@ -143,13 +166,15 @@ fn is_whole(table: &Table, row: &Row) -> bool {
         })
 }
 
+/// The time in the column `at` of `row`.
+fn time(row: &Row, at: usize) -> Option<OffsetDateTime> {
+    let text = row[at].as_ref()?;
+    OffsetDateTime::column_result(ValueRef::Text(text.as_bytes())).ok()
+}
+
 /// Whether the note `one` was changed after the note `other`.
 pub(super) fn is_newer(one: &Row, other: &Row) -> bool {
-    let time = |row: &Row| {
-        let text = row[UPDATED].as_ref()?;
-        OffsetDateTime::column_result(ValueRef::Text(text.as_bytes())).ok()
-    };
-    time(one) > time(other)
+    time(one, UPDATED) > time(other, UPDATED)
 }
 
 /// The directories of a project, on this machine.

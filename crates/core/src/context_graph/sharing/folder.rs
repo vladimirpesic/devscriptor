@@ -87,6 +87,11 @@ impl Folder {
         Self::open(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
     }
 
+    /// Whether notes are shared through a folder at `path`.
+    pub(super) fn is_at(path: &Path) -> bool {
+        path.join(MARKER).is_file()
+    }
+
     /// The folder at `path`, through which notes are shared already.
     pub(super) fn open(path: &Path) -> Result<Self> {
         let marker = path.join(MARKER);

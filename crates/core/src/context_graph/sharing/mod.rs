@@ -9,12 +9,16 @@
 //! of the other, and a deleted note stays deleted. Nothing else is shared: the
 //! index of the code is each machine's own, of its own checkout.
 //!
+//! What is shared is the user's to say, once for all the indexes of the machine:
+//! each follows the [list](ShareList) as far as it holds the projects in it.
+//!
 //! A synchronization takes what the index changed since the last one into the
 //! copy, merges the files of the others, brings the index up to date, and writes
 //! a file of its own changes. It can end anywhere and be begun again.
 
 mod copy;
 mod folder;
+mod list;
 mod rows;
 
 use std::collections::BTreeSet;
@@ -27,6 +31,7 @@ use serde::Serialize;
 pub use self::copy::files as copies_of;
 use self::copy::{Copy, Said};
 use self::folder::Folder;
+pub use self::list::{Found, FoundNote, Share, ShareList, notes_in, repository_folder};
 use self::rows::{Index, Places, Rows};
 use crate::database::Database;
 use crate::database::operations::{begin_write_transaction, deepest_root};
@@ -35,15 +40,6 @@ use crate::error::{Error, Result};
 /// With how many files of its own in the folder a copy writes one that says all
 /// of them.
 const MOST_FILES: usize = 16;
-
-/// A folder that notes of the index are shared through.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Share {
-    /// The folder.
-    pub folder: PathBuf,
-    /// The projects whose notes are, by their directories on this machine.
-    pub projects: Vec<PathBuf>,
-}
 
 /// What a synchronization did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -65,87 +61,174 @@ pub struct Synced {
 #[derive(Clone)]
 pub struct NoteSharing {
     database: Arc<Database>,
+    /// The user's list; without one nothing is shared.
+    list: Option<ShareList>,
+    /// The directory the notes are written in.
+    workspace: Option<PathBuf>,
 }
 
 impl NoteSharing {
-    /// The sharing of `database`'s notes.
+    /// The sharing of `database`'s notes: nothing, until it
+    /// [follows](Self::following) a list.
     #[must_use]
-    pub fn new(database: Arc<Database>) -> Self {
-        Self { database }
+    pub const fn new(database: Arc<Database>) -> Self {
+        Self {
+            database,
+            list: None,
+            workspace: None,
+        }
+    }
+
+    /// The sharing as `list` says.
+    #[must_use]
+    pub fn following(mut self, list: Option<ShareList>) -> Self {
+        self.list = list;
+        self
+    }
+
+    /// The sharing of notes that are written in `workspace`.
+    #[must_use]
+    pub fn in_workspace(mut self, workspace: Option<&Path>) -> Self {
+        self.workspace = workspace.map(Path::to_path_buf);
+        self
+    }
+
+    /// The directory the notes are written in.
+    pub(super) fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
     }
 
     /// Run `work` on a connection to the index, off the async threads.
     async fn on<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Connection, &Path) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&Self, &Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let pool = self.database.conn_pool().clone();
-        let path = PathBuf::from(self.database.path());
-        tokio::task::spawn_blocking(move || work(&*pool.get()?, &path))
-            .await
-            .map_err(|e| Error::task_join("share notes", e))?
+        let sharing = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = sharing.database.conn_pool().get()?;
+            work(&sharing, &conn)
+        })
+        .await
+        .map_err(|e| Error::task_join("share notes", e))?
     }
 
-    /// The folders that notes are shared through.
+    fn database_path(&self) -> &Path {
+        Path::new(self.database.path())
+    }
+
+    /// The folders that notes of the index are shared through.
     ///
     /// # Errors
-    /// Returns an error if the index cannot be read.
+    /// Returns an error if the list or the index cannot be read.
     pub async fn shares(&self) -> Result<Vec<Share>> {
-        self.on(|conn, _| Ok(shares(conn)?.into_iter().map(|share| share.share).collect()))
-            .await
-    }
-
-    /// The project that a note written in `directory` is of: the scanned one
-    /// that holds it, else the directory itself.
-    ///
-    /// # Errors
-    /// Returns an error if the index cannot be read, or the directory is none.
-    pub async fn project_at(&self, directory: &Path) -> Result<PathBuf> {
-        let directory = dunce::canonicalize(directory)?;
-        self.on(move |conn, _| {
-            Ok(project_of(conn, Some(&directory), [])?.map_or(directory, PathBuf::from))
+        self.on(|sharing, conn| {
+            let shares = sharing.follow(conn)?;
+            Ok(shares.into_iter().map(|kept| kept.share).collect())
         })
         .await
     }
 
-    /// Share the notes of the project at `project` through `folder`, which is
-    /// made when it is not there. Notes that do not say which project they are
-    /// of are taken for this one's when the index holds no other, when they link
-    /// a file of this one, or with `all`. Returns the share and how many notes
-    /// are left that do not say.
+    /// The scanned project that holds `directory`, the nearest.
     ///
     /// # Errors
-    /// Returns an error if the folder cannot be used, or if the project's notes
-    /// are shared through another.
-    pub async fn share(&self, folder: &Path, project: &Path, all: bool) -> Result<(Share, usize)> {
-        let folder = std::path::absolute(folder)?;
-        let project = dunce::canonicalize(project)?;
-        self.on(move |conn, _| {
-            let given = |share: &Kept| share.share.projects.contains(&project);
-            if let Some(other) = shares(conn)?.into_iter().find(|share| given(share))
-                && dunce::canonicalize(&folder).ok().as_ref() != Some(&other.share.folder)
+    /// Returns an error if the index cannot be read.
+    pub async fn scanned_project(&self, directory: &Path) -> Result<Option<PathBuf>> {
+        let directory = directory.to_path_buf();
+        self.on(move |_, conn| Ok(root_of(&indexed_roots(conn)?, &directory).cloned()))
+            .await
+    }
+
+    /// The folder of the notes that came with the repository the workspace is
+    /// in, when the user has not said that they are to be used.
+    ///
+    /// # Errors
+    /// Returns an error if the list cannot be read.
+    pub fn unapproved(&self) -> Result<Option<PathBuf>> {
+        match (&self.list, &self.workspace) {
+            (Some(list), Some(workspace)) => list.unapproved(workspace),
+            _ => Ok(None),
+        }
+    }
+
+    /// Take notes that do not say which project they are of for those of
+    /// `project`: those that link a file of it, and the rest when the index
+    /// holds no other project, or with `all`. Returns how many are left; none
+    /// when the index has no part in sharing the project's notes.
+    ///
+    /// # Errors
+    /// Returns an error if the list cannot be read, or the index not written.
+    pub async fn claim(&self, project: &Path, all: bool) -> Result<Option<usize>> {
+        let project = project.to_path_buf();
+        self.on(move |sharing, conn| {
+            let shares = sharing.follow(conn)?;
+            if !shares
+                .iter()
+                .any(|kept| kept.share.projects.contains(&project))
             {
-                return Err(Error::Generic(format!(
-                    "the notes of {} are shared through {}: end that first",
-                    project.display(),
-                    other.share.folder.display()
-                )));
+                return Ok(None);
             }
-            let folder = Folder::create(&folder)?.path().to_path_buf();
             let tx = begin_write_transaction(conn)?;
-            let mut kept = shares(&tx)?;
-            let share = match kept.iter_mut().find(|share| share.share.folder == folder) {
-                Some(share) => {
-                    if !given(share) {
-                        share.share.projects.push(project.clone());
-                    }
-                    share.share.clone()
-                }
-                None => Share {
-                    folder,
-                    projects: vec![project.clone()],
-                },
-            };
+            let left = claim(&tx, &project, all)?;
+            tx.commit()?;
+            Ok(Some(left))
+        })
+        .await
+    }
+
+    /// Exchange notes with the others through every folder, each on its own:
+    /// one that cannot be reached does not keep the rest from it.
+    ///
+    /// # Errors
+    /// Returns an error if the list or the index cannot be read.
+    pub async fn sync(&self) -> Result<Vec<(Share, Result<Synced>)>> {
+        self.on(|sharing, conn| {
+            Ok(sharing
+                .follow(conn)?
+                .into_iter()
+                .map(|kept| {
+                    let synced = sync(conn, sharing.database_path(), &kept.share.folder);
+                    (kept.share, synced)
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Bring what the index shares in line with the list.
+    fn follow(&self, conn: &Connection) -> Result<Vec<Kept>> {
+        let Some(list) = &self.list else {
+            return Ok(Vec::new());
+        };
+        let listed = list.shares()?;
+        let kept = shares(conn)?;
+        let wanted = self.wanted(conn, &listed, &kept)?;
+        if kept.len() == wanted.len() && kept.iter().all(|kept| wanted.contains(&kept.share)) {
+            return Ok(kept);
+        }
+
+        let tx = begin_write_transaction(conn)?;
+        let kept = shares(&tx)?;
+        let wanted = self.wanted(&tx, &listed, &kept)?;
+        let mut ended = Vec::new();
+        for Kept { share, copy, .. } in kept {
+            let goes_on = wanted.iter().any(|wanted| {
+                wanted.folder == share.folder
+                    && share
+                        .projects
+                        .iter()
+                        .all(|had| wanted.projects.contains(had))
+            });
+            // Notes that the copy has and the index no longer shares would be
+            // deleted: a new one takes its place.
+            if !goes_on {
+                tx.execute(
+                    "DELETE FROM context_shares WHERE folder = ?1",
+                    [share.folder.to_string_lossy()],
+                )?;
+                ended.push(copy);
+            }
+        }
+        for share in &wanted {
             tx.execute(
                 "INSERT INTO context_shares (folder, projects, copy) VALUES (?1, ?2, ?3) \
                  ON CONFLICT (folder) DO UPDATE SET projects = excluded.projects",
@@ -155,78 +238,52 @@ impl NoteSharing {
                     new_copy()
                 ],
             )?;
-            let left = claim(&tx, &project, all)?;
-            tx.commit()?;
-            Ok((share, left))
-        })
-        .await
+            for project in &share.projects {
+                claim(&tx, project, false)?;
+            }
+        }
+        let now = shares(&tx)?;
+        tx.commit()?;
+        for copy in ended {
+            remove_copy(self.database_path(), &copy);
+        }
+        Ok(now)
     }
 
-    /// Stop sharing notes through `folder`, or those of the project at it.
-    /// They stay where they are, here and with the others. Returns the folders
-    /// this was so of, each with the projects whose notes are no longer shared.
-    ///
-    /// # Errors
-    /// Returns an error if the index cannot be written.
-    pub async fn unshare(&self, folder: &Path) -> Result<Vec<Share>> {
-        let given = std::path::absolute(folder)?;
-        let real = dunce::canonicalize(&given).unwrap_or_else(|_| given.clone());
-        self.on(move |conn, database| {
-            let tx = begin_write_transaction(conn)?;
-            let is_given = |path: &PathBuf| *path == given || *path == real;
-            let (mut ended, mut copies) = (Vec::new(), Vec::new());
-            for Kept { share, copy, .. } in shares(&tx)? {
-                let folder = share.folder.to_string_lossy().into_owned();
-                let (gone, left): (Vec<_>, Vec<_>) = share
-                    .projects
-                    .into_iter()
-                    .partition(|project| is_given(&share.folder) || is_given(project));
-                if gone.is_empty() {
-                    continue;
-                }
-                if left.is_empty() {
-                    tx.execute("DELETE FROM context_shares WHERE folder = ?1", [&folder])?;
-                    copies.push(copy);
-                } else {
-                    // Notes that the copy has and the index no longer shares
-                    // would be deleted: a new one takes its place.
-                    tx.execute(
-                        "UPDATE context_shares SET projects = ?1, copy = ?2, generation = 0 \
-                         WHERE folder = ?3",
-                        params![serde_json::to_string(&left)?, new_copy(), folder],
-                    )?;
-                    copies.push(copy);
-                }
-                ended.push(Share {
-                    folder: share.folder,
-                    projects: gone,
+    /// The part of the `listed` shares that is the index's: that of the projects
+    /// it holds, or shares by now.
+    fn wanted(&self, conn: &Connection, listed: &[Share], kept: &[Kept]) -> Result<Vec<Share>> {
+        let roots = indexed_roots(conn)?;
+        let noted = noted_projects(conn)?;
+        let is_held = |project: &Path| {
+            self.workspace().is_some_and(|dir| dir.starts_with(project))
+                || roots
+                    .iter()
+                    .any(|root| root.starts_with(project) || project.starts_with(root))
+                || noted
+                    .iter()
+                    .any(|noted| Path::new(noted).starts_with(project))
+        };
+        let mut wanted = Vec::new();
+        for share in listed {
+            let shared = kept
+                .iter()
+                .find(|kept| kept.share.folder == share.folder)
+                .map_or(&[][..], |kept| &kept.share.projects);
+            let projects: Vec<PathBuf> = share
+                .projects
+                .iter()
+                .filter(|project| shared.contains(project) || is_held(project))
+                .cloned()
+                .collect();
+            if !projects.is_empty() {
+                wanted.push(Share {
+                    folder: share.folder.clone(),
+                    projects,
                 });
             }
-            tx.commit()?;
-            for copy in copies {
-                remove_copy(database, &copy);
-            }
-            Ok(ended)
-        })
-        .await
-    }
-
-    /// Exchange notes with the others through every folder, each on its own:
-    /// one that cannot be reached does not keep the rest from it.
-    ///
-    /// # Errors
-    /// Returns an error if the index cannot be read.
-    pub async fn sync(&self) -> Result<Vec<(Share, Result<Synced>)>> {
-        self.on(|conn, database| {
-            Ok(shares(conn)?
-                .into_iter()
-                .map(|kept| {
-                    let synced = sync(conn, database, &kept.share.folder);
-                    (kept.share, synced)
-                })
-                .collect())
-        })
-        .await
+        }
+        Ok(wanted)
     }
 }
 
@@ -290,16 +347,20 @@ pub(super) fn project_of<'a>(
         .find_map(|file| deepest_root(&roots, Path::new(file)));
     let of_workspace = || {
         let workspace = workspace?;
-        let root = roots
-            .iter()
-            .filter(|root| workspace.starts_with(root))
-            .max_by_key(|root| root.components().count());
-        Some(root.map_or(workspace, PathBuf::as_path))
+        Some(root_of(&roots, workspace).map_or(workspace, PathBuf::as_path))
     };
     Ok(of_file
         .map(PathBuf::as_path)
         .or_else(of_workspace)
         .map(|project| project.to_string_lossy().into_owned()))
+}
+
+/// The one of `roots` that `directory` is or is in, the nearest.
+fn root_of<'a>(roots: &'a [PathBuf], directory: &Path) -> Option<&'a PathBuf> {
+    roots
+        .iter()
+        .filter(|root| directory.starts_with(root))
+        .max_by_key(|root| root.components().count())
 }
 
 /// The directories that were scanned.
@@ -321,9 +382,11 @@ fn indexed_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
 /// with `all`. Returns how many are left.
 fn claim(conn: &Connection, project: &Path, all: bool) -> Result<usize> {
     let name = project.to_string_lossy();
-    let is_only = indexed_roots(conn)?
-        .iter()
-        .all(|root| root.starts_with(project) || project.starts_with(root));
+    let roots = indexed_roots(conn)?;
+    let is_only = !roots.is_empty()
+        && roots
+            .iter()
+            .all(|root| root.starts_with(project) || project.starts_with(root));
     if all || is_only {
         conn.execute(
             "UPDATE context_notes SET project = ?1 WHERE project IS NULL",
@@ -355,14 +418,19 @@ fn claim(conn: &Connection, project: &Path, all: bool) -> Result<usize> {
     Ok(usize::try_from(left).unwrap_or(0))
 }
 
+/// The projects that notes name.
+fn noted_projects(conn: &Connection) -> Result<Vec<String>> {
+    let mut noted =
+        conn.prepare("SELECT DISTINCT project FROM context_notes WHERE project IS NOT NULL")?;
+    let noted = noted
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(noted)
+}
+
 /// The projects, as notes name them, whose notes go through `folder`: each is of
 /// the shared directory nearest to it.
 fn projects_of(conn: &Connection, shares: &[Kept], folder: &Path) -> Result<Vec<String>> {
-    let mut named =
-        conn.prepare("SELECT DISTINCT project FROM context_notes WHERE project IS NOT NULL")?;
-    let named = named
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
     let nearest = |project: &Path| {
         shares
             .iter()
@@ -371,7 +439,7 @@ fn projects_of(conn: &Connection, shares: &[Kept], folder: &Path) -> Result<Vec<
             .max_by_key(|(_, root)| root.components().count())
             .map(|(kept, _)| kept.share.folder.as_path())
     };
-    Ok(named
+    Ok(noted_projects(conn)?
         .into_iter()
         .filter(|project| nearest(Path::new(project)) == Some(folder))
         .collect())

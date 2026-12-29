@@ -56,7 +56,15 @@ impl Copy {
 
     /// Open the copy at `path`, or make it there, once no other has it.
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        Self::on(Connection::open(path)?)
+    }
+
+    /// One that is of no index, and gone when it is closed.
+    pub(super) fn in_memory() -> Result<Self> {
+        Self::on(Connection::open_in_memory()?)
+    }
+
+    fn on(conn: Connection) -> Result<Self> {
         conn.busy_timeout(WAIT)?;
         // The lock is kept until the connection is closed: a synchronization is
         // several transactions, and all of them one's. It is taken before that

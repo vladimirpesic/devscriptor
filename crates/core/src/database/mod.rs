@@ -273,6 +273,19 @@ impl Database {
         Ok(db)
     }
 
+    /// Whether the database at `path` keeps its index when this version of
+    /// Devscriptor opens it.
+    ///
+    /// # Errors
+    /// Returns an error if there is none, or it cannot be read.
+    pub fn is_of_this_version(path: &std::path::Path) -> Result<bool> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        Ok(!schema::holds_other_version(&conn)?)
+    }
+
     /// Initialize database schema and extensions
     fn initialize(&self) -> Result<()> {
         let conn = self.pool.get()?;

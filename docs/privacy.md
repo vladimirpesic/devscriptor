@@ -27,7 +27,8 @@ Context Graph notes, unless you [share them](context-graph.md#sharing-notes): th
 Devscriptor writes the notes of the project you name to the folder you name, which can
 be on a network drive or be carried to other machines by a synchronizer or by Git.
 Devscriptor itself makes no network call for it, and shares nothing until you run
-`devscriptor context share`; no MCP tool can.
+`devscriptor context share`; no MCP tool can. Nor does it use notes that a repository
+brings before you run it there.
 
 ## Network activity
 
@@ -145,6 +146,7 @@ and the user data directory on every platform.
 | Shared MCP server files | The runtime directory: `$XDG_RUNTIME_DIR/devscriptor/`, else `~/.cache/devscriptor/run/` on Linux and macOS and `%LOCALAPPDATA%\devscriptor\run\` on Windows |
 | Your configuration templates | `<config>/devscriptor/templates/` |
 | Trusted `devscriptor-lsp.toml` files | `<config>/devscriptor/trusted-lsp-configs.json` |
+| The folders you share notes through | `<config>/devscriptor/shared-notes.json` |
 
 Devscriptor reads only the projects you point it at, its own directories above,
 and, read-only, the extension directories of VS Code and similar editors, to find

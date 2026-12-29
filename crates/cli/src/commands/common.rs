@@ -50,6 +50,9 @@ pub fn working_directory_config(explicit: Option<&Path>) -> anyhow::Result<Proje
         .unwrap_or_default())
 }
 
+/// The index `devscriptor scan` writes in the directory it is run from.
+pub const DEFAULT_PROJECT_DATABASE: &str = "devscriptor.db";
+
 /// The configuration of the database at `path`, with the project's pool size.
 #[must_use]
 pub fn database_config(path: &Path, project: &ProjectConfig) -> DatabaseConfig {

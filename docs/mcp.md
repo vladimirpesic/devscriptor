@@ -657,6 +657,10 @@ those of the others, at most 10 seconds old, and what `add_context_note` and
 `shared_through[]`, `{folder, projects, problems}`: `problems`, when there are any, are
 what kept the last exchange from being complete.
 
+Notes that [come with a repository](context-graph.md#notes-that-come-with-a-repository)
+are not used until the user runs `devscriptor context share`. Until then `search_context`,
+`get_related_context` and `get_context_statistics` say in `notice` that they are there.
+
 ### File Context & Edit Validation (5)
 
 | Tool | Parameters | Description |

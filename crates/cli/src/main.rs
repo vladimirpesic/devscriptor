@@ -486,11 +486,8 @@ async fn main() {
 fn project_database(database: &Option<PathBuf>) -> PathBuf {
     database
         .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_DATABASE))
+        .unwrap_or_else(|| PathBuf::from(commands::common::DEFAULT_PROJECT_DATABASE))
 }
-
-/// The index `devscriptor scan` writes in the directory it is run from.
-const DEFAULT_PROJECT_DATABASE: &str = "devscriptor.db";
 
 async fn run() -> Result<()> {
     // `--database` carries no clap default, so `Option::is_some` already tells an
@@ -571,6 +568,10 @@ async fn run() -> Result<()> {
     // Open one shared database for the commands that need an existing one, so
     // they share its connection pool.
     let shared_db = match &cli.command {
+        // What is shared is said once for all databases, those to come too.
+        Commands::Context {
+            command: ContextCommands::Sharing(_),
+        } => None,
         Commands::Analyze { .. }
         | Commands::Search { .. }
         | Commands::Status { .. }
@@ -809,7 +810,15 @@ async fn run() -> Result<()> {
         Commands::Lsp { command } => {
             commands::lsp::handle_lsp_command(command).await?;
         }
-        Commands::Context { command } => {
+        Commands::Context {
+            command: ContextCommands::Sharing(command),
+        } => {
+            let project = commands::common::working_directory_config(cli.config.as_deref())?;
+            commands::shared_notes::execute(cli.database.as_deref(), &project, command).await?;
+        }
+        Commands::Context {
+            command: ContextCommands::Notes(command),
+        } => {
             let db = shared_db.ok_or_else(|| {
                 anyhow::anyhow!("shared database should be open for this command")
             })?;

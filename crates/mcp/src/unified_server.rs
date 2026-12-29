@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core_module::{CoreModule, RateLimiter, ToolError, ToolResult};
+use devscriptor_core::context_graph::ShareList;
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -247,10 +248,13 @@ impl UnifiedMcpServer {
     /// default database, for the project in the working directory.
     pub fn new_default() -> anyhow::Result<Self> {
         let workspace = std::env::current_dir()?;
-        let state = Arc::new(crate::server::DevscriptorServerState::for_project(
-            crate::server::DevscriptorServerState::default_db_path(),
-            crate::project::ProjectSettings::for_workspace(&workspace, None),
-        )?);
+        let state = Arc::new(
+            crate::server::DevscriptorServerState::for_project(
+                crate::server::DevscriptorServerState::default_db_path(),
+                crate::project::ProjectSettings::for_workspace(&workspace, None),
+            )?
+            .sharing_as(ShareList::of_user()),
+        );
         let core = Arc::new(CoreModule::new(state));
         Self::new(core)
     }
@@ -317,9 +321,10 @@ impl UnifiedMcpServer {
             crate::project::ProjectSettings::for_workspace(workspace, options.config.as_deref());
         let db_path =
             db_path.unwrap_or_else(crate::server::DevscriptorServerState::default_db_path);
-        let state = Arc::new(crate::server::DevscriptorServerState::for_project(
-            db_path, project,
-        )?);
+        let state = Arc::new(
+            crate::server::DevscriptorServerState::for_project(db_path, project)?
+                .sharing_as(ShareList::of_user()),
+        );
         let core = Arc::new(CoreModule::new(state));
 
         let translator = Arc::new(Self::build_translator(options.lsp).await?);
