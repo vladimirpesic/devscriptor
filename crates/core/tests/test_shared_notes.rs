@@ -595,7 +595,7 @@ async fn a_file_that_cannot_be_read_is_named_and_the_rest_is_read() {
     };
     ann.add("Ann's").await;
     ann.sync().await;
-    let broken = team.files().pop().unwrap();
+    let broken = dunce::canonicalize(team.files().pop().unwrap()).unwrap();
     bob.add("Bob's").await;
     bob.sync().await;
     let whole = std::fs::read(&broken).unwrap();

@@ -238,7 +238,7 @@ impl Run {
     /// Record a run over files under `root`; `whole`, over all of them, which
     /// makes good the runs over some that did not end.
     pub(super) async fn begin(pool: &ConnectionPool, root: &Path, whole: bool) -> Result<Self> {
-        let root = root.to_path_buf();
+        let root = crate::utils::canonical(root);
         on(pool, "record a run", move |conn| {
             let tx = begin_write_transaction(conn)?;
             let mut keys = if whole {
@@ -261,7 +261,7 @@ impl Run {
 
     /// Whether a run over files under `root` began and did not end.
     pub(super) async fn is_unended(pool: &ConnectionPool, root: &Path) -> Result<bool> {
-        let root = root.to_path_buf();
+        let root = crate::utils::canonical(root);
         on(pool, "look for runs that did not end", move |conn| {
             Ok(!unended(conn, &root)?.is_empty())
         })

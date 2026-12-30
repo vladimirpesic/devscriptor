@@ -194,8 +194,23 @@ fn truncate_for_display(s: &str, n: usize) -> String {
 
 /// Canonicalize a path, or if it does not yet exist, canonicalize its deepest
 /// existing parent and re-apply the suffix, which may not lead back up: what it
-/// would be in is not there.
+/// would be in is not there. Check that before canonicalizing, since Windows
+/// resolves parent-directory components before opening the path.
 fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf> {
+    let does_not_exist = || {
+        Error::validation(
+            format!("Path does not exist: {}", p.display()),
+            "path",
+            p.display().to_string(),
+        )
+    };
+    let mut prefix = PathBuf::new();
+    for part in p.components() {
+        if part == Component::ParentDir && !prefix.is_dir() {
+            return Err(does_not_exist());
+        }
+        prefix.push(part);
+    }
     if let Ok(c) = dunce::canonicalize(p) {
         return Ok(c);
     }
@@ -215,11 +230,7 @@ fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf> {
         .strip_prefix(&cur)
         .map_err(|_| Error::Io(std::io::Error::other("prefix mismatch during canonicalize")))?;
     if suffix.components().any(|part| part == Component::ParentDir) {
-        return Err(Error::validation(
-            format!("Path does not exist: {}", p.display()),
-            "path",
-            p.display().to_string(),
-        ));
+        return Err(does_not_exist());
     }
     Ok(canonical_parent.join(suffix))
 }
