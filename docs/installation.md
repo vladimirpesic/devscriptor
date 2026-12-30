@@ -56,7 +56,7 @@ archive.
 ### Linux and macOS
 
 ```bash
-VERSION=1.3.1
+VERSION=1.4.0
 TARGET=x86_64-unknown-linux-gnu       # see the table above
 curl -LO "https://github.com/vladimirpesic/devscriptor/releases/download/v${VERSION}/devscriptor-${VERSION}-${TARGET}.tar.gz"
 curl -LO "https://github.com/vladimirpesic/devscriptor/releases/download/v${VERSION}/devscriptor-${VERSION}-${TARGET}.tar.gz.sha256"
